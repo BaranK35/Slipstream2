@@ -426,6 +426,9 @@ pub fn collect_domains(cfg: &Config) -> Vec<String> {
     // Custom user-added platforms (e.g. added via + Ekle)
     for plat in &cfg.custom_platforms {
         if cfg.enabled_apps.iter().any(|e| e == &plat.id) {
+            if let Some(norm) = normalize(&plat.name) {
+                set.insert(norm);
+            }
             for d in &plat.domains {
                 if let Some(norm) = normalize(d) {
                     set.insert(norm);

@@ -79,6 +79,7 @@ type AppProfile = {
   tag: string;
   icon: string;
   domains: string[];
+  exes?: string[];
   voice: boolean;
   probe: string;
 };
@@ -347,7 +348,7 @@ export default function App() {
   }, [isLangMenuOpen]);
 
   const getDisplayVersion = (rawVer?: string) => {
-    const v = (rawVer || "0.5.2").replace(/^v/, "");
+    const v = (rawVer || "0.5.3").replace(/^v/, "");
     const parts = v.split(/[.+]/);
     if (parts.length > 3) {
       return `${parts[0]}.${parts[1]}.${parts[2]}`;
@@ -826,7 +827,7 @@ export default function App() {
             <img src={logoSvg} alt="Slipstream" className="brand-logo" />
             <div className="status-indicator busy" />
             <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.2")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.3")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
           </div>
           <div className="window-controls">
             <button className="win-btn minimize" title={t.minimizeTitle} onClick={() => invoke("hide_window")}>
@@ -1306,8 +1307,13 @@ export default function App() {
 
   function removeCustomPlatform(id: string) {
     if (!cfg) return;
+    const removed = cfg.custom_platforms.find((p) => p.id === id);
+    const removedExe = removed?.exe_name?.toLowerCase();
     patch({
       custom_platforms: cfg.custom_platforms.filter((p) => p.id !== id),
+      custom_exes: removedExe
+        ? (cfg.custom_exes || []).filter((x) => x.toLowerCase() !== removedExe)
+        : cfg.custom_exes,
       enabled_apps: cfg.enabled_apps.filter((x) => x !== id),
     });
   }
@@ -1398,7 +1404,7 @@ export default function App() {
           <img src={logoSvg} alt="Slipstream" className="brand-logo" />
           <div className={`status-indicator ${busy ? "busy" : on ? "active" : "inactive"}`} />
           <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.2")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.3")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
         </div>
         <div className="window-controls">
           <button
@@ -2191,7 +2197,7 @@ export default function App() {
                     <div className="pref-meta">
                       <span className="pref-name">{t.versionCheckLabel}</span>
                       <span className="pref-desc">
-                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.5.2"}
+                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.5.3"}
                         {updateInfo?.has_update ? (
                           <span style={{ color: "var(--cyan)", fontWeight: 600, marginLeft: 6 }}>
                             {t.newVersionLiveTag(updateInfo.latest_version)}
@@ -2677,14 +2683,17 @@ export default function App() {
                       </div>
                     ) : (
                       filteredScannedApps.map((item) => {
+                        const itemExeLower = item.exe_name.toLowerCase();
                         const isAlreadyAdded =
                           cfg.custom_platforms.some(
                             (cp) =>
-                              cp.exe_name?.toLowerCase() === item.exe_name.toLowerCase() ||
+                              cp.exe_name?.toLowerCase() === itemExeLower ||
                               cp.id === item.id
                           ) ||
-                          cat.apps.some((ca) =>
-                            ca.domains?.some((d) => item.domains.includes(d))
+                          cat.apps.some(
+                            (ca) =>
+                              ca.id === item.id ||
+                              ca.exes?.some((e) => e.toLowerCase() === itemExeLower)
                           );
 
                         return (
@@ -3019,7 +3028,7 @@ export default function App() {
                 <span style={{ fontSize: 16 }}>🚀</span>
                 <h3 className="modal-title">
                   {t.releaseNotesTitle(
-                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.2"
+                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.3"
                   )}
                 </h3>
               </div>
@@ -3028,7 +3037,7 @@ export default function App() {
             <div className="modal-body" style={{ maxHeight: "320px", overflowY: "auto", padding: "14px 16px" }}>
               <div className="release-notes-list">
                 {(() => {
-                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.2";
+                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.3";
                   const notesText = updateInfo?.release_notes?.trim();
 
                   if (notesText && notesText.length > 0) {

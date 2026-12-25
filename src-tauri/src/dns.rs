@@ -258,78 +258,156 @@ pub fn clear_bypass_hosts() {
     }
 }
 
-/// Queries Cloudflare DoH to resolve a clean, unpoisoned IPv4 address for any domain.
-pub fn resolve_doh_ip(domain: &str) -> Option<String> {
-    let clean_domain = domain.trim().trim_start_matches("www.");
-    let url = format!("https://1.1.1.1/dns-query?name={clean_domain}&type=A");
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_millis(1500))
-        .build()
-        .ok()?;
-    let text = client
-        .get(&url)
-        .header("accept", "application/dns-json")
-        .send()
-        .ok()?
-        .text()
-        .ok()?;
-    let resp: serde_json::Value = serde_json::from_str(&text).ok()?;
-
-    let answers = resp.get("Answer")?.as_array()?;
-    for a in answers {
-        if a.get("type")?.as_u64()? == 1 {
-            if let Some(ip) = a.get("data")?.as_str() {
-                // Ignore any BTK poisoned redirect IPs (195.175.254.2)
-                if ip != "195.175.254.2" {
-                    return Some(ip.to_string());
+/// Queries Cloudflare/Google DoH with a shared HTTP client to resolve a clean, unpoisoned IPv4 address.
+fn resolve_doh_ip_with_client(client: &reqwest::blocking::Client, domain: &str) -> Option<String> {
+    let clean_domain = crate::profiles::normalize(domain)?;
+    let endpoints = [
+        format!("https://1.1.1.1/dns-query?name={clean_domain}&type=A"),
+        format!("https://1.0.0.1/dns-query?name={clean_domain}&type=A"),
+        format!("https://dns.google/resolve?name={clean_domain}&type=A"),
+    ];
+    for url in &endpoints {
+        let text = match client
+            .get(url)
+            .header("accept", "application/dns-json")
+            .send()
+            .and_then(|r| r.text())
+        {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let resp: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if let Some(answers) = resp.get("Answer").and_then(|a| a.as_array()) {
+            for a in answers {
+                if a.get("type").and_then(|t| t.as_u64()) == Some(1) {
+                    if let Some(ip) = a.get("data").and_then(|d| d.as_str()) {
+                        // Ignore any BTK/Türk Telekom poisoned redirect IPs (195.175.254.*)
+                        if !ip.starts_with("195.175.254.") && ip != "0.0.0.0" {
+                            return Some(ip.to_string());
+                        }
+                    }
                 }
             }
         }
+        // Valid DoH response with no A record (e.g. non-existent domain): don't waste time on fallbacks
+        return None;
     }
     None
 }
 
+/// Queries Cloudflare DoH to resolve a clean, unpoisoned IPv4 address for any domain.
+#[allow(dead_code)]
+pub fn resolve_doh_ip(domain: &str) -> Option<String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_millis(1200))
+        .build()
+        .ok()?;
+    resolve_doh_ip_with_client(&client, domain)
+}
+
 /// Injects real clean IPs into Windows hosts file to neutralize ISP DNS poisoning
-/// for enabled apps (such as Discord and Roblox) and custom domains with zero proxy or adapter DNS tampering.
+/// for enabled apps (such as Discord and Roblox) and custom domains in parallel (<400ms).
+/// All dynamic subdomains (e.g. `store*.example.com`) and IPv6 AAAA poisoning are also
+/// neutralized in real-time at the kernel level by `native_engine::dns_shield`.
 pub fn apply_bypass_hosts(cfg: &Config) {
     clear_bypass_hosts();
 
     let mut entries = Vec::new();
+    let mut seen_hosts = std::collections::HashSet::new();
     let has_discord = cfg.enabled_apps.iter().any(|a| a == "discord");
     let has_roblox = cfg.enabled_apps.iter().any(|a| a == "roblox");
 
     if has_discord {
         for (domain, ip) in DISCORD_HOST_MAP {
-            entries.push(format!("{ip:<15} {domain}"));
+            if seen_hosts.insert(domain.to_string()) {
+                entries.push(format!("{ip:<15} {domain}"));
+            }
         }
     }
 
     if has_roblox {
         for (domain, ip) in ROBLOX_HOST_MAP {
-            entries.push(format!("{ip:<15} {domain}"));
-        }
-    }
-
-    // Dynamically resolve and inject clean IPs for user-added custom domains to defeat ISP DNS poisoning
-    for dom in &cfg.custom_domains {
-        let clean = dom.trim().trim_start_matches("www.");
-        if !clean.is_empty() {
-            if let Some(ip) = resolve_doh_ip(clean) {
-                entries.push(format!("{ip:<15} {clean}"));
-                entries.push(format!("{ip:<15} www.{clean}"));
+            if seen_hosts.insert(domain.to_string()) {
+                entries.push(format!("{ip:<15} {domain}"));
             }
         }
     }
 
-    // Also for user-added custom platforms
+    // Gather prioritized primary/base domains from custom_domains and enabled custom_platforms
+    // (capped at 24 domains and resolved in parallel so startup never stalls!)
+    let mut to_resolve: Vec<String> = Vec::new();
+    let mut queued = std::collections::HashSet::new();
+
+    for dom in &cfg.custom_domains {
+        if let Some(clean) = crate::profiles::normalize(dom) {
+            if !seen_hosts.contains(&clean) && queued.insert(clean.clone()) {
+                to_resolve.push(clean);
+            }
+        }
+    }
+
     for plat in &cfg.custom_platforms {
         if cfg.enabled_apps.iter().any(|e| e == &plat.id) {
+            // Always prioritize the platform's own normalized URL/name first (e.g. "https://example.com/" -> "example.com")
+            if let Some(primary) = crate::profiles::normalize(&plat.name) {
+                if !seen_hosts.contains(&primary) && queued.insert(primary.clone()) {
+                    to_resolve.push(primary.clone());
+                }
+                let api_sub = format!("api.{primary}");
+                if !seen_hosts.contains(&api_sub) && queued.insert(api_sub.clone()) {
+                    to_resolve.push(api_sub);
+                }
+            }
+            // Add apex domains (only 1 dot, e.g. example.com) rather than 80 guessed subdomains
             for dom in &plat.domains {
-                let clean = dom.trim().trim_start_matches("www.");
-                if !clean.is_empty() {
-                    if let Some(ip) = resolve_doh_ip(clean) {
-                        entries.push(format!("{ip:<15} {clean}"));
+                if let Some(clean) = crate::profiles::normalize(dom) {
+                    if clean.matches('.').count() == 1
+                        && !seen_hosts.contains(&clean)
+                        && queued.insert(clean.clone())
+                    {
+                        to_resolve.push(clean);
                     }
+                }
+            }
+        }
+    }
+
+    to_resolve.truncate(24);
+
+    if !to_resolve.is_empty() {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_millis(1200))
+            .pool_max_idle_per_host(12)
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+
+        let resolved: Vec<(String, String)> = std::thread::scope(|s| {
+            let handles: Vec<_> = to_resolve
+                .iter()
+                .map(|dom| {
+                    let c = &client;
+                    s.spawn(move || {
+                        resolve_doh_ip_with_client(c, dom).map(|ip| (dom.clone(), ip))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect()
+        });
+
+        for (clean, ip) in resolved {
+            if seen_hosts.insert(clean.clone()) {
+                entries.push(format!("{ip:<15} {clean}"));
+            }
+            if clean.matches('.').count() == 1 {
+                let www = format!("www.{clean}");
+                if seen_hosts.insert(www.clone()) {
+                    entries.push(format!("{ip:<15} {www}"));
                 }
             }
         }

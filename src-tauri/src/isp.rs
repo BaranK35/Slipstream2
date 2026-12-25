@@ -18,8 +18,13 @@ pub struct DynamicStrategy {
 
 pub const STRATEGIES: &[Strategy] = &[
     Strategy {
+        id: "fake-split-ttl4",
+        name: "Fake + Split2 (TTL 4 - Evrensel En Yüksek Uyum)",
+        tls: &["--dpi-desync=fake,split2", "--dpi-desync-split-pos=2", "--dpi-desync-ttl=4"],
+    },
+    Strategy {
         id: "fake-split-md5sig",
-        name: "Fake + Split2 (md5sig - En Yüksek Uyum)",
+        name: "Fake + Split2 (md5sig - Alternatif)",
         tls: &["--dpi-desync=fake,split2", "--dpi-desync-split-pos=2", "--dpi-desync-fooling=md5sig"],
     },
     Strategy {
@@ -116,20 +121,23 @@ pub const ISPS: &[Isp] = &[
         id: "turk-telekom",
         name: "Türk Telekom",
         order: &[
+            "fake-split-ttl4",
             "fake-split-md5sig",
-            "fake-split-seqovl",
+            "fake-multisplit",
             "fake-split-badsum",
             "fake-split-pos1",
             "fake-disorder-md5sig",
             "fake-autottl",
             "fake-ttl4",
             "multisplit-pos2",
+            "fake-split-seqovl",
         ],
     },
     Isp {
         id: "turkcell",
         name: "Turkcell Superonline",
         order: &[
+            "fake-split-ttl4",
             "fake-split-badsum",
             "fake-split-seqovl",
             "fake-split-md5sig",
@@ -144,6 +152,7 @@ pub const ISPS: &[Isp] = &[
         id: "vodafone-tr",
         name: "Vodafone Türkiye",
         order: &[
+            "fake-split-ttl4",
             "fake-split-md5sig",
             "fake-split-seqovl",
             "fake-split-badsum",
@@ -157,6 +166,7 @@ pub const ISPS: &[Isp] = &[
         id: "turknet",
         name: "TurkNet",
         order: &[
+            "fake-split-ttl4",
             "fake-split-md5sig",
             "fake-split-seqovl",
             "fake-split-badsum",
@@ -170,6 +180,7 @@ pub const ISPS: &[Isp] = &[
         id: "other",
         name: "Diğer / Otomatik",
         order: &[
+            "fake-split-ttl4",
             "fake-split-md5sig",
             "fake-split-seqovl",
             "fake-split-badsum",

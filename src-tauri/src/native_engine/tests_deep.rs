@@ -555,6 +555,8 @@ mod tests {
             custom_exes: vec!["curl.exe".into()],
             desync_params: DesyncParams::default(),
             log_file: None,
+            sidecar_mode: false,
+            dynamic_domains: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         };
 
         let mut worker = match start_native_engine(config) {

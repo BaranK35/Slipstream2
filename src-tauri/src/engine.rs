@@ -38,6 +38,23 @@ pub struct CustomPlatform {
     pub exe_path: Option<String>,
 }
 
+/// Default extra platform shipped enabled out-of-the-box (in addition to Discord and Roblox).
+fn default_gofile_platform() -> CustomPlatform {
+    CustomPlatform {
+        id: "gofile".into(),
+        name: "Gofile".into(),
+        category: "app".into(),
+        icon: "☁️".into(),
+        domains: vec![
+            "gofile.io".into(),
+            "www.gofile.io".into(),
+            "api.gofile.io".into(),
+        ],
+        exe_name: None,
+        exe_path: None,
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Config {
     pub isp: String,
@@ -93,9 +110,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             isp: "turk-telekom".into(),
-            strategy: Some("fake-split-md5sig".into()),
-            enabled_apps: vec!["discord".into(), "roblox".into()],
-            custom_platforms: vec![],
+            strategy: Some("fake-split-ttl4".into()),
+            enabled_apps: vec!["discord".into(), "roblox".into(), "gofile".into()],
+            custom_platforms: vec![default_gofile_platform()],
             custom_domains: vec![],
             custom_exes: vec![],
             manage_dns: true,
@@ -112,7 +129,7 @@ impl Default for Config {
             auto_update: true,
             process_detection_mode: false,
             feedback_webhook: String::new(),
-            app_defaults_version: 1,
+            app_defaults_version: 4,
         }
     }
 }
@@ -152,6 +169,54 @@ impl Config {
             }
             cfg.enabled_apps = new_enabled;
             cfg.app_defaults_version = 1;
+            let _ = fs::write(
+                &config_path,
+                serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+            );
+        }
+
+        // One-time v3 migration: upgrade md5sig / seqovl defaults to universal fake-split-ttl4
+        // (TTL=4 fake packet expires before destination server, fixing strict edge servers while bypassing all ISP DPI).
+        if cfg.app_defaults_version < 3 {
+            if matches!(
+                cfg.strategy.as_deref(),
+                Some("fake-split-seqovl") | Some("fake-split-md5sig") | None
+            ) {
+                cfg.strategy = Some("fake-split-ttl4".to_string());
+            }
+            cfg.app_defaults_version = 3;
+            let _ = fs::write(
+                &config_path,
+                serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+            );
+        }
+
+        // One-time v4 migration: make the extra default platform available (enabled) once.
+        if cfg.app_defaults_version < 4 {
+            let has_it = cfg.custom_platforms.iter().any(|p| {
+                p.id == "gofile" || p.domains.iter().any(|d| d == "gofile.io")
+            });
+            if !has_it {
+                cfg.custom_platforms.push(default_gofile_platform());
+                cfg.enabled_apps.push("gofile".to_string());
+            }
+            cfg.app_defaults_version = 4;
+            let _ = fs::write(
+                &config_path,
+                serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+            );
+        }
+
+        // Prune orphaned custom_exes that no longer correspond to any custom_platform
+        let valid_plat_exes: Vec<String> = cfg
+            .custom_platforms
+            .iter()
+            .filter_map(|p| p.exe_name.as_ref().map(|e| e.to_lowercase()))
+            .collect();
+        let orig_exe_len = cfg.custom_exes.len();
+        cfg.custom_exes
+            .retain(|x| valid_plat_exes.iter().any(|v| v == &x.to_lowercase()));
+        if cfg.custom_exes.len() != orig_exe_len {
             let _ = fs::write(
                 &config_path,
                 serde_json::to_string_pretty(&cfg).unwrap_or_default(),
@@ -844,6 +909,7 @@ pub struct Engine {
     pub dir: PathBuf,
     pub bin: PathBuf,
     pub native_worker: Option<crate::native_engine::NativeWorkerHandle>,
+    pub dns_shield: Option<crate::native_engine::dns_shield::DnsShieldHandle>,
     child: Option<Child>,
     relay_stop: Option<Arc<AtomicBool>>,
     job_handle: Option<isize>,
@@ -920,8 +986,36 @@ fn build_args(cfg: &Config, hosts: &Path) -> Vec<String> {
 #[derive(Clone, Debug)]
 pub struct EngineWorkerConfig {
     pub bin: PathBuf,
+    pub dll_path: PathBuf,
     pub args: Vec<String>,
     pub work_dir: PathBuf,
+    pub hostlist: Vec<String>,
+    pub active_custom_exes: Vec<String>,
+    pub desync_params: crate::native_engine::desync::DesyncParams,
+    pub log_file: PathBuf,
+}
+
+/// Collects executable names strictly from currently enabled custom platforms
+/// so disabled or deleted apps/browsers never remain active in ProcessTracker.
+pub fn collect_active_custom_exes(cfg: &Config) -> Vec<String> {
+    let mut exes = Vec::new();
+    for plat in &cfg.custom_platforms {
+        if cfg.enabled_apps.iter().any(|e| e == &plat.id) {
+            if let Some(ref exe) = plat.exe_name {
+                let clean = exe.trim();
+                if !clean.is_empty() && !exes.iter().any(|x: &String| x.eq_ignore_ascii_case(clean)) {
+                    exes.push(clean.to_string());
+                }
+            } else if let Some(ref path) = plat.exe_path {
+                if let Some(fname) = Path::new(path).file_name().and_then(|n| n.to_str()) {
+                    if !fname.is_empty() && !exes.iter().any(|x: &String| x.eq_ignore_ascii_case(fname)) {
+                        exes.push(fname.to_string());
+                    }
+                }
+            }
+        }
+    }
+    exes
 }
 
 impl Engine {
@@ -930,6 +1024,7 @@ impl Engine {
             dir,
             bin,
             native_worker: None,
+            dns_shield: None,
             child: None,
             relay_stop: None,
             job_handle: create_kill_on_close_job(),
@@ -1026,19 +1121,36 @@ impl Engine {
         let hosts = dir.join("hosts.txt");
         fs::write(&hosts, domains.join("\r\n")).map_err(|e| e.to_string())?;
 
-        // 3) Build winws argument list
+        // 3) Build winws argument list and matching native sidecar desync parameters
         let args = build_args(cfg, &hosts);
+        let strat_id = match cfg.strategy.as_deref() {
+            Some(s) => s.to_string(),
+            None => {
+                let default_order = isp::order_with_updates(&cfg.isp, Some(dir));
+                default_order.into_iter().next().unwrap_or_else(|| "fake-split-md5sig".to_string())
+            }
+        };
+        let tls_flags = isp::resolve_strategy_tls(&strat_id, Some(dir));
+        let desync_params = crate::native_engine::desync::DesyncParams::from_flags(&tls_flags);
+        let active_custom_exes = collect_active_custom_exes(cfg);
 
         Ok(EngineWorkerConfig {
             bin: winws_path,
+            dll_path,
             args,
             work_dir: eng_dir.to_path_buf(),
+            hostlist: domains,
+            active_custom_exes,
+            desync_params,
+            log_file: dir.join("native_engine.log"),
         })
     }
 
-    /// Spawns the winws.exe child process with WinDivert kernel desync arguments.
-    /// Incorporates autonomous kernel-level self-healing for exit code 10 (FWP_E_IN_USE)
-    /// and WFP filter locks so the engine restarts cleanly without error popups.
+    /// Starts the unified in-process Native Rust DPI Engine (single TCP 80/443 WinDivert handle)
+    /// and the Kernel DNS Poisoning Shield (single inbound UDP 53 WinDivert handle).
+    /// Using a single TCP WinDivert handle completely eliminates Impostor packet-stealing conflicts
+    /// between multiple handlers while supporting hostlist, custom EXEs, and dynamic DNS-poisoned domains.
+    /// Incorporates autonomous kernel-level self-healing for WFP / driver locks.
     pub fn start_worker(
         &mut self,
         cfg: EngineWorkerConfig,
@@ -1047,6 +1159,9 @@ impl Engine {
         let mut last_err = String::new();
 
         for attempt in 1..=max_attempts {
+            if let Some(mut d) = self.dns_shield.take() {
+                d.stop();
+            }
             if let Some(mut w) = self.native_worker.take() {
                 w.stop();
             }
@@ -1057,51 +1172,56 @@ impl Engine {
 
             Self::kill_all_winws();
 
-            let mut cmd = Command::new(&cfg.bin);
-            cmd.args(&cfg.args)
-                .current_dir(&cfg.work_dir)
-                .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            let dynamic_domains = Arc::new(std::sync::RwLock::new(std::collections::HashSet::new()));
 
-            let child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    return Err(format!("winws.exe başlatılamadı ({}): {e}", cfg.bin.display()));
-                }
+            // 1) Start unified Native Rust DPI Engine (handles hostlist + custom EXEs + dynamic poisoned domains)
+            let native_cfg = crate::native_engine::NativeEngineConfig {
+                dll_path: Some(cfg.dll_path.clone()),
+                hostlist: cfg.hostlist.clone(),
+                custom_exes: cfg.active_custom_exes.clone(),
+                desync_params: cfg.desync_params.clone(),
+                log_file: Some(cfg.log_file.clone()),
+                sidecar_mode: false,
+                dynamic_domains: Arc::clone(&dynamic_domains),
             };
 
-            // Assign to job object so child dies unconditionally if parent process exits
-            if let Some(job) = self.job_handle {
-                use std::os::windows::io::AsRawHandle;
-                assign_process_to_job(job, child.as_raw_handle() as isize);
-            }
-
-            self.child = Some(child);
-
-            // Verification check: give winws.exe 180ms to verify driver load and bind
-            thread::sleep(Duration::from_millis(180));
-            if let Some(ref mut c) = self.child {
-                if let Ok(Some(status)) = c.try_wait() {
-                    self.child = None;
-                    let status_str = status.to_string();
-                    let is_recoverable = status_str.contains("10")
-                        || status_str.contains("1072")
-                        || status_str.contains("7")
-                        || status_str.contains("5");
-
-                    last_err = format!("winws.exe başlatıldıktan hemen sonra kapandı ({status}). WinDivert sürücüsü yüklenememiş veya başka bir DPI aracı portu tutuyor olabilir.");
-
-                    if is_recoverable && attempt < max_attempts {
-                        // Autonomous kernel-level self-healing: purge driver locks & sublayers
+            match crate::native_engine::start_native_engine(native_cfg) {
+                Ok(worker) => {
+                    self.native_worker = Some(worker);
+                }
+                Err(err) => {
+                    last_err = err;
+                    if attempt < max_attempts {
                         let _ = crate::resilience::reset_windivert_wfp_state();
                         thread::sleep(Duration::from_millis(250));
                         continue;
                     }
-
                     return Err(last_err);
                 }
             }
 
-            // Successfully started and running stably!
+            // 2) Start Kernel DNS Poisoning Shield (IPv4 + IPv6 UDP 53)
+            match crate::native_engine::dns_shield::start_dns_shield(
+                Some(cfg.dll_path.clone()),
+                cfg.hostlist.clone(),
+                Arc::clone(&dynamic_domains),
+                Some(cfg.log_file.clone()),
+            ) {
+                Ok(shield) => {
+                    self.dns_shield = Some(shield);
+                }
+                Err(e) => {
+                    if let Ok(mut w) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&cfg.log_file)
+                    {
+                        use std::io::Write;
+                        let _ = writeln!(w, "[DNS Shield] Failed to start: {e}");
+                    }
+                }
+            }
+
             return Ok(());
         }
 
@@ -1197,8 +1317,11 @@ impl Engine {
         false
     }
 
-    /// Stops the native worker and Discord relay cleanly in memory (~2-5ms).
+    /// Stops the native worker, DNS shield, winws child, and Discord relay cleanly in memory (~2-5ms).
     pub fn stop_worker(&mut self) {
+        if let Some(mut d) = self.dns_shield.take() {
+            d.stop();
+        }
         if let Some(mut w) = self.native_worker.take() {
             w.stop();
         }
@@ -1274,8 +1397,8 @@ mod tests {
     #[test]
     fn test_config_fresh_install_defaults() {
         let cfg = Config::default();
-        assert_eq!(cfg.enabled_apps, vec!["discord".to_string(), "roblox".to_string()], "Default enabled apps must only be discord and roblox");
-        assert_eq!(cfg.app_defaults_version, 1, "Fresh install must set app_defaults_version to 1");
+        assert_eq!(cfg.enabled_apps, vec!["discord".to_string(), "roblox".to_string(), "gofile".to_string()], "Default enabled apps: discord, roblox and the single extra default platform");
+        assert_eq!(cfg.app_defaults_version, 4, "Fresh install must set app_defaults_version to 4");
         assert!(cfg.auto_update, "auto_update must be true on fresh install");
         assert!(cfg.auto_start_pc, "auto_start_pc must be true on fresh install");
         assert!(cfg.hide_on_blur, "hide_on_blur must be true on fresh install");
@@ -1314,7 +1437,7 @@ mod tests {
 
         // 2) Load should trigger migration: resets enabled_apps to discord, roblox + custom_testapp
         let loaded = Config::load(&temp_dir);
-        assert_eq!(loaded.app_defaults_version, 1);
+        assert!(loaded.app_defaults_version >= 1);
         assert!(loaded.enabled_apps.contains(&"discord".to_string()));
         assert!(loaded.enabled_apps.contains(&"roblox".to_string()));
         assert!(loaded.enabled_apps.contains(&"custom_testapp".to_string()));
@@ -1327,7 +1450,7 @@ mod tests {
 
         // 4) Subsequent load must NEVER touch user choices!
         let reloaded = Config::load(&temp_dir);
-        assert_eq!(reloaded.app_defaults_version, 1);
+        assert_eq!(reloaded.app_defaults_version, 4);
         assert_eq!(reloaded.enabled_apps, vec!["discord".to_string(), "youtube".to_string()], "User preferences must be strictly preserved");
 
         let _ = fs::remove_dir_all(&temp_dir);

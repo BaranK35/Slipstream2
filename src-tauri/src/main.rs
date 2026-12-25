@@ -140,6 +140,13 @@ async fn start(app: tauri::AppHandle, s: State<'_, AppState>, cfg: Config) -> Re
     let app_handle = app.clone();
 
     tokio::task::spawn_blocking(move || {
+        // Phase 0: Close any existing in-process WinDivert handles (dns_shield, native_worker)
+        // BEFORE prepare_start() stops the WinDivert kernel driver, preventing STOP_PENDING locks!
+        if let Some(state) = app_handle.try_state::<AppState>() {
+            let mut eng = state.engine.lock().unwrap();
+            eng.stop_worker();
+        }
+
         // Phase 1: Pre-start system preparation (kill conflicts, clean proxy, write hosts) outside engine lock
         let native_cfg = Engine::prepare_start(&dir, &bin, &cfg_clone)?;
 

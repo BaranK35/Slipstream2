@@ -4,6 +4,22 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.5.3": {
+    tr: [
+      "Çekirdek Seviyesinde DNS Zehirlenmesi Kalkanı: İSS kaynaklı sahte IPv4 ve IPv6 DNS yanıtları paket katmanında tespit edilip gerçek adresle değiştirilir; DNS ayarı kapalıyken bile ek bir özellik gerekmeden çalışır.",
+      "Tek Birleşik DPI Motoru: Çift WinDivert yakalama çakışması kaldırıldı; hostlist, eklenen uygulamalar/tarayıcılar ve dinamik olarak tespit edilen engelli alan adları tek motorda işlenir.",
+      "Evrensel Strateji: Daha geniş sunucu uyumluluğu için varsayılan strateji TTL tabanlı sahte paket + bölme olarak güncellendi.",
+      "Tarayıcı Ekleme Düzeltmesi: Brave, Chrome, Edge ve diğer tarayıcılar artık yanlışlıkla 'Eklendi' görünmüyor; silinen uygulamaların artıkları otomatik temizlenir.",
+      "Hızlı Paralel Hosts Çözümleme: Eklenen platformların alan adları paralel çözülerek başlangıç gecikmesi ortadan kaldırıldı."
+    ],
+    en: [
+      "Kernel-Level DNS Poisoning Shield: ISP-forged IPv4 and IPv6 DNS answers are detected at the packet layer and replaced with real addresses; works even when DNS management is off, no extra feature required.",
+      "Single Unified DPI Engine: Removed the dual WinDivert capture conflict; hostlist, added apps/browsers and dynamically detected blocked domains are all handled by one engine.",
+      "Universal Strategy: The default strategy is now a TTL-based fake packet + split for broader server compatibility.",
+      "Browser Add Fix: Brave, Chrome, Edge and other browsers no longer show as 'Added' by mistake; leftovers of removed apps are cleaned up automatically.",
+      "Fast Parallel Hosts Resolution: Domains of added platforms are resolved in parallel, removing startup delay."
+    ]
+  },
   "0.5.2": {
     tr: [
       "Kernel Seviyesinde WinDivert & WFP Dayanıklılığı (Zero-Touch Self-Healing): 'winws.exe exit code: 10' (FWP_E_IN_USE / 0x8032000A) ve sürücü çakışması hatası kökünden çözüldü.",

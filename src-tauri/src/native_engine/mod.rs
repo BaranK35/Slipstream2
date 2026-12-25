@@ -3,6 +3,7 @@
 //! and advanced desync manipulation using direct WinDivert FFI bindings.
 
 pub mod desync;
+pub mod dns_shield;
 pub mod filter;
 pub mod packet;
 pub mod process_tracker;
@@ -10,12 +11,13 @@ pub mod tls;
 pub mod windivert;
 
 use std::{
+    collections::HashSet,
     fs::OpenOptions,
     io::Write,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
     },
     thread,
     time::Duration,
@@ -56,6 +58,39 @@ pub struct NativeEngineConfig {
     pub custom_exes: Vec<String>,
     pub desync_params: DesyncParams,
     pub log_file: Option<PathBuf>,
+    /// When true, runs as a priority-1000 sidecar alongside winws.exe:
+    /// lets winws.exe handle static `hostlist` domains, while this worker handles
+    /// all `custom_exes` (browsers/apps/games) and dynamically DNS-poisoned domains.
+    pub sidecar_mode: bool,
+    /// Shared set of domains dynamically discovered as ISP-poisoned by `dns_shield`.
+    pub dynamic_domains: Arc<RwLock<HashSet<String>>>,
+}
+
+/// Protected unblocked domains (Steam, Akamai CDN, Turkish e-Gov, local networks)
+/// that must NEVER be desynced by wildcard browser/app rules unless explicitly added
+/// to the user's hostlist — prevents white screens / broken CSS on Steam and Akamai.
+pub fn is_protected_unblocked_domain(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    const PROTECTED: &[&str] = &[
+        "steampowered.com",
+        "steamcommunity.com",
+        "steamstatic.com",
+        "steamcontent.com",
+        "steamserver.net",
+        "steamgames.com",
+        "akamaihd.net",
+        "akamaized.net",
+        "akamai.net",
+        "turkiye.gov.tr",
+        "gov.tr",
+        "edevlet.gov.tr",
+        "localhost",
+        "local",
+        "lan",
+    ];
+    PROTECTED
+        .iter()
+        .any(|&p| h == p || h.ends_with(&format!(".{p}")))
 }
 
 pub struct NativeWorkerHandle {
@@ -279,9 +314,32 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
 
                             if dst_port == 443 {
                                 if let Some(tls) = parse_tls_client_hello(payload) {
-                                    let sni_str = tls.sni.unwrap_or("custom_exe_app");
-                                    if is_custom_exe || matcher.matches(sni_str) {
-                                        matched_domain = Some(sni_str.to_string());
+                                    let sni_opt = tls.sni;
+                                    let in_static_hostlist = sni_opt.map(|s| matcher.matches(s)).unwrap_or(false);
+                                    let in_dynamic_poison = sni_opt
+                                        .map(|s| dns_shield::matches_dynamic_domain(&config.dynamic_domains, s))
+                                        .unwrap_or(false);
+                                    let is_protected = sni_opt
+                                        .map(is_protected_unblocked_domain)
+                                        .unwrap_or(false);
+
+                                    let should_desync = if config.sidecar_mode {
+                                        if in_static_hostlist {
+                                            // Already handled by winws.exe at priority 0 — avoid double-desync
+                                            false
+                                        } else if in_dynamic_poison {
+                                            true
+                                        } else if is_custom_exe && !is_protected {
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        in_static_hostlist || in_dynamic_poison || (is_custom_exe && !is_protected)
+                                    };
+
+                                    if should_desync {
+                                        matched_domain = Some(sni_opt.unwrap_or("custom_exe_app").to_string());
                                         is_tls = true;
                                         tls_info_holder = Some(tls);
                                     }
@@ -291,7 +349,25 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                                 }
                             } else if dst_port == 80 {
                                 if let Some(http) = parse_http_request(payload) {
-                                    if is_custom_exe || matcher.matches(http.host) {
+                                    let in_static_hostlist = matcher.matches(http.host);
+                                    let in_dynamic_poison = dns_shield::matches_dynamic_domain(&config.dynamic_domains, http.host);
+                                    let is_protected = is_protected_unblocked_domain(http.host);
+
+                                    let should_desync = if config.sidecar_mode {
+                                        if in_static_hostlist {
+                                            false
+                                        } else if in_dynamic_poison {
+                                            true
+                                        } else if is_custom_exe && !is_protected {
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        in_static_hostlist || in_dynamic_poison || (is_custom_exe && !is_protected)
+                                    };
+
+                                    if should_desync {
                                         matched_domain = Some(http.host.to_string());
                                         http_info_holder = Some(http);
                                     }
@@ -312,10 +388,11 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                                     if !injected.is_empty() {
                                         let mut send_addr = addr;
                                         send_addr.set_impostor(true);
-                                        // Clear offload flags so network driver transmits corrupted/fake checksums as-is
-                                        send_addr.set_ip_checksum(false);
-                                        send_addr.set_tcp_checksum(false);
-                                        send_addr.set_udp_checksum(false);
+                                        // build_packet() already computed exact IP/TCP checksums (including intentional badsum if requested);
+                                        // mark checksums valid so Windows NIC offload transmits our packets verbatim.
+                                        send_addr.set_ip_checksum(true);
+                                        send_addr.set_tcp_checksum(true);
+                                        send_addr.set_udp_checksum(true);
 
                                         for pkt in injected {
                                             let _ = thread_handle.send(&pkt, &send_addr);
@@ -390,6 +467,17 @@ mod tests {
         assert_eq!(stats.packets_intercepted.load(Ordering::Relaxed), 0);
         assert_eq!(stats.packets_desynced.load(Ordering::Relaxed), 0);
         assert_eq!(stats.packets_bypassed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_protected_unblocked_domains_never_desynced() {
+        assert!(is_protected_unblocked_domain("store.steampowered.com"));
+        assert!(is_protected_unblocked_domain("shared.fastly.steamstatic.com"));
+        assert!(is_protected_unblocked_domain("cdn.akamaihd.net"));
+        assert!(is_protected_unblocked_domain("www.turkiye.gov.tr"));
+        assert!(!is_protected_unblocked_domain("example.com"));
+        assert!(!is_protected_unblocked_domain("store1.example.com"));
+        assert!(!is_protected_unblocked_domain("discord.com"));
     }
 }
 
