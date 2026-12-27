@@ -7,6 +7,7 @@
 //! 4. Windows Filtering Platform (WFP) diagnostics, driver unfreezing & network filter reset
 //! 5. Microsoft Edge WebView2 runtime pre-flight verification & auto-repair
 
+use crate::diag::CmdTimeout;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -275,7 +276,7 @@ pub fn add_defender_exclusions(install_dir: &Path, engine_dir: &Path) -> Result<
             Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output()
+                .output_t()
                 .map_err(|e| format!("PowerShell çalıştırılamadı: {e}"))?
         } else {
             // Request elevation for Add-MpPreference
@@ -286,7 +287,7 @@ pub fn add_defender_exclusions(install_dir: &Path, engine_dir: &Path) -> Result<
             Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &elevated_ps])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output()
+                .output_t()
                 .map_err(|e| format!("Yönetici olarak PowerShell başlatılamadı: {e}"))?
         };
 
@@ -449,7 +450,7 @@ pub fn resolve_network_conflicts() -> Result<String, String> {
             let _ = Command::new("taskkill")
                 .args(["/IM", im, "/T", "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .output_t();
         }
 
         // Stop hung windivert driver instances
@@ -457,13 +458,13 @@ pub fn resolve_network_conflicts() -> Result<String, String> {
             let _ = Command::new("net")
                 .args(["stop", svc, "/y"])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .output_t();
         }
 
         let _ = Command::new("ipconfig")
             .args(["/flushdns"])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output_t();
 
         std::thread::sleep(Duration::from_millis(150));
         Ok("Çakışan DPI araçları sonlandırıldı ve WinDivert ağ sürücüsü serbest bırakıldı.".into())
@@ -496,7 +497,7 @@ pub fn diagnose_wfp_health() -> WfpDiagnostics {
         let bfe_out = Command::new("sc")
             .args(["query", "bfe"])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output_t();
         if let Ok(o) = bfe_out {
             let s = String::from_utf8_lossy(&o.stdout);
             bfe_running = s.contains("RUNNING");
@@ -506,7 +507,7 @@ pub fn diagnose_wfp_health() -> WfpDiagnostics {
             let wd_out = Command::new("sc")
                 .args(["query", svc])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .output_t();
             if let Ok(o) = wd_out {
                 let s = String::from_utf8_lossy(&o.stdout);
                 if s.contains("RUNNING") {
@@ -622,7 +623,7 @@ pub fn stop_windivert_kernel_driver() {
         let _ = Command::new("sc.exe")
             .args(["stop", svc_name])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output_t();
     }
 }
 
@@ -641,7 +642,7 @@ pub fn reset_windivert_wfp_state() -> Result<String, String> {
             let _ = Command::new("taskkill")
                 .args(["/IM", im, "/T", "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .output_t();
         }
 
         stop_windivert_kernel_driver();
@@ -649,7 +650,7 @@ pub fn reset_windivert_wfp_state() -> Result<String, String> {
         let _ = Command::new("sc.exe")
             .args(["start", "bfe"])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output_t();
 
         std::thread::sleep(Duration::from_millis(180));
         Ok("WinDivert kernel sürücüsü durduruldu ve WFP filtre alanı temizlendi.".into())
@@ -670,7 +671,7 @@ pub fn repair_wfp_and_network_filters() -> Result<String, String> {
             let _ = Command::new("taskkill")
                 .args(["/IM", im, "/T", "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .output_t();
         }
 
         // 2. Safely stop windivert kernel drivers via SCM
@@ -680,18 +681,18 @@ pub fn repair_wfp_and_network_filters() -> Result<String, String> {
         let _ = Command::new("sc.exe")
             .args(["start", "bfe"])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output_t();
 
         // 4. Reset winsock and flush dns
         let _ = Command::new("netsh")
             .args(["winsock", "reset"])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output_t();
 
         let _ = Command::new("ipconfig")
             .args(["/flushdns"])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output_t();
 
         std::thread::sleep(Duration::from_millis(150));
         Ok("WFP filtreleri temizlendi, kilitli sürücüler sıfırlandı ve Base Filtering Engine doğrulandı.".into())

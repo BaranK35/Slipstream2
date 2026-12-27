@@ -52,6 +52,7 @@ type Cfg = {
   process_detection_mode?: boolean;
   feedback_webhook?: string;
   app_defaults_version?: number;
+  auto_send_diagnostics?: boolean;
 };
 
 interface SystemIdentity {
@@ -127,6 +128,7 @@ export default function App() {
   const [cfg, setCfg] = useState<Cfg | null>(null);
   const [on, setOn] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [sendingDiag, setSendingDiag] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [log, setLog] = useState<string[]>([]);
@@ -348,7 +350,7 @@ export default function App() {
   }, [isLangMenuOpen]);
 
   const getDisplayVersion = (rawVer?: string) => {
-    const v = (rawVer || "0.5.3").replace(/^v/, "");
+    const v = (rawVer || "0.5.4").replace(/^v/, "");
     const parts = v.split(/[.+]/);
     if (parts.length > 3) {
       return `${parts[0]}.${parts[1]}.${parts[2]}`;
@@ -407,6 +409,7 @@ export default function App() {
           process_detection_mode: loadedCfg.process_detection_mode ?? false,
           feedback_webhook: loadedCfg.feedback_webhook || "",
           app_defaults_version: loadedCfg.app_defaults_version ?? 1,
+          auto_send_diagnostics: loadedCfg.auto_send_diagnostics ?? true,
         };
         setCfg(initialCfg);
         setOn(engineState);
@@ -596,6 +599,7 @@ export default function App() {
       unlistenUpdateStatus.then((f) => f());
       unlistenAutotune.then((f) => f());
       unlistenWatchdog.then((f) => f());
+      unlistenStrategy.then((f) => f());
       unlistenState.then((f) => f());
       unlistenDns.then((f) => f());
       unlistenDetected.then((f) => f());
@@ -827,7 +831,7 @@ export default function App() {
             <img src={logoSvg} alt="Slipstream" className="brand-logo" />
             <div className="status-indicator busy" />
             <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.3")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.4")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
           </div>
           <div className="window-controls">
             <button className="win-btn minimize" title={t.minimizeTitle} onClick={() => invoke("hide_window")}>
@@ -1404,7 +1408,7 @@ export default function App() {
           <img src={logoSvg} alt="Slipstream" className="brand-logo" />
           <div className={`status-indicator ${busy ? "busy" : on ? "active" : "inactive"}`} />
           <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.3")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.4")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
         </div>
         <div className="window-controls">
           <button
@@ -2197,7 +2201,7 @@ export default function App() {
                     <div className="pref-meta">
                       <span className="pref-name">{t.versionCheckLabel}</span>
                       <span className="pref-desc">
-                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.5.3"}
+                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.5.4"}
                         {updateInfo?.has_update ? (
                           <span style={{ color: "var(--cyan)", fontWeight: 600, marginLeft: 6 }}>
                             {t.newVersionLiveTag(updateInfo.latest_version)}
@@ -2386,6 +2390,56 @@ export default function App() {
                     >
                       <div className="switch-thumb" />
                     </div>
+                  </div>
+
+                  <div className="pref-divider" />
+
+                  <div className="pref-row">
+                    <div className="pref-meta">
+                      <span className="pref-name">{lang === "tr" ? "Hata Raporunu Otomatik Gönder" : "Auto-send error reports"}</span>
+                      <span className="pref-desc">
+                        {lang === "tr"
+                          ? "Motor ciddi bir hata verirse tanı logu geliştiriciye gönderilir (kişisel bilgi içermez)."
+                          : "If the engine hits a serious error, a diagnostic log is sent to the developer (no personal data)."}
+                      </span>
+                    </div>
+                    <div
+                      className={`switch ${cfg.auto_send_diagnostics !== false ? "checked" : ""}`}
+                      onClick={() => {
+                        if (soundEnabled) playTone("toggle");
+                        patch({ auto_send_diagnostics: cfg.auto_send_diagnostics === false });
+                      }}
+                    >
+                      <div className="switch-thumb" />
+                    </div>
+                  </div>
+
+                  <div className="pref-divider" />
+
+                  <div className="pref-row">
+                    <div className="pref-meta">
+                      <span className="pref-name">{lang === "tr" ? "Logları Şimdi Gönder" : "Send logs now"}</span>
+                      <span className="pref-desc">
+                        {lang === "tr" ? "Sorun yaşıyorsan tanı raporunu tek tıkla gönder." : "Having trouble? Send the diagnostic report in one click."}
+                      </span>
+                    </div>
+                    <button
+                      className="scanned-add-btn"
+                      disabled={sendingDiag}
+                      onClick={async () => {
+                        setSendingDiag(true);
+                        try {
+                          await invoke<string>("send_diagnostics_now");
+                          setSuccessMsg(lang === "tr" ? "Tanı raporu gönderildi, teşekkürler!" : "Diagnostic report sent, thank you!");
+                        } catch (e) {
+                          setErr(String(e));
+                        } finally {
+                          setSendingDiag(false);
+                        }
+                      }}
+                    >
+                      {sendingDiag ? "..." : lang === "tr" ? "Gönder" : "Send"}
+                    </button>
                   </div>
                 </div>
 
@@ -3028,7 +3082,7 @@ export default function App() {
                 <span style={{ fontSize: 16 }}>🚀</span>
                 <h3 className="modal-title">
                   {t.releaseNotesTitle(
-                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.3"
+                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.4"
                   )}
                 </h3>
               </div>
@@ -3037,7 +3091,7 @@ export default function App() {
             <div className="modal-body" style={{ maxHeight: "320px", overflowY: "auto", padding: "14px 16px" }}>
               <div className="release-notes-list">
                 {(() => {
-                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.3";
+                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.4";
                   const notesText = updateInfo?.release_notes?.trim();
 
                   if (notesText && notesText.length > 0) {

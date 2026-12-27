@@ -8,7 +8,10 @@ mod profiles;
 mod proxy;
 mod resilience;
 mod sound;
+mod diag;
+mod supervisor;
 
+use diag::CmdTimeout;
 use engine::{Config, Engine};
 use serde_json::json;
 use std::{
@@ -133,17 +136,19 @@ fn is_engine_on(_s: State<AppState>) -> bool {
 #[tauri::command]
 async fn start(app: tauri::AppHandle, s: State<'_, AppState>, cfg: Config) -> Result<(), String> {
     let _guard = OP_LOCK.lock().await;
+    supervisor::DESIRED_ON.store(true, Ordering::SeqCst);
 
     let dir = s.dir.clone();
+    let report_dir = s.dir.clone();
     let bin = s.bin.clone();
     let cfg_clone = cfg.clone();
     let app_handle = app.clone();
 
-    tokio::task::spawn_blocking(move || {
+    let job = tokio::task::spawn_blocking(move || {
         // Phase 0: Close any existing in-process WinDivert handles (dns_shield, native_worker)
         // BEFORE prepare_start() stops the WinDivert kernel driver, preventing STOP_PENDING locks!
         if let Some(state) = app_handle.try_state::<AppState>() {
-            let mut eng = state.engine.lock().unwrap();
+            let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
             eng.stop_worker();
         }
 
@@ -152,7 +157,7 @@ async fn start(app: tauri::AppHandle, s: State<'_, AppState>, cfg: Config) -> Re
 
         // Phase 2: Start worker - engine mutex held for ~10ms only!
         let start_res = if let Some(state) = app_handle.try_state::<AppState>() {
-            let mut eng = state.engine.lock().unwrap();
+            let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
             eng.start_worker(native_cfg.clone())
         } else {
             Err("AppState bulunamadı".to_string())
@@ -163,7 +168,7 @@ async fn start(app: tauri::AppHandle, s: State<'_, AppState>, cfg: Config) -> Re
                 let _ = resilience::repair_wfp_and_network_filters();
                 std::thread::sleep(Duration::from_millis(300));
                 if let Some(state) = app_handle.try_state::<AppState>() {
-                    let mut eng = state.engine.lock().unwrap();
+                    let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
                     eng.start_worker(native_cfg)?;
                 }
             } else {
@@ -181,14 +186,31 @@ async fn start(app: tauri::AppHandle, s: State<'_, AppState>, cfg: Config) -> Re
 
         let _ = app_handle.emit("engine_state_changed", true);
         Ok::<(), String>(())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    });
+
+    // Never let a hung step (driver, PowerShell, network) hold the operation lock forever.
+    match tokio::time::timeout(Duration::from_secs(90), job).await {
+        Ok(joined) => {
+            let res = joined.map_err(|e| e.to_string())?;
+            if let Err(ref e) = res {
+                diag::error("start", e);
+                diag::report(&report_dir, "engine_start_failed", e, "start komutu");
+            }
+            res
+        }
+        Err(_) => {
+            let msg = "Başlatma 90 sn içinde tamamlanamadı (zaman aşımı).".to_string();
+            diag::error("start", &msg);
+            diag::report(&report_dir, "engine_start_timeout", &msg, "start komutu");
+            Err(msg)
+        }
+    }
 }
 
 #[tauri::command]
 async fn stop(app: tauri::AppHandle, s: State<'_, AppState>) -> Result<(), String> {
     let _guard = OP_LOCK.lock().await;
+    supervisor::DESIRED_ON.store(false, Ordering::SeqCst);
 
     let dir = s.dir.clone();
     let app_handle = app.clone();
@@ -198,7 +220,7 @@ async fn stop(app: tauri::AppHandle, s: State<'_, AppState>) -> Result<(), Strin
 
         // Phase 1: Stop worker - engine mutex held for ~2-5ms only!
         if let Some(state) = app_handle.try_state::<AppState>() {
-            let mut eng = state.engine.lock().unwrap();
+            let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
             eng.stop_worker();
             ENGINE_IS_ON.store(false, Ordering::SeqCst);
         }
@@ -664,7 +686,7 @@ fn full_application_shutdown(app: Option<&tauri::AppHandle>, state: Option<&AppS
         let _ = Command::new("net")
             .args(["stop", svc, "/y"])
             .creation_flags(0x0800_0000)
-            .output();
+            .output_t();
     }
 
     if let Some(app) = app {
@@ -797,7 +819,7 @@ fn get_machine_guid() -> String {
         if let Ok(out) = Command::new("reg")
             .args(&["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"])
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .output_t()
         {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
@@ -954,6 +976,16 @@ pub struct SendFeedbackPayload {
     pub message: String,
     pub attach_sys_info: bool,
     pub custom_webhook: Option<String>,
+}
+
+/// Collects a full diagnostic report (logs, system, network probe) and uploads it for analysis.
+#[tauri::command]
+async fn send_diagnostics_now(s: State<'_, AppState>) -> Result<String, String> {
+    let dir = s.dir.clone();
+    let state_txt = if ENGINE_IS_ON.load(Ordering::SeqCst) { "açık" } else { "kapalı" }.to_string();
+    tokio::task::spawn_blocking(move || diag::report_now(&dir, &state_txt))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1972,7 +2004,7 @@ pub async fn execute_apply_update(app: tauri::AppHandle, _dir: PathBuf, download
 
         // 1) Stop DPI engine worker quickly (~2ms) in memory before launching installer
         if let Some(state) = app_h.try_state::<AppState>() {
-            let mut eng = state.engine.lock().unwrap();
+            let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
             eng.ensure_relay(false);
             eng.stop_worker();
             ENGINE_IS_ON.store(false, Ordering::SeqCst);
@@ -2296,7 +2328,7 @@ async fn autotune(
         tokio::task::spawn_blocking(move || {
             if let Ok(native_cfg) = Engine::prepare_start(&dir, &bin, &cfg_cl) {
                 if let Some(state) = app_h.try_state::<AppState>() {
-                    let mut eng = state.engine.lock().unwrap();
+                    let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = eng.start_worker(native_cfg);
                     ENGINE_IS_ON.store(true, Ordering::SeqCst);
                 }
@@ -2354,7 +2386,7 @@ async fn autotune(
         tokio::task::spawn_blocking(move || {
             if let Ok(native_cfg) = Engine::prepare_start(&dir, &bin, &cfg_cl) {
                 if let Some(state) = app_h.try_state::<AppState>() {
-                    let mut eng = state.engine.lock().unwrap();
+                    let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = eng.start_worker(native_cfg);
                     ENGINE_IS_ON.store(true, Ordering::SeqCst);
                 }
@@ -2375,7 +2407,7 @@ async fn autotune(
         let app_h = app.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(state) = app_h.try_state::<AppState>() {
-                let mut eng = state.engine.lock().unwrap();
+                let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
                 eng.stop_worker();
                 ENGINE_IS_ON.store(false, Ordering::SeqCst);
             }
@@ -2694,6 +2726,7 @@ fn main() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from("data"));
+            diag::init(&dir);
             
             // Exhaustive pre-flight clean sweep: stop and cleanup any stale WinDivert driver instances,
             // flush leftover firewall rules, ensure no orphan processes or stuck states exist from prior sessions
@@ -2701,11 +2734,11 @@ fn main() {
             let _ = Command::new("sc.exe")
                 .args(["stop", "windivert"])
                 .creation_flags(0x0800_0000)
-                .output();
+                .output_t();
             let _ = Command::new("sc.exe")
                 .args(["stop", "windivert14"])
                 .creation_flags(0x0800_0000)
-                .output();
+                .output_t();
             engine::apply_quic_firewall_rule(false);
             engine::apply_gaming_network_tweaks(false);
             dns::clear_bypass_hosts();
@@ -2738,6 +2771,7 @@ fn main() {
             };
 
             let bin = engine_dir.join("winws.exe");
+            diag::set_engine_dir(engine_dir.clone());
 
             let boot_cfg = Config::load(&dir);
             HIDE_ON_BLUR.store(boot_cfg.hide_on_blur, Ordering::SeqCst);
@@ -2766,12 +2800,13 @@ fn main() {
                 let bin_cl = bin.clone();
                 let boot_cfg_cl = boot_cfg.clone();
                 tauri::async_runtime::spawn(async move {
+                    supervisor::DESIRED_ON.store(true, Ordering::SeqCst);
                     let _guard = OP_LOCK.lock().await;
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Ok(native_cfg) = Engine::prepare_start(&dir_cl, &bin_cl, &boot_cfg_cl) {
                             if let Some(state) = app_handle.try_state::<AppState>() {
                                 let start_res = {
-                                    let mut eng = state.engine.lock().unwrap();
+                                    let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
                                     eng.start_worker(native_cfg.clone())
                                 };
                                 let ok = match start_res {
@@ -2779,7 +2814,7 @@ fn main() {
                                     Err(err) if err.contains("kilitli") || err.contains("10") || err.contains("1072") => {
                                         let _ = resilience::repair_wfp_and_network_filters();
                                         std::thread::sleep(Duration::from_millis(300));
-                                        let mut eng = state.engine.lock().unwrap();
+                                        let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
                                         eng.start_worker(native_cfg).is_ok()
                                     }
                                     _ => false,
@@ -2800,88 +2835,8 @@ fn main() {
                 proxy::patch_discord_settings(None);
             }
 
-            // Background lightweight watchdog:
-            // 1. Checks if native packet engine died and restarts it if auto_healing is enabled.
-            // 2. Checks if Discord has a stalled/invalid session or updater hang and repairs it cleanly.
-            // When engine is OFF, never executes taskkill or acquires locks.
-            let app_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let mut last_discord_heal_ms: i64 = 0;
-                loop {
-                    tokio::time::sleep(Duration::from_secs(4)).await;
-                    let _guard = match OP_LOCK.try_lock() {
-                        Ok(g) => g,
-                        Err(_) => continue,
-                    };
-                    if !ENGINE_IS_ON.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    if let Some(state) = app_handle.try_state::<AppState>() {
-                        let is_alive = {
-                            if let Ok(eng) = state.engine.try_lock() {
-                                eng.is_on()
-                            } else {
-                                true
-                            }
-                        };
-                        let cfg = Config::load(&state.dir);
-                        if !is_alive {
-                            ENGINE_IS_ON.store(false, Ordering::SeqCst);
-                            if cfg.auto_healing {
-                                let dir = state.dir.clone();
-                                let bin = state.bin.clone();
-                                let app_cl = app_handle.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    if let Ok(native_cfg) = Engine::prepare_start(&dir, &bin, &cfg) {
-                                        if let Some(st) = app_cl.try_state::<AppState>() {
-                                            let start_res = {
-                                                let mut eng = st.engine.lock().unwrap();
-                                                eng.start_worker(native_cfg.clone())
-                                            };
-                                            let ok = match start_res {
-                                                Ok(_) => true,
-                                                Err(err) if err.contains("kilitli") || err.contains("10") || err.contains("1072") => {
-                                                    let _ = resilience::repair_wfp_and_network_filters();
-                                                    std::thread::sleep(Duration::from_millis(300));
-                                                    let mut eng = st.engine.lock().unwrap();
-                                                    eng.start_worker(native_cfg).is_ok()
-                                                }
-                                                _ => false,
-                                            };
-                                            if ok {
-                                                ENGINE_IS_ON.store(true, Ordering::SeqCst);
-                                                Engine::apply_post_start(&dir, &cfg);
-                                                let _ = app_cl.emit("watchdog_recovery", "Motor arka planda otomatik onarıldı.");
-                                                let _ = app_cl.emit("engine_state_changed", true);
-                                            }
-                                        }
-                                    }
-                                }).await;
-                            }
-                        } else if cfg.auto_healing && cfg.enabled_apps.iter().any(|a| a == "discord") {
-                            let now = now_ms();
-                            // Debounce healing actions to at most once every 60 seconds
-                            if now - last_discord_heal_ms > 60_000 {
-                                let should_heal = tokio::task::spawn_blocking(move || {
-                                    if !proxy::is_discord_running() {
-                                        return false;
-                                    }
-                                    proxy::has_discord_stalled_session()
-                                }).await.unwrap_or(false);
-
-                                if should_heal {
-                                    last_discord_heal_ms = now_ms();
-                                    let app_cl = app_handle.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        let _ = proxy::repair_and_restart_discord();
-                                        let _ = app_cl.emit("watchdog_recovery", "Askıda kalan Discord oturumu otomatik olarak onarıldı ve yeniden başlatıldı.");
-                                    }).await.ok();
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+            // Engine supervisor: liveness, active connectivity probes and bounded self-repair ladder.
+            tauri::async_runtime::spawn(supervisor::run(app.handle().clone()));
 
             // Tray setup
             let show_i = MenuItem::with_id(app, "toggle", "Aç / Gizle", true, None::<&str>)?;
@@ -2915,13 +2870,14 @@ fn main() {
                             let app_cl = app.clone();
                             tauri::async_runtime::spawn(async move {
                                 let _guard = OP_LOCK.lock().await;
+                                supervisor::DESIRED_ON.store(!is_currently_on, Ordering::SeqCst);
                                 if is_currently_on {
                                     let app_h = app_cl.clone();
                                     let dir_cl = dir.clone();
                                     let _ = tokio::task::spawn_blocking(move || {
                                         restore_all_boosted_game_priorities();
                                         if let Some(st) = app_h.try_state::<AppState>() {
-                                            if let Ok(mut eng) = st.engine.lock() {
+                                            if let Ok(mut eng) = Ok::<_, ()>(st.engine.lock().unwrap_or_else(|e| e.into_inner())) {
                                                 eng.stop_worker();
                                             }
                                         }
@@ -2937,7 +2893,7 @@ fn main() {
                                     let _ = tokio::task::spawn_blocking(move || {
                                         if let Ok(native_cfg) = Engine::prepare_start(&dir_cl, &bin_cl, &cfg) {
                                             if let Some(st) = app_h.try_state::<AppState>() {
-                                                if let Ok(mut eng) = st.engine.lock() {
+                                                if let Ok(mut eng) = Ok::<_, ()>(st.engine.lock().unwrap_or_else(|e| e.into_inner())) {
                                                     if eng.start_worker(native_cfg).is_ok() {
                                                         ENGINE_IS_ON.store(true, Ordering::SeqCst);
                                                         drop(eng);
@@ -3198,6 +3154,7 @@ fn main() {
             play_sound,
             get_system_identity,
             send_discord_feedback,
+            send_diagnostics_now,
             check_elevation,
             request_elevation,
             check_antivirus_health,

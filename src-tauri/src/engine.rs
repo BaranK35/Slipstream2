@@ -2,6 +2,7 @@
 //! Zero proxy overhead: traffic is handled at the kernel packet layer via WinDivert.
 //! System proxy and network adapter DNS are NEVER modified.
 
+use crate::diag::CmdTimeout;
 use crate::{dns, isp, profiles, proxy};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -104,6 +105,10 @@ pub struct Config {
     // === Yapılandırma ve Varsayılan Sürümü (Tek seferlik geçişler için) ===
     #[serde(default)]
     pub app_defaults_version: u32,
+
+    // === Otomatik Tanı Raporu (hata anında log gönderimi) ===
+    #[serde(default = "default_true")]
+    pub auto_send_diagnostics: bool,
 }
 
 impl Default for Config {
@@ -115,7 +120,7 @@ impl Default for Config {
             custom_platforms: vec![default_gofile_platform()],
             custom_domains: vec![],
             custom_exes: vec![],
-            manage_dns: true,
+            manage_dns: false,
             auto_start_pc: true,
             start_minimized: true,
             auto_connect: true,
@@ -129,7 +134,8 @@ impl Default for Config {
             auto_update: true,
             process_detection_mode: false,
             feedback_webhook: String::new(),
-            app_defaults_version: 4,
+            app_defaults_version: 5,
+            auto_send_diagnostics: true,
         }
     }
 }
@@ -151,11 +157,17 @@ impl Config {
             return cfg;
         }
 
-        // Existing configuration: preserve user settings strictly without resetting to defaults
-        let mut cfg: Self = fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        // Existing configuration: preserve user settings strictly without resetting to defaults.
+        // A corrupt file is backed up (never silently discarded) before falling back to defaults.
+        let raw = fs::read_to_string(&config_path).unwrap_or_default();
+        let mut cfg: Self = match serde_json::from_str(&raw) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::copy(&config_path, dir.join("config.json.corrupt"));
+                crate::diag::error("config", &format!("config.json okunamadı, varsayılanlar kullanılıyor: {e}"));
+                Self::default()
+            }
+        };
 
         // One-time migration for existing users:
         // Set default enabled apps to strictly ["discord", "roblox"] + preserve any custom platforms
@@ -201,6 +213,18 @@ impl Config {
                 cfg.enabled_apps.push("gofile".to_string());
             }
             cfg.app_defaults_version = 4;
+            let _ = fs::write(
+                &config_path,
+                serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+            );
+        }
+
+        // One-time v5 migration: stop rewriting the DNS of every network adapter by default. The kernel DNS shield
+        // and hosts-level clean IPs already neutralize poisoning without touching system-wide DNS (which slowed or
+        // broke unrelated sites on some connections).
+        if cfg.app_defaults_version < 5 {
+            cfg.manage_dns = false;
+            cfg.app_defaults_version = 5;
             let _ = fs::write(
                 &config_path,
                 serde_json::to_string_pretty(&cfg).unwrap_or_default(),
@@ -262,7 +286,7 @@ pub fn get_canonical_app_exe() -> String {
             "InstallLocation",
         ])
         .creation_flags(0x0800_0000)
-        .output();
+        .output_t();
     if let Ok(out) = uninst_query {
         let text = String::from_utf8_lossy(&out.stdout);
         let path_str = extract_exe_path_from_cmd(&text);
@@ -352,7 +376,7 @@ pub fn set_windows_autostart(enable: bool, start_minimized: bool) -> Result<(), 
                 "/f",
             ])
             .creation_flags(0x0800_0000)
-            .output();
+            .output_t();
     }
 
     if enable {
@@ -407,7 +431,7 @@ pub fn set_windows_autostart(enable: bool, start_minimized: bool) -> Result<(), 
         let _ = Command::new("schtasks.exe")
             .args(["/delete", "/tn", "Slipstream", "/f"])
             .creation_flags(0x0800_0000)
-            .output();
+            .output_t();
 
         // 2. Delete HKCU Run entry
         let _ = Command::new("reg.exe")
@@ -419,7 +443,7 @@ pub fn set_windows_autostart(enable: bool, start_minimized: bool) -> Result<(), 
                 "/f",
             ])
             .creation_flags(0x0800_0000)
-            .output();
+            .output_t();
     }
     Ok(())
 }
@@ -442,7 +466,7 @@ pub fn repair_and_sync_autostart(auto_start_pc: bool, start_minimized: bool) {
                 "/f",
             ])
             .creation_flags(0x0800_0000)
-            .output();
+            .output_t();
     }
 
     // 2. Clean up any stale shortcuts in the Windows Startup folder
@@ -469,7 +493,7 @@ pub fn repair_and_sync_autostart(auto_start_pc: bool, start_minimized: bool) {
         let sch_query = Command::new("schtasks.exe")
             .args(["/query", "/tn", "Slipstream", "/fo", "list", "/v"])
             .creation_flags(0x0800_0000)
-            .output();
+            .output_t();
 
         let sch_needs_repair = match sch_query {
             Ok(ref o) if o.status.success() => {
@@ -488,7 +512,7 @@ pub fn repair_and_sync_autostart(auto_start_pc: bool, start_minimized: bool) {
                 "Slipstream",
             ])
             .creation_flags(0x0800_0000)
-            .output()
+            .output_t()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
 
@@ -579,7 +603,7 @@ pub fn ensure_windows_search_integration() {
             let _ = Command::new("cscript.exe")
                 .args(["//nologo", &temp_vbs.to_string_lossy()])
                 .creation_flags(0x0800_0000)
-                .output();
+                .output_t();
             let _ = std::fs::remove_file(temp_vbs);
         }
     }
@@ -599,12 +623,12 @@ pub fn ensure_windows_search_integration() {
             let _ = Command::new("reg.exe")
                 .args(["add", &key, "/ve", "/d", &canonical_exe, "/f"])
                 .creation_flags(0x0800_0000)
-                .output();
+                .output_t();
             if !exe_dir.is_empty() {
                 let _ = Command::new("reg.exe")
                     .args(["add", &key, "/v", "Path", "/d", &exe_dir, "/f"])
                     .creation_flags(0x0800_0000)
-                    .output();
+                    .output_t();
             }
         }
     }
@@ -622,7 +646,7 @@ pub fn is_windows_autostart() -> bool {
     let sch_out = Command::new("schtasks.exe")
         .args(["/query", "/tn", "Slipstream", "/fo", "list", "/v"])
         .creation_flags(0x0800_0000)
-        .output();
+        .output_t();
 
     if let Ok(o) = sch_out {
         if o.status.success() {
@@ -646,7 +670,7 @@ pub fn is_windows_autostart() -> bool {
             "Slipstream",
         ])
         .creation_flags(0x0800_0000)
-        .output()
+        .output_t()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
 
@@ -686,18 +710,18 @@ pub fn apply_gaming_network_tweaks(enable: bool) {
             let _ = Command::new("reg.exe")
                 .args(["add", sys_profile_key, "/v", "NetworkThrottlingIndex", "/t", "REG_DWORD", "/d", "0xFFFFFFFF", "/f"])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .output_t();
 
             let _ = Command::new("reg.exe")
                 .args(["add", sys_profile_key, "/v", "SystemResponsiveness", "/t", "REG_DWORD", "/d", "0", "/f"])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .output_t();
 
             // 2) Query network interface subkeys and apply TcpAckFrequency = 1 and TCPNoDelay = 1
             if let Ok(out) = Command::new("reg.exe")
                 .args(["query", interfaces_key])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output()
+                .output_t()
             {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
@@ -708,11 +732,11 @@ pub fn apply_gaming_network_tweaks(enable: bool) {
                         let _ = Command::new("reg.exe")
                             .args(["add", &full_sub, "/v", "TcpAckFrequency", "/t", "REG_DWORD", "/d", "1", "/f"])
                             .creation_flags(CREATE_NO_WINDOW)
-                            .output();
+                            .output_t();
                         let _ = Command::new("reg.exe")
                             .args(["add", &full_sub, "/v", "TCPNoDelay", "/t", "REG_DWORD", "/d", "1", "/f"])
                             .creation_flags(CREATE_NO_WINDOW)
-                            .output();
+                            .output_t();
                     }
                 }
             }
@@ -721,27 +745,27 @@ pub fn apply_gaming_network_tweaks(enable: bool) {
             let _ = Command::new("netsh")
                 .args(["int", "tcp", "set", "global", "autotuninglevel=normal"])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .output_t();
             let _ = Command::new("netsh")
                 .args(["int", "tcp", "set", "global", "rss=enabled"])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .output_t();
         } else {
             // Restore clean Windows defaults
             let _ = Command::new("reg.exe")
                 .args(["add", sys_profile_key, "/v", "NetworkThrottlingIndex", "/t", "REG_DWORD", "/d", "10", "/f"])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .output_t();
 
             let _ = Command::new("reg.exe")
                 .args(["add", sys_profile_key, "/v", "SystemResponsiveness", "/t", "REG_DWORD", "/d", "20", "/f"])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .output_t();
 
             if let Ok(out) = Command::new("reg.exe")
                 .args(["query", interfaces_key])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output()
+                .output_t()
             {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
@@ -752,11 +776,11 @@ pub fn apply_gaming_network_tweaks(enable: bool) {
                         let _ = Command::new("reg.exe")
                             .args(["delete", &full_sub, "/v", "TcpAckFrequency", "/f"])
                             .creation_flags(CREATE_NO_WINDOW)
-                            .output();
+                            .output_t();
                         let _ = Command::new("reg.exe")
                             .args(["delete", &full_sub, "/v", "TCPNoDelay", "/f"])
                             .creation_flags(CREATE_NO_WINDOW)
-                            .output();
+                            .output_t();
                     }
                 }
             }
@@ -905,6 +929,12 @@ pub fn assign_process_to_job(job: isize, process_handle: isize) -> bool {
     unsafe { AssignProcessToJobObject(job, process_handle) != 0 }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct EngineHealth {
+    pub native_ok: bool,
+    pub shield_ok: bool,
+}
+
 pub struct Engine {
     pub dir: PathBuf,
     pub bin: PathBuf,
@@ -995,22 +1025,28 @@ pub struct EngineWorkerConfig {
     pub log_file: PathBuf,
 }
 
-/// Collects executable names strictly from currently enabled custom platforms
-/// so disabled or deleted apps/browsers never remain active in ProcessTracker.
+/// Collects executable names strictly from currently enabled custom platforms. Browsers are excluded on purpose:
+/// a browser tunnel would desync EVERY site it opens (slow / broken pages); browsers are served by the
+/// hostlist + DNS-poison detection instead, so unrelated sites stay untouched.
 pub fn collect_active_custom_exes(cfg: &Config) -> Vec<String> {
     let mut exes = Vec::new();
     for plat in &cfg.custom_platforms {
         if cfg.enabled_apps.iter().any(|e| e == &plat.id) {
-            if let Some(ref exe) = plat.exe_name {
-                let clean = exe.trim();
-                if !clean.is_empty() && !exes.iter().any(|x: &String| x.eq_ignore_ascii_case(clean)) {
-                    exes.push(clean.to_string());
-                }
-            } else if let Some(ref path) = plat.exe_path {
-                if let Some(fname) = Path::new(path).file_name().and_then(|n| n.to_str()) {
-                    if !fname.is_empty() && !exes.iter().any(|x: &String| x.eq_ignore_ascii_case(fname)) {
-                        exes.push(fname.to_string());
-                    }
+            let name = plat
+                .exe_name
+                .clone()
+                .or_else(|| {
+                    plat.exe_path
+                        .as_ref()
+                        .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+                });
+            if let Some(n) = name {
+                let clean = n.trim().to_string();
+                if !clean.is_empty()
+                    && !crate::apps::is_browser(&clean, &clean)
+                    && !exes.iter().any(|x: &String| x.eq_ignore_ascii_case(&clean))
+                {
+                    exes.push(clean);
                 }
             }
         }
@@ -1031,14 +1067,18 @@ impl Engine {
         }
     }
 
-    /// True while the engine is running.
+    /// True while the engine is running (native DPI thread alive; DNS shield alive if it was started).
     pub fn is_on(&self) -> bool {
-        if let Some(ref c) = self.child {
-            let pid = c.id();
-            crate::get_running_processes().iter().any(|p| p.pid == pid)
-        } else {
-            self.native_worker.as_ref().map(|w| w.is_running()).unwrap_or(false)
-        }
+        let h = self.health();
+        h.native_ok && h.shield_ok
+    }
+
+    /// Detailed health snapshot used by the supervisor.
+    pub fn health(&self) -> EngineHealth {
+        let native_ok = self.native_worker.as_ref().map(|w| w.is_running()).unwrap_or(false);
+        // A shield that never started (e.g. driver refused 2nd handle) is non-fatal; a shield that died is not.
+        let shield_ok = self.dns_shield.as_ref().map(|s| s.is_running()).unwrap_or(true);
+        EngineHealth { native_ok, shield_ok }
     }
 
     /// Returns the PID of the active engine, if running.
@@ -1237,7 +1277,8 @@ impl Engine {
         dns::apply_bypass_hosts(cfg);
         proxy::patch_discord_settings(None);
         apply_gaming_network_tweaks(cfg.gaming_mode);
-        apply_quic_firewall_rule(true);
+        // Never block UDP 443 globally: that forced ALL programs off QUIC/HTTP3 and slowed unrelated traffic.
+        apply_quic_firewall_rule(false);
     }
 
     /// Forcefully terminates any orphan winws.exe or conflicting DPI bypass processes to free WinDivert driver handles.
@@ -1258,7 +1299,7 @@ impl Engine {
                     let _ = Command::new("taskkill")
                         .args(["/IM", p, "/T", "/F"])
                         .creation_flags(0x0800_0000)
-                        .output();
+                        .output_t();
                 }
             }
             if found {
@@ -1284,7 +1325,7 @@ impl Engine {
                     let _ = Command::new("taskkill")
                         .args(["/PID", &p.pid.to_string(), "/F"])
                         .creation_flags(0x0800_0000)
-                        .output();
+                        .output_t();
                 }
             }
             if found {
@@ -1362,7 +1403,7 @@ pub fn apply_quic_firewall_rule(block: bool) {
     let _ = Command::new("netsh")
         .args(["advfirewall", "firewall", "delete", "rule", "name=Slipstream-Block-QUIC"])
         .creation_flags(0x0800_0000)
-        .output();
+        .output_t();
     if block {
         let _ = Command::new("netsh")
             .args([
@@ -1377,7 +1418,7 @@ pub fn apply_quic_firewall_rule(block: bool) {
                 "remoteport=443",
             ])
             .creation_flags(0x0800_0000)
-            .output();
+            .output_t();
     }
 }
 
@@ -1398,14 +1439,14 @@ mod tests {
     fn test_config_fresh_install_defaults() {
         let cfg = Config::default();
         assert_eq!(cfg.enabled_apps, vec!["discord".to_string(), "roblox".to_string(), "gofile".to_string()], "Default enabled apps: discord, roblox and the single extra default platform");
-        assert_eq!(cfg.app_defaults_version, 4, "Fresh install must set app_defaults_version to 4");
+        assert_eq!(cfg.app_defaults_version, 5, "Fresh install must set app_defaults_version to 5");
         assert!(cfg.auto_update, "auto_update must be true on fresh install");
         assert!(cfg.auto_start_pc, "auto_start_pc must be true on fresh install");
         assert!(cfg.hide_on_blur, "hide_on_blur must be true on fresh install");
         assert!(cfg.auto_connect, "auto_connect must be true on fresh install");
         assert!(cfg.start_minimized, "start_minimized must be true on fresh install");
         assert!(cfg.minimize_to_tray, "minimize_to_tray must be true on fresh install");
-        assert!(cfg.manage_dns, "manage_dns must be true on fresh install");
+        assert!(!cfg.manage_dns, "manage_dns must be false on fresh install (no system-wide DNS rewrite)");
         assert!(!cfg.gaming_mode, "gaming_mode must default to false");
         assert!(!cfg.game_priority_boost, "game_priority_boost must default to false");
         assert!(!cfg.sound_enabled, "sound_enabled must default to false");
@@ -1450,7 +1491,7 @@ mod tests {
 
         // 4) Subsequent load must NEVER touch user choices!
         let reloaded = Config::load(&temp_dir);
-        assert_eq!(reloaded.app_defaults_version, 4);
+        assert_eq!(reloaded.app_defaults_version, 5);
         assert_eq!(reloaded.enabled_apps, vec!["discord".to_string(), "youtube".to_string()], "User preferences must be strictly preserved");
 
         let _ = fs::remove_dir_all(&temp_dir);

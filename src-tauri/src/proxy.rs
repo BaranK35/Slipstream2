@@ -2,6 +2,7 @@
 //! Strictly leaves Windows WinINET proxy and network adapter DNS untouched.
 //! Eliminates proxy overhead for 0-ping, 0-lag kernel packet processing via WinDivert.
 
+use crate::diag::CmdTimeout;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -105,7 +106,7 @@ pub fn flush_dns_cache() {
     let _ = Command::new("ipconfig")
         .arg("/flushdns")
         .creation_flags(0x0800_0000)
-        .output();
+        .output_t();
 }
 
 /// Resolves a hostname using DNS-over-HTTPS with configurable provider and TTL caching.
@@ -223,7 +224,7 @@ pub fn clean_stale_proxy() {
             "ProxyServer",
         ])
         .creation_flags(0x0800_0000)
-        .output()
+        .output_t()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
 
@@ -241,7 +242,7 @@ pub fn clean_stale_proxy() {
                 "/f",
             ])
             .creation_flags(0x0800_0000)
-            .output();
+            .output_t();
 
         let _ = Command::new("reg.exe")
             .args([
@@ -252,14 +253,14 @@ pub fn clean_stale_proxy() {
                 "/f",
             ])
             .creation_flags(0x0800_0000)
-            .output();
+            .output_t();
     }
 
     // Clean any leftover proxy environment variables
     let env_query = Command::new("reg.exe")
         .args(["query", r"HKCU\Environment"])
         .creation_flags(0x0800_0000)
-        .output()
+        .output_t()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
 
@@ -268,7 +269,7 @@ pub fn clean_stale_proxy() {
             let _ = Command::new("reg.exe")
                 .args(["delete", r"HKCU\Environment", "/v", key, "/f"])
                 .creation_flags(0x0800_0000)
-                .output();
+                .output_t();
         }
     }
 
@@ -542,7 +543,7 @@ pub fn repair_and_restart_discord() -> Result<(), String> {
         let _ = Command::new("taskkill")
             .args(["/IM", exe, "/T", "/F"])
             .creation_flags(0x0800_0000)
-            .output();
+            .output_t();
     }
 
     for _ in 0..25 {
@@ -924,7 +925,7 @@ pub fn is_proxy_enabled() -> bool {
             "ProxyEnable",
         ])
         .creation_flags(0x0800_0000)
-        .output()
+        .output_t()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
 
@@ -1045,7 +1046,7 @@ pub async fn check_network_health(provider: &str) -> NetworkHealth {
     let windivert_driver_ok = Command::new("sc")
         .args(["query", "WinDivert"])
         .creation_flags(0x0800_0000)
-        .output()
+        .output_t()
         .map(|o| {
             let s = String::from_utf8_lossy(&o.stdout);
             s.contains("WinDivert") || s.contains("STATE")

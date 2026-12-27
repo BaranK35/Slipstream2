@@ -3,6 +3,7 @@
 //! Completely neutralizes ISP DNS poisoning (e.g. Türk Telekom 195.175.254.2 block)
 //! by injecting clean IP mappings directly into the Windows hosts file during active bypass.
 
+use crate::diag::CmdTimeout;
 use std::{
     fs,
     os::windows::process::CommandExt,
@@ -146,7 +147,7 @@ fn ps(script: &str) -> String {
     Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
         .creation_flags(0x0800_0000)
-        .output()
+        .output_t()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default()
 }
@@ -156,7 +157,7 @@ pub fn flush() {
     let _ = Command::new("ipconfig")
         .arg("/flushdns")
         .creation_flags(0x0800_0000)
-        .output();
+        .output_t();
 }
 
 #[allow(clippy::permissions_set_readonly_false)]

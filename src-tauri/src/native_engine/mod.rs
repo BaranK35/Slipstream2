@@ -131,7 +131,8 @@ impl NativeWorkerHandle {
             }
         }
         if let Some(jh) = self.join_handle.take() {
-            let _ = jh.join();
+            // Never block the caller forever if the driver refuses to release a pending recv.
+            crate::diag::join_timeout(jh, Duration::from_secs(3), "native-engine");
         }
     }
 }
@@ -153,10 +154,22 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
     let dll_p = config.dll_path.clone();
     let api = WinDivertApi::load(dll_p.as_deref())?;
 
-    // WinDivert filter: capture TCP 80 and 443 outbound non-loopback non-impostor.
-    // Focusing purely on TCP guarantees zero interference with UDP gaming, Discord voice, and browser QUIC.
-    let filter = "outbound && !loopback && !impostor && (tcp.DstPort == 80 || tcp.DstPort == 443)";
-    let handle = Arc::new(api.open(filter, WINDIVERT_LAYER_NETWORK, 1000, 0)?);
+    // WinDivert filter: capture ONLY the packets that can matter for DPI bypass — the first payload packet of a
+    // TLS handshake (ClientHello, record type 22) on 443 and HTTP requests on 80. Bulk data / ACK-only / application
+    // data packets never enter user space, so unrelated traffic keeps native speed with zero added latency.
+    // Falls back to the broad filter only if the driver cannot compile payload expressions.
+    let narrow = "outbound && !loopback && !impostor && tcp && tcp.PayloadLength > 0 && ((tcp.DstPort == 443 && tcp.Payload[0] == 22) || tcp.DstPort == 80)";
+    let wide = "outbound && !loopback && !impostor && (tcp.DstPort == 80 || tcp.DstPort == 443)";
+    let handle = match api.open(narrow, WINDIVERT_LAYER_NETWORK, 1000, 0) {
+        Ok(h) => {
+            crate::diag::info("engine", "Dar paket filtresi (sadece TLS ClientHello / HTTP istek) aktif");
+            Arc::new(h)
+        }
+        Err(e) => {
+            crate::diag::warn("engine", &format!("Dar filtre açılamadı ({e}); geniş filtreye dönülüyor"));
+            Arc::new(api.open(wide, WINDIVERT_LAYER_NETWORK, 1000, 0)?)
+        }
+    };
 
     // Maximize WinDivert driver queue capacity and timeout to prevent dropped packets under heavy traffic
     handle.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
@@ -199,9 +212,17 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
             let mut packet_buf = vec![0u8; 65536];
             let mut addr = WinDivertAddress::default();
 
+            let mut panic_count: u32 = 0;
+            let mut consecutive_errors: u32 = 0;
+            crate::diag::info("engine", &format!("Yerel DPI motoru döngüsü başladı (hostlist={}, exe={})", matcher.len(), config.custom_exes.len()));
+
+            // Supervised receive loop: a panic while handling one packet must never kill the engine.
+            loop {
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             while !thread_stop.load(Ordering::Relaxed) {
                 match thread_handle.recv(&mut packet_buf, &mut addr) {
                     Ok(len) => {
+                        consecutive_errors = 0;
                         thread_stats.packets_intercepted.fetch_add(1, Ordering::Relaxed);
                         thread_stats.bytes_processed.fetch_add(len as u64, Ordering::Relaxed);
 
@@ -400,7 +421,10 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
 
                                         thread_stats.packets_desynced.fetch_add(1, Ordering::Relaxed);
 
-                                        if let Some(ref mut w) = log_writer {
+                                        if let (Some(w), true) = (
+                                            log_writer.as_mut(),
+                                            thread_stats.packets_desynced.load(Ordering::Relaxed) < 400,
+                                        ) {
                                             let proto_tag = if is_tls { "TLS SNI" } else { "HTTP Host" };
                                             let exe_tag = if is_custom_exe { " [Custom EXE Tunnel]" } else { "" };
                                             let _ = writeln!(
@@ -431,9 +455,28 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                             break;
                         }
                         thread_stats.errors.fetch_add(1, Ordering::Relaxed);
+                        consecutive_errors += 1;
+                        if consecutive_errors > 500 {
+                            crate::diag::error("engine", &format!("WinDivert recv sürekli hata veriyor (son kod {code}); motor yeniden başlatılacak"));
+                            break;
+                        }
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
+            }
+            }));
+            match run {
+                Ok(_) => break,
+                Err(_) => {
+                    panic_count += 1;
+                    thread_stats.errors.fetch_add(1, Ordering::Relaxed);
+                    crate::diag::error("engine", &format!("Paket işleme paniği yakalandı ({panic_count}); döngü sürdürülüyor"));
+                    if panic_count >= 25 || thread_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
             }
 
             if let Some(ref mut w) = log_writer {

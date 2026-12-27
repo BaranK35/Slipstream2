@@ -4,6 +4,24 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.5.4": {
+    tr: [
+      "İlgisiz Trafiğe Sıfır Etki: Paket yakalama yalnızca TLS ClientHello ve HTTP isteklerine daraltıldı; eklenmemiş siteler ve uygulamalar tam hızda, hiç müdahale edilmeden çalışır.",
+      "Genel UDP 443 (QUIC) engeli ve sistem genelinde DNS değiştirme kaldırıldı; internet yavaşlaması ve bazı sayfaların yüklenmemesi sorunları giderildi.",
+      "Tarayıcılar artık tüm siteleri değil yalnızca engelli/eklenen alan adlarını işler; DNS kalkanı sadece sahte (zehirli) yanıtları düzeltir.",
+      "Kendini Onaran Motor: Motor bileşenleri sürekli izlenir; takılma, çökme veya bağlantı kaybında kademeli otomatik onarım (yeniden başlat, sürücü sıfırla, strateji değiştir) devreye girer.",
+      "Kilitlenme Koruması: Tüm sistem komutları ve iş parçacığı kapatmaları zaman aşımıyla sınırlandı; bozuk kilitler ve paket işleme hataları artık motoru durdurmaz.",
+      "Otomatik Tanı Raporu: Ciddi hatalarda kişisel bilgi içermeyen tanı logu geliştiriciye gönderilir (Ayarlar'dan kapatılabilir) ve 'Logları Şimdi Gönder' düğmesi eklendi."
+    ],
+    en: [
+      "Zero Impact on Unrelated Traffic: Packet capture is narrowed to TLS ClientHello and HTTP requests only; sites and apps that are not added run at full speed, untouched.",
+      "Removed the global UDP 443 (QUIC) block and system-wide DNS rewriting; fixes internet slowdowns and pages that failed to load.",
+      "Browsers now process only blocked/added domains instead of every site; the DNS shield only fixes forged (poisoned) answers.",
+      "Self-Healing Engine: Engine components are continuously monitored; on stalls, crashes or lost connectivity a staged automatic repair kicks in (restart, driver reset, strategy rotation).",
+      "Lock-up Protection: All system commands and thread shutdowns are time-bounded; poisoned locks and packet-handling errors no longer stop the engine.",
+      "Automatic Diagnostics: On serious errors a diagnostic log without personal data is sent to the developer (can be disabled in Settings), plus a 'Send logs now' button."
+    ]
+  },
   "0.5.3": {
     tr: [
       "Çekirdek Seviyesinde DNS Zehirlenmesi Kalkanı: İSS kaynaklı sahte IPv4 ve IPv6 DNS yanıtları paket katmanında tespit edilip gerçek adresle değiştirilir; DNS ayarı kapalıyken bile ek bir özellik gerekmeden çalışır.",

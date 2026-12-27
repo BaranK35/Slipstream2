@@ -68,7 +68,7 @@ impl DnsShieldHandle {
             }
         }
         if let Some(jh) = self.join_handle.take() {
-            let _ = jh.join();
+            crate::diag::join_timeout(jh, Duration::from_secs(3), "dns-shield");
         }
     }
 }
@@ -87,10 +87,6 @@ pub fn is_poisoned_ipv4(ip: Ipv4Addr) -> bool {
     if o[0] == 195 && o[1] == 175 && o[2] == 254 {
         return true;
     }
-    // Null route / sinkhole poisoning
-    if ip.is_unspecified() {
-        return true;
-    }
     false
 }
 
@@ -100,10 +96,6 @@ pub fn is_poisoned_ipv6(ip: Ipv6Addr) -> bool {
     let segs = ip.segments();
     // Türk Telekom / BTK IPv6 block page range: 2a01:358:4014:a00::/64 (specifically ::3)
     if segs[0] == 0x2a01 && segs[1] == 0x0358 && segs[2] == 0x4014 && segs[3] == 0x0a00 {
-        return true;
-    }
-    // Null route / sinkhole poisoning
-    if ip.is_unspecified() {
         return true;
     }
     false
@@ -515,12 +507,17 @@ pub fn start_dns_shield(
                     .unwrap_or_else(|_| reqwest::blocking::Client::new()),
             );
 
-            let mut packet_buf = vec![0u8; 4096];
+            let mut packet_buf = vec![0u8; 65535];
             let mut addr = WinDivertAddress::default();
 
+            let mut panic_count: u32 = 0;
+            let mut consecutive_errors: u32 = 0;
+            loop {
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             while !thread_stop.load(Ordering::Relaxed) {
                 match thread_handle.recv(&mut packet_buf, &mut addr) {
                     Ok(len) => {
+                        consecutive_errors = 0;
                         thread_stats.packets_seen.fetch_add(1, Ordering::Relaxed);
                         let raw = &packet_buf[..len];
 
@@ -559,8 +556,10 @@ pub fn start_dns_shield(
                         let is_target = matcher.matches(&insp.qname)
                             || matches_dynamic_domain(&dynamic_domains, &insp.qname);
 
-                        // Fast path: unblocked, non-poisoned domain (Steam, banking, games, LAN) -> <5µs passthrough!
-                        if !is_poisoned && !is_target {
+                        // Fast path: ONLY forged (ISP-poisoned) answers are ever rewritten. Every legitimate DNS
+                        // answer (including for added sites) passes untouched with zero added latency.
+                        let _ = is_target;
+                        if !is_poisoned {
                             let _ = thread_handle.send(raw, &addr);
                             continue;
                         }
@@ -650,9 +649,27 @@ pub fn start_dns_shield(
                         if thread_stop.load(Ordering::Relaxed) || code == 995 || code == 6 || code == 232 {
                             break;
                         }
+                        consecutive_errors += 1;
+                        if consecutive_errors > 500 {
+                            crate::diag::error("dns-shield", &format!("WinDivert recv sürekli hata veriyor (son kod {code})"));
+                            break;
+                        }
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
+            }
+            }));
+            match run {
+                Ok(_) => break,
+                Err(_) => {
+                    panic_count += 1;
+                    crate::diag::error("dns-shield", &format!("DNS paketi işleme paniği yakalandı ({panic_count})"));
+                    if panic_count >= 25 || thread_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
             }
 
             if let Ok(mut guard) = thread_active_slot.lock() {
