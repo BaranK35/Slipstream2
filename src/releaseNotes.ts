@@ -4,6 +4,16 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.5.7": {
+    tr: [
+      "Kesintisiz Hibrit Motor (Anti-Cheat ve Antivirüs Koruması): EasyAntiCheat / Vanguard gibi oyun korumaları WinDivert ağ katmanını kilitlediğinde veya üçüncü parti güvenlik yazılımı sürücüyü engellediğinde, Slipstream artık otomatik olarak dahili kullanıcı modu TLS-parçalama + DoH motoruna geçerek bağlantıyı kesintisiz sürdürür.",
+      "Sadece Seçili Alan Adlarına Yönlendirme (PAC): Yedek motor aktifken yalnızca aktif listedeki servisler (Discord, Roblox, Gofile ve eklediğiniz alan adları) yerel aktarıcıdan geçer; oyunlar ve diğer tüm siteler doğrudan (DIRECT) tam hızda çalışır."
+    ],
+    en: [
+      "Seamless Hybrid Engine (Anti-Cheat & Antivirus Resilience): Whenever kernel anti-cheats (EasyAntiCheat / Vanguard) lock the WinDivert WFP layer or security software restricts the driver, Slipstream automatically switches to its built-in pure user-mode TLS-fragmentation + DoH engine with zero downtime.",
+      "Hostlist-Only PAC Routing: While the fallback engine is active, only active hostlist domains traverse the local relay; games and all unrelated websites stay DIRECT at native speed."
+    ]
+  },
   "0.5.6": {
     tr: [
       "Antivirüs / Windows Defender Yanlış Pozitif Düzeltmesi: Artık kullanılmayan eski winws.exe ve cygwin1.dll bileşenleri ile gömülü ikili çıkarma mekanizması uygulamadan ve kurulum paketinden tamamen kaldırıldı.",

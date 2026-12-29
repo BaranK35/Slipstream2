@@ -899,6 +899,7 @@ pub struct Engine {
     pub bin: PathBuf,
     pub native_worker: Option<crate::native_engine::NativeWorkerHandle>,
     pub dns_shield: Option<crate::native_engine::dns_shield::DnsShieldHandle>,
+    pub user_proxy: Option<crate::native_engine::user_proxy::UserProxyHandle>,
     child: Option<Child>,
     relay_stop: Option<Arc<AtomicBool>>,
     job_handle: Option<isize>,
@@ -982,6 +983,7 @@ pub struct EngineWorkerConfig {
     pub hostlist: Vec<String>,
     pub active_custom_exes: Vec<String>,
     pub desync_params: crate::native_engine::desync::DesyncParams,
+    pub doh_provider: String,
     pub log_file: PathBuf,
 }
 
@@ -1021,13 +1023,14 @@ impl Engine {
             bin,
             native_worker: None,
             dns_shield: None,
+            user_proxy: None,
             child: None,
             relay_stop: None,
             job_handle: create_kill_on_close_job(),
         }
     }
 
-    /// True while the engine is running (native DPI thread alive; DNS shield alive if it was started).
+    /// True while the engine is running (native WinDivert DPI thread OR user-mode TLS-split fallback alive).
     #[allow(dead_code)]
     pub fn is_on(&self) -> bool {
         let h = self.health();
@@ -1036,9 +1039,14 @@ impl Engine {
 
     /// Detailed health snapshot used by the supervisor.
     pub fn health(&self) -> EngineHealth {
-        let native_ok = self.native_worker.as_ref().map(|w| w.is_running()).unwrap_or(false);
-        // A shield that never started (e.g. driver refused 2nd handle) is non-fatal; a shield that died is not.
-        let shield_ok = self.dns_shield.as_ref().map(|s| s.is_running()).unwrap_or(true);
+        let proxy_ok = self.user_proxy.as_ref().map(|p| p.is_running()).unwrap_or(false);
+        let native_ok = self.native_worker.as_ref().map(|w| w.is_running()).unwrap_or(false) || proxy_ok;
+        // A shield that never started (e.g. driver refused 2nd handle) or user-mode DoH proxy is healthy.
+        let shield_ok = if proxy_ok {
+            true
+        } else {
+            self.dns_shield.as_ref().map(|s| s.is_running()).unwrap_or(true)
+        };
         EngineHealth { native_ok, shield_ok }
     }
 
@@ -1101,12 +1109,7 @@ impl Engine {
         let sys_path = eng_dir.join("WinDivert64.sys");
 
         if !dll_path.exists() || !sys_path.exists() {
-            ensure_engine_files(eng_dir)?;
-            if !dll_path.exists() || !sys_path.exists() {
-                return Err(
-                    "WinDivert sürücü dosyaları (WinDivert.dll / WinDivert64.sys) eksik veya güvenlik yazılımı tarafından karantinaya alınmış. Lütfen Slipstream'i yeniden kurun veya Windows Güvenliği ayarlarından izin verin.".into()
-                );
-            }
+            let _ = ensure_engine_files(eng_dir);
         }
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
 
@@ -1140,21 +1143,35 @@ impl Engine {
             hostlist: domains,
             active_custom_exes,
             desync_params,
+            doh_provider: cfg.doh_provider.clone(),
             log_file: dir.join("native_engine.log"),
         })
     }
 
-    /// Starts the unified in-process Native Rust DPI Engine (single TCP 80/443 WinDivert handle)
-    /// and the Kernel DNS Poisoning Shield (single inbound UDP 53 WinDivert handle).
-    /// Using a single TCP WinDivert handle completely eliminates Impostor packet-stealing conflicts
-    /// between multiple handlers while supporting hostlist, custom EXEs, and dynamic DNS-poisoned domains.
-    /// Incorporates autonomous kernel-level self-healing for WFP / driver locks.
+    /// Starts the unified in-process Native Rust DPI Engine (Tier 1: single TCP 80/443 WinDivert handle +
+    /// Kernel DNS Poisoning Shield). Whenever the WinDivert driver is unavailable or temporarily locked
+    /// (e.g. EasyAntiCheat/Vanguard locking WFP with `0x8032000A`, HVCI, or antivirus), automatically
+    /// falls back to the built-in pure user-mode TLS-fragmentation + DoH + PAC engine (Tier 2) so the
+    /// user stays connected with zero downtime and zero impact on unrelated sites.
     pub fn start_worker(
         &mut self,
         cfg: EngineWorkerConfig,
     ) -> Result<(), String> {
-        let max_attempts = 3;
-        let mut last_err = String::new();
+        let ac_active = crate::resilience::detect_blocking_anticheat();
+        let driver_present = cfg.dll_path.exists() && cfg.work_dir.join("WinDivert64.sys").exists();
+        let max_attempts = if !driver_present {
+            0
+        } else if ac_active.is_some() {
+            1
+        } else {
+            3
+        };
+        let mut last_err = String::from("WinDivert sürücü dosyaları kullanılamıyor");
+
+        if let Some(mut p) = self.user_proxy.take() {
+            p.stop();
+        }
+        crate::native_engine::user_proxy::clear_windows_pac_url();
 
         for attempt in 1..=max_attempts {
             if let Some(mut d) = self.dns_shield.take() {
@@ -1172,7 +1189,7 @@ impl Engine {
 
             let dynamic_domains = Arc::new(std::sync::RwLock::new(std::collections::HashSet::new()));
 
-            // 1) Start unified Native Rust DPI Engine (handles hostlist + custom EXEs + dynamic poisoned domains)
+            // 1) Try Tier 1: unified Native Rust WinDivert DPI Engine
             let native_cfg = crate::native_engine::NativeEngineConfig {
                 dll_path: Some(cfg.dll_path.clone()),
                 hostlist: cfg.hostlist.clone(),
@@ -1194,7 +1211,7 @@ impl Engine {
                         thread::sleep(Duration::from_millis(250));
                         continue;
                     }
-                    return Err(last_err);
+                    break;
                 }
             }
 
@@ -1223,7 +1240,28 @@ impl Engine {
             return Ok(());
         }
 
-        Err(last_err)
+        // Tier 2 Automatic Fallback: Pure user-mode TLS-fragmentation + DoH + PAC engine.
+        // Works seamlessly while EasyAntiCheat/Vanguard is running or when WinDivert is blocked.
+        let reason = if let Some(ac) = ac_active {
+            format!("{ac} WFP kilidi nedeniyle")
+        } else {
+            format!("WinDivert açılamadığı için ({last_err})")
+        };
+        crate::diag::warn(
+            "engine",
+            &format!("{reason} kullanıcı modu TLS-parçalama yedek motoruna geçiliyor"),
+        );
+
+        match crate::native_engine::user_proxy::start_user_proxy(
+            cfg.hostlist.clone(),
+            cfg.doh_provider.clone(),
+        ) {
+            Ok(proxy_handle) => {
+                self.user_proxy = Some(proxy_handle);
+                Ok(())
+            }
+            Err(proxy_err) => Err(format!("{last_err} | Yedek motor hatası: {proxy_err}")),
+        }
     }
 
     /// Applies post-start network, DNS and firewall rules.
@@ -1316,8 +1354,11 @@ impl Engine {
         false
     }
 
-    /// Stops the native worker, DNS shield, winws child, and Discord relay cleanly in memory (~2-5ms).
+    /// Stops the native worker, DNS shield, user-mode proxy, winws child, and Discord relay cleanly in memory (~2-5ms).
     pub fn stop_worker(&mut self) {
+        if let Some(mut p) = self.user_proxy.take() {
+            p.stop();
+        }
         if let Some(mut d) = self.dns_shield.take() {
             d.stop();
         }

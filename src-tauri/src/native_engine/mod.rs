@@ -8,6 +8,7 @@ pub mod filter;
 pub mod packet;
 pub mod process_tracker;
 pub mod tls;
+pub mod user_proxy;
 pub mod windivert;
 
 use std::{

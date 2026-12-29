@@ -1529,6 +1529,30 @@ fn chain(e: &(dyn Error + 'static)) -> String {
 /// 3) TLS + HTTPS through the desynced connection.
 #[allow(dead_code)]
 async fn probe_one(url: &str) -> Option<String> {
+    let proxy_port = native_engine::user_proxy::active_proxy_port();
+    if proxy_port > 0 {
+        // Tier 2 user-mode TLS-fragmentation proxy active: probe directly through local proxy
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+        let proxy = match reqwest::Proxy::all(&proxy_url) {
+            Ok(p) => p,
+            Err(e) => return Some(format!("Proxy yapılandırma hatası: {e}")),
+        };
+        let client = match reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .timeout(Duration::from_millis(6000))
+            .proxy(proxy)
+            .pool_max_idle_per_host(0)
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => return Some(format!("HTTP istemci hatası: {e}")),
+        };
+        return match client.get(url).send().await {
+            Ok(_) => None,
+            Err(e) => Some(format!("Proxy TLS/HTTP hatası: {e}")),
+        };
+    }
+
     let host = url
         .trim_start_matches("https://")
         .trim_start_matches("http://")

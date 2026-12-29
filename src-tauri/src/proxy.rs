@@ -273,6 +273,8 @@ pub fn clean_stale_proxy() {
         }
     }
 
+    crate::native_engine::user_proxy::clear_windows_pac_url();
+
     unsafe {
         InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null_mut(), 0);
         InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_REFRESH, std::ptr::null_mut(), 0);
