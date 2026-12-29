@@ -160,7 +160,21 @@ pub async fn run(app: AppHandle) {
                 offline_attempts = 0;
                 continue;
             }
-            if Instant::now() < offline_retry_at || offline_attempts >= 6 {
+            if Instant::now() < offline_retry_at {
+                continue;
+            }
+            // If a kernel anti-cheat (e.g. EasyAntiCheat) is actively locking WFP,
+            // wait quietly until the game exits instead of burning retry attempts or spamming reports.
+            if let Some(ac) = resilience::detect_blocking_anticheat() {
+                if offline_attempts == 0 {
+                    diag::info("supervisor", &format!("{ac} aktif; oyun kapandığında motor otomatik başlatılacak"));
+                }
+                offline_retry_at = Instant::now() + Duration::from_secs(15);
+                continue;
+            }
+            if offline_attempts >= 6 {
+                offline_attempts = 0;
+                offline_retry_at = Instant::now() + GIVE_UP_COOLDOWN;
                 continue;
             }
             let cfg = Config::load(&dir);

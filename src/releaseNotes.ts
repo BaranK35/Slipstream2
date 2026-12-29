@@ -4,6 +4,22 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.5.6": {
+    tr: [
+      "Antivirüs / Windows Defender Yanlış Pozitif Düzeltmesi: Artık kullanılmayan eski winws.exe ve cygwin1.dll bileşenleri ile gömülü ikili çıkarma mekanizması uygulamadan ve kurulum paketinden tamamen kaldırıldı.",
+      "Temiz Güncelleme ve Başlatma Altyapısı: Güncelleme ve kısayol işlemlerindeki arka plan PowerShell/VBScript betikleri kaldırılarak doğrudan yerel NSIS kurulum mekanizmasına geçildi.",
+      "Daha Küçük ve Temiz Kurulum Paketi: Kurulum dosyası boyutu ciddi oranda küçültüldü; yalnızca resmi imzalı WinDivert sürücü bileşenleri paketlenmektedir.",
+      "Şeffaf Güvenlik Ayarı Yönlendirmesi: Güvenlik yazılımı kontrolü artık sistem politikasına müdahale etmek yerine doğrudan resmi Windows Güvenliği ekranını açar.",
+      "WFP & Anti-Cheat Uyumluluğu: Askıda kalmış WinDivert WFP alt katmanları doğrudan Windows WFP API ile temizlenir; EasyAntiCheat açıkken oluşan geçici filtre kilidinde hata döngüsü yerine oyun kapandığında otomatik başlatma sağlanır."
+    ],
+    en: [
+      "Antivirus / Windows Defender False-Positive Fix: Completely removed legacy unused winws.exe and cygwin1.dll binaries as well as runtime embedded PE extraction from both the app and installer.",
+      "Clean Native Updater & Startup: Replaced background PowerShell/VBScript helper scripts with direct native NSIS installer invocation.",
+      "Smaller, Cleaner Package: Significantly reduced binary and installer size by bundling only the official signed WinDivert driver components.",
+      "Transparent Security Integration: Security settings action now opens the official Windows Security UI directly instead of modifying Defender preferences programmatically.",
+      "WFP & Anti-Cheat Resilience: Purges orphaned WinDivert WFP sublayers via native Windows WFP APIs and pauses gracefully when EasyAntiCheat temporarily locks the WFP layer, resuming automatically after the game closes."
+    ]
+  },
   "0.5.5": {
     tr: [
       "Bağlantı Denetleyici Kararlılık Güncellemesi: Sunuculardan gelen geçici HTTP yanıtlarının (ör. yoğunluk/503) yanlışlıkla bağlantı kopması sanılıp motorun gereksiz yere yeniden başlatılması ve strateji değiştirmesi önlendi.",

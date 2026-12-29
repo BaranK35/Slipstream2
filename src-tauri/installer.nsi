@@ -6,11 +6,11 @@ ManifestDPIAware true
 ; https://github.com/tauri-apps/tauri/pull/10106
 ManifestDPIAwareness PerMonitorV2
 
-!if "lzma" == "none"
+!if "zlib" == "none"
   SetCompress off
 !else
-  ; Set the compression algorithm. We default to LZMA.
-  SetCompressor /SOLID "lzma"
+  ; Use standard non-solid zlib compression so antivirus scanners can inspect each bundled file cleanly
+  SetCompressor "zlib"
 !endif
 
 ; Keep above !include to stay ahead of any plugin command
@@ -32,11 +32,11 @@ ${StrLoc}
 
 !define WEBVIEW2APPGUID "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
-!define MANUFACTURER "slipstream"
+!define MANUFACTURER "Slipstream"
 !define PRODUCTNAME "Slipstream"
-!define VERSION "0.2.4"
-!define VERSIONWITHBUILD "0.2.4.0"
-!define HOMEPAGE ""
+!define VERSION "0.5.6"
+!define VERSIONWITHBUILD "0.5.6.0"
+!define HOMEPAGE "https://github.com/BaranK35/Slipstream2"
 !define INSTALLMODE "currentUser"
 !define LICENSE "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\target\release\nsis\x64\license_file"
 !define INSTALLERICON "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\icons\icon.ico"
@@ -47,7 +47,7 @@ ${StrLoc}
 !define MAINBINARYNAME "slipstream"
 !define MAINBINARYSRCPATH "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\target\release\slipstream.exe"
 !define BUNDLEID "app.slipstream.desktop"
-!define COPYRIGHT ""
+!define COPYRIGHT "Copyright (c) 2026 Slipstream"
 !define OUTFILE "nsis-output.exe"
 !define ARCH "x64"
 !define ADDITIONALPLUGINSPATH "C:\Users\Administrator\AppData\Local\tauri\NSIS\Plugins\x86-unicode\additional"
@@ -62,7 +62,7 @@ ${StrLoc}
 !define MANUKEY "Software\${MANUFACTURER}"
 !define MANUPRODUCTKEY "${MANUKEY}\${PRODUCTNAME}"
 !define UNINSTALLERSIGNCOMMAND ""
-!define ESTIMATEDSIZE "19530"
+!define ESTIMATEDSIZE "15500"
 !define STARTMENUFOLDER ""
 
 Var PassiveMode
@@ -83,7 +83,8 @@ InstallDir "${PLACEHOLDER_INSTALL_DIR}"
 
 VIProductVersion "${VERSIONWITHBUILD}"
 VIAddVersionKey "ProductName" "${PRODUCTNAME}"
-VIAddVersionKey "FileDescription" "${PRODUCTNAME}"
+VIAddVersionKey "CompanyName" "${MANUFACTURER}"
+VIAddVersionKey "FileDescription" "${PRODUCTNAME} Setup"
 VIAddVersionKey "LegalCopyright" "${COPYRIGHT}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
@@ -496,7 +497,10 @@ Function .onInit
   ${EndIf}
 
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
-    !insertmacro MUI_LANGDLL_DISPLAY
+    ${If} $UpdateMode <> 1
+    ${AndIfNot} ${Silent}
+      !insertmacro MUI_LANGDLL_DISPLAY
+    ${EndIf}
   !endif
 
   !insertmacro SetContext
@@ -575,14 +579,25 @@ Section WebView2
         DetailPrint "$(webview2Downloading)"
         NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
         Pop $0
-        ${If} $0 == "success"
+        ${If} $0 != "success"
+          DetailPrint "NSISdl indirme başarısız oldu, sistem PowerShell alternatifi deneniyor..."
+          nsExec::ExecToLog 'powershell -NoProfile -NonInteractive -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object System.Net.WebClient).DownloadFile(\"https://go.microsoft.com/fwlink/p/?LinkId=2124703\", \"$TEMP\MicrosoftEdgeWebview2Setup.exe\")"'
+          Pop $0
+        ${EndIf}
+        ${Unless} ${FileExists} "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+          DetailPrint "Curl alternatifi ile WebView2 indiriliyor..."
+          nsExec::ExecToLog 'curl.exe -fSLo "$TEMP\MicrosoftEdgeWebview2Setup.exe" "https://go.microsoft.com/fwlink/p/?LinkId=2124703"'
+          Pop $0
+        ${EndUnless}
+        ${If} ${FileExists} "$TEMP\MicrosoftEdgeWebview2Setup.exe"
           DetailPrint "$(webview2DownloadSuccess)"
+          StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+          Goto install_webview2
         ${Else}
           DetailPrint "$(webview2DownloadError)"
+          MessageBox MB_ICONEXCLAMATION|MB_YESNO "Microsoft Edge WebView2 kurulum dosyası indirilemedi. Kuruluma yine de devam edilsin mi? (WebView2 olmadan Slipstream açılmayabilir)" IDYES webview2_done
           Abort "$(webview2AbortError)"
         ${EndIf}
-        StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        Goto install_webview2
       !endif
 
       !if "${INSTALLWEBVIEW2MODE}" == "embedBootstrapper"
@@ -611,6 +626,7 @@ Section WebView2
           DetailPrint "$(webview2InstallSuccess)"
         ${Else}
           DetailPrint "$(webview2InstallError)"
+          MessageBox MB_ICONEXCLAMATION|MB_YESNO "WebView2 kurulumu uyarı/hata kodu döndürdü ($1). Kuruluma yine de devam edilsin mi?" IDYES webview2_done
           Abort "$(webview2AbortError)"
         ${EndIf}
       webview2_done:
@@ -653,22 +669,29 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
-
-  ; Terminate any lingering winws.exe engine processes and stop WinDivert driver before updating/installing
+  ; Stop running Slipstream instance and WinDivert driver cleanly before updating/installing
   nsExec::Exec 'taskkill.exe /IM winws.exe /T /F'
+  nsExec::Exec 'taskkill.exe /IM slipstream.exe /T /F'
   nsExec::Exec 'sc.exe stop windivert'
+  nsExec::Exec 'sc.exe stop windivert14'
+  Sleep 300
+
+  ${If} $UpdateMode <> 1
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ${EndIf}
+
+  Delete "$INSTDIR\engine\winws.exe"
+  Delete "$INSTDIR\engine\cygwin1.dll"
+  Delete "$INSTDIR\engine\winws.log"
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
-  ; Copy resources
+  ; Copy resources (only official signed WinDivert driver & DLL)
     CreateDirectory "$INSTDIR\engine"
     File /a "/oname=engine\WinDivert-LICENSE.txt" "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\engine\WinDivert-LICENSE.txt"
     File /a "/oname=engine\WinDivert.dll" "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\engine\WinDivert.dll"
     File /a "/oname=engine\WinDivert64.sys" "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\engine\WinDivert64.sys"
-    File /a "/oname=engine\cygwin1.dll" "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\engine\cygwin1.dll"
-    File /a "/oname=engine\winws.exe" "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\engine\winws.exe"
 
   ; Copy external binaries
 
@@ -754,6 +777,14 @@ Section Install
   nsExec::Exec 'schtasks.exe /create /tn "Slipstream" /tr "\"$INSTDIR\${MAINBINARYNAME}.exe\" --minimized" /sc onlogon /rl highest /f'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}" '"$INSTDIR\${MAINBINARYNAME}.exe" --minimized'
 
+  ; Register Windows App Paths so searching "slipstream" or "ss" in Windows Search / Run opens Slipstream
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\${MAINBINARYNAME}.exe" "Path" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\ss.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\ss.exe" "Path" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\ss" "" "$INSTDIR\${MAINBINARYNAME}.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\ss" "Path" "$INSTDIR"
+
   ; Auto close this page for passive mode
   ${If} $PassiveMode = 1
     SetAutoClose true
@@ -767,8 +798,18 @@ Function .onInstSuccess
   ${OrIf} ${Silent}
     ${GetOptions} $CMDLINE "/R" $R0
     ${IfNot} ${Errors}
-      ${GetOptions} $CMDLINE "/ARGS" $R0
-      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
+      ${If} $UpdateMode = 1
+        nsExec::ExecToStack 'schtasks.exe /run /tn "Slipstream"'
+        Pop $R1
+        Pop $R2
+        ${If} $R1 <> 0
+          ${GetOptions} $CMDLINE "/ARGS" $R0
+          nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
+        ${EndIf}
+      ${Else}
+        ${GetOptions} $CMDLINE "/ARGS" $R0
+        nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
+      ${EndIf}
     ${EndIf}
   ${EndIf}
 FunctionEnd
@@ -806,11 +847,12 @@ Section Uninstall
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
 
   ; Delete resources
+    Delete "$INSTDIR\engine\winws.exe"
+    Delete "$INSTDIR\engine\cygwin1.dll"
+    Delete "$INSTDIR\engine\winws.log"
     Delete "$INSTDIR\engine\WinDivert-LICENSE.txt"
     Delete "$INSTDIR\engine\WinDivert.dll"
     Delete "$INSTDIR\engine\WinDivert64.sys"
-    Delete "$INSTDIR\engine\cygwin1.dll"
-    Delete "$INSTDIR\engine\winws.exe"
 
   ; Delete external binaries
 
@@ -829,13 +871,15 @@ Section Uninstall
   ${If} $UpdateMode <> 1
     !insertmacro DeleteAppUserModelId
 
-    ; Remove start menu shortcut
+    ; Remove start menu shortcuts
     !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
     !insertmacro IsShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
     Pop $0
     ${If} $0 = 1
       !insertmacro UnpinShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
       Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+      Delete "$SMPROGRAMS\$AppStartMenuFolder\ss.lnk"
+      Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME} (ss).lnk"
       RMDir "$SMPROGRAMS\$AppStartMenuFolder"
     ${EndIf}
     !insertmacro IsShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
@@ -844,6 +888,11 @@ Section Uninstall
       !insertmacro UnpinShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk"
       Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk"
     ${EndIf}
+    Delete "$SMPROGRAMS\ss.lnk"
+    Delete "$SMPROGRAMS\${PRODUCTNAME} (ss).lnk"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\${MAINBINARYNAME}.exe"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\ss.exe"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\ss"
 
     ; Remove desktop shortcuts
     !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
@@ -865,9 +914,12 @@ Section Uninstall
 
   ; Removes all Autostart entries and shortcuts for ${PRODUCTNAME} and legacy variants
   ; This ensures the program does not launch automatically after uninstallation.
+  nsExec::Exec 'taskkill.exe /IM winws.exe /T /F'
+  nsExec::Exec 'taskkill.exe /IM slipstream.exe /T /F'
+  nsExec::Exec 'sc.exe stop windivert'
+  nsExec::Exec 'sc.exe stop windivert14'
+
   ${If} $UpdateMode <> 1
-    nsExec::Exec 'taskkill.exe /IM winws.exe /T /F'
-    nsExec::Exec 'sc.exe stop windivert'
     nsExec::Exec 'schtasks.exe /delete /tn "Slipstream" /f'
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Slipstream"
@@ -960,23 +1012,27 @@ Function CreateOrUpdateStartMenuShortcut
     Return
   ${EndIf}
 
-  ; Skip creating shortcut if in update mode or no shortcut mode
-  ; but always create if migrating from wix
-  ${If} $WixMode = 0
-    ${If} $UpdateMode = 1
-    ${OrIf} $NoShortcutMode = 1
-      Return
-    ${EndIf}
+  ; Skip creating shortcut only if explicitly disabled
+  ${If} $NoShortcutMode = 1
+    Return
   ${EndIf}
 
   !if "${STARTMENUFOLDER}" != ""
     CreateDirectory "$SMPROGRAMS\$AppStartMenuFolder"
-    CreateShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    CreateShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0 "" "" "Slipstream - Ultra-Fast DPI Bypass"
     !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
-  !else
-    CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-    !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+    CreateShortcut "$SMPROGRAMS\$AppStartMenuFolder\ss.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0 "" "" "Slipstream (ss) - Fast Search Shortcut"
+    !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\$AppStartMenuFolder\ss.lnk"
+    CreateShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME} (ss).lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0 "" "" "Slipstream (ss) - DPI Bypass Shortcut"
+    !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME} (ss).lnk"
   !endif
+
+  CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0 "" "" "Slipstream - Ultra-Fast DPI Bypass"
+  !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+  CreateShortcut "$SMPROGRAMS\ss.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0 "" "" "Slipstream (ss) - Fast Search Shortcut"
+  !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\ss.lnk"
+  CreateShortcut "$SMPROGRAMS\${PRODUCTNAME} (ss).lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0 "" "" "Slipstream (ss) - DPI Bypass Shortcut"
+  !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME} (ss).lnk"
 FunctionEnd
 
 Function CreateOrUpdateDesktopShortcut

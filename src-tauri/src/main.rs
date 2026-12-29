@@ -1621,50 +1621,31 @@ fn open_url(url: String) -> Result<(), String> {
     if url.starts_with("https://") || url.starts_with("http://") {
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("rundll32.exe")
-                .args(["url.dll,FileProtocolHandler", &url])
-                .creation_flags(0x0800_0000)
-                .spawn();
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    hwnd: isize,
+                    lpOperation: *const u16,
+                    lpFile: *const u16,
+                    lpParameters: *const u16,
+                    lpDirectory: *const u16,
+                    nShowCmd: i32,
+                ) -> isize;
+            }
+            let op: Vec<u16> = "open\0".encode_utf16().collect();
+            let target: Vec<u16> = std::ffi::OsStr::new(&url)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                ShellExecuteW(0, op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+            }
         }
         Ok(())
     } else {
         Err("Geçersiz URL formatı".into())
     }
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b0 = bytes[i];
-        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
-        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
-
-        out.push(CHARSET[(b0 >> 2) as usize] as char);
-        out.push(CHARSET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if i + 1 < bytes.len() {
-            out.push(CHARSET[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if i + 2 < bytes.len() {
-            out.push(CHARSET[(b2 & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        i += 3;
-    }
-    out
-}
-
-fn write_utf16_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    let mut bytes = vec![0xFF, 0xFE]; // UTF-16 LE BOM
-    for u in content.encode_utf16() {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    std::fs::write(path, bytes)
 }
 
 #[cfg(target_os = "windows")]
@@ -1724,6 +1705,62 @@ pub fn query_registry_string(hkey: isize, subkey: &str, value_name: &str) -> Opt
 
 #[cfg(not(target_os = "windows"))]
 pub fn query_registry_string(_hkey: isize, _subkey: &str, _value_name: &str) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+pub fn query_registry_dword(hkey: isize, subkey: &str, value_name: &str) -> Option<u32> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hKey: isize,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hKey: isize,
+            lpValueName: *const u16,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hKey: isize) -> i32;
+    }
+
+    let subkey_wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let value_wide: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut key_handle: isize = 0;
+    const KEY_READ: u32 = 0x20019;
+    const REG_DWORD: u32 = 4;
+    unsafe {
+        if RegOpenKeyExW(hkey, subkey_wide.as_ptr(), 0, KEY_READ, &mut key_handle) != 0 {
+            return None;
+        }
+        let mut data_type: u32 = 0;
+        let mut value: u32 = 0;
+        let mut byte_len: u32 = 4;
+        let rc = RegQueryValueExW(
+            key_handle,
+            value_wide.as_ptr(),
+            std::ptr::null_mut(),
+            &mut data_type,
+            &mut value as *mut u32 as *mut u8,
+            &mut byte_len,
+        );
+        RegCloseKey(key_handle);
+        if rc == 0 && data_type == REG_DWORD && byte_len == 4 {
+            Some(value)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn query_registry_dword(_hkey: isize, _subkey: &str, _value_name: &str) -> Option<u32> {
     None
 }
 
@@ -2019,141 +2056,29 @@ pub async fn execute_apply_update(app: tauri::AppHandle, _dir: PathBuf, download
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let current_pid = std::process::id();
-        let target_str = target_exe.to_string_lossy();
-        let install_str = install_dir.to_string_lossy();
-        let installer_str = installer_path.to_string_lossy();
+        let _ = target_exe;
+        let install_str = install_dir.to_string_lossy().to_string();
 
-        // 100% silent background update script:
-        // - No console window creation (CREATE_NO_WINDOW)
-        // - Zero focus stealing (processes run Hidden; restarts with --minimized)
-        // - Waits for current process PID to exit cleanly
-        // - Terminates lingering processes and verifies target executable lock release
-        // - Safety rename fallback (.old) if target file is temporarily held by external handles
-        // - Executes NSIS silently with target directory: /S /UPDATE /D=...
-        // - Restarts the updated application minimized to system tray without stealing game focus
-        // - Cleans up installer binary and temporary files
-        let ps_code = format!(
-            "$targetExe = '{target}';\
-            $installDir = '{dir}';\
-            $installer = '{inst}';\
-            $parentPid = {pid};\
-            if ($parentPid -gt 0) {{ Wait-Process -Id $parentPid -Timeout 5 -ErrorAction SilentlyContinue; }}\
-            Stop-Process -Name 'slipstream', 'winws' -Force -ErrorAction SilentlyContinue;\
-            taskkill.exe /F /IM slipstream.exe /T 2>$null;\
-            taskkill.exe /F /IM winws.exe /T 2>$null;\
-            Start-Sleep -Milliseconds 500;\
-            $unlocked = $false;\
-            for ($i = 0; $i -lt 30; $i++) {{\
-                try {{\
-                    if (Test-Path -LiteralPath $targetExe) {{\
-                        $s = [System.IO.File]::Open($targetExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None);\
-                        $s.Close();\
-                        $s.Dispose();\
-                    }}\
-                    $unlocked = $true;\
-                    break;\
-                }} catch {{\
-                    Start-Sleep -Milliseconds 250;\
-                }}\
-            }};\
-            if (-not $unlocked -and (Test-Path -LiteralPath $targetExe)) {{\
-                $old = \"$targetExe.old\";\
-                Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue;\
-                Rename-Item -LiteralPath $targetExe -NewName \"$targetExe.old\" -Force -ErrorAction SilentlyContinue;\
-            }};\
-            $instArgs = if ($installDir -ne '') {{ \"/S /UPDATE /D=$installDir\" }} else {{ \"/S /UPDATE\" }};\
-            Start-Process -FilePath $installer -ArgumentList $instArgs -Wait -WindowStyle Hidden;\
-            Remove-Item -LiteralPath \"$targetExe.old\" -Force -ErrorAction SilentlyContinue;\
-            Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue;\
-            if (Test-Path -LiteralPath \"$installDir\\slipstream.exe\") {{\
-                Start-Process -FilePath \"$installDir\\slipstream.exe\" -ArgumentList '--minimized' -WindowStyle Hidden;\
-            }} elseif (Test-Path -LiteralPath $targetExe) {{\
-                Start-Process -FilePath $targetExe -ArgumentList '--minimized' -WindowStyle Hidden;\
-            }}",
-            target = target_str.replace('\'', "''"),
-            dir = install_str.replace('\'', "''"),
-            inst = installer_str.replace('\'', "''"),
-            pid = current_pid
-        );
-
-        let utf16_bytes: Vec<u8> = ps_code.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        let encoded_cmd = base64_encode(&utf16_bytes);
-
-        let mut ps_cmd = std::process::Command::new("powershell.exe");
-        ps_cmd.args([
-            "-WindowStyle", "Hidden",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy", "Bypass",
-            "-EncodedCommand", &encoded_cmd,
-        ]);
-        ps_cmd.creation_flags(CREATE_NO_WINDOW);
-
-        if ps_cmd.spawn().is_err() {
-            // Secondary VBScript fallback executed via wscript.exe
-            let vbs_script = temp_dir.join("slipstream_finish_update.vbs");
-            let vbs_content = format!(
-                "Option Explicit\r\n\
-                On Error Resume Next\r\n\
-                Dim WshShell, fso, targetExe, installDir, installerPath, exeToLaunch, i, fileTest, instCmd\r\n\
-                Set WshShell = CreateObject(\"WScript.Shell\")\r\n\
-                Set fso = CreateObject(\"Scripting.FileSystemObject\")\r\n\
-                targetExe = \"{}\"\r\n\
-                installDir = \"{}\"\r\n\
-                installerPath = \"{}\"\r\n\
-                WScript.Sleep 1500\r\n\
-                WshShell.Run \"taskkill /F /IM slipstream.exe /T\", 0, True\r\n\
-                WshShell.Run \"taskkill /F /IM winws.exe /T\", 0, True\r\n\
-                If targetExe <> \"\" Then\r\n\
-                    For i = 1 To 20\r\n\
-                        Err.Clear\r\n\
-                        If fso.FileExists(targetExe) Then\r\n\
-                            Set fileTest = fso.OpenTextFile(targetExe, 8, False)\r\n\
-                            If Err.Number = 0 Then\r\n\
-                                fileTest.Close\r\n\
-                                Exit For\r\n\
-                            End If\r\n\
-                        Else\r\n\
-                            Exit For\r\n\
-                        End If\r\n\
-                        WScript.Sleep 500\r\n\
-                    Next\r\n\
-                End If\r\n\
-                If installDir <> \"\" Then\r\n\
-                    instCmd = \"\"\"\" & installerPath & \"\"\" /S /UPDATE /D=\" & installDir\r\n\
-                Else\r\n\
-                    instCmd = \"\"\"\" & installerPath & \"\"\" /S /UPDATE\"\r\n\
-                End If\r\n\
-                WshShell.Run instCmd, 0, True\r\n\
-                WScript.Sleep 1000\r\n\
-                exeToLaunch = \"\"\r\n\
-                If targetExe <> \"\" And fso.FileExists(targetExe) Then\r\n\
-                    exeToLaunch = targetExe\r\n\
-                ElseIf installDir <> \"\" And fso.FileExists(installDir & \"\\slipstream.exe\") Then\r\n\
-                    exeToLaunch = installDir & \"\\slipstream.exe\"\r\n\
-                End If\r\n\
-                If exeToLaunch <> \"\" Then\r\n\
-                    WshShell.Run \"\"\"\" & exeToLaunch & \"\"\" --minimized\", 0, False\r\n\
-                End If\r\n\
-                WScript.Sleep 2000\r\n\
-                fso.DeleteFile installerPath, True\r\n\
-                fso.DeleteFile WScript.ScriptFullName, True\r\n",
-                target_str,
-                install_str,
-                installer_str
-            );
-            let _ = write_utf16_file(&vbs_script, &vbs_content);
-            let mut vbs_cmd = std::process::Command::new("wscript.exe");
-            vbs_cmd.arg(&vbs_script);
-            vbs_cmd.creation_flags(CREATE_NO_WINDOW);
-            let _ = vbs_cmd.spawn();
+        // Launch the verified NSIS installer directly in silent update mode.
+        // installer.nsi natively terminates running instances, installs updated files,
+        // and relaunches Slipstream minimized via /R /ARGS "--minimized" — zero scripts or PowerShell!
+        let mut inst_cmd = std::process::Command::new(&installer_path);
+        inst_cmd.args(["/S", "/UPDATE", "/R", "/ARGS", "--minimized"]);
+        if !install_str.is_empty() {
+            // NSIS requires /D= to be the final unquoted argument
+            inst_cmd.raw_arg(format!("/D={install_str}"));
         }
+        inst_cmd.creation_flags(CREATE_NO_WINDOW);
+        inst_cmd
+            .spawn()
+            .map_err(|e| format!("Güncelleme kurulumu başlatılamadı: {e}"))?;
 
-        // Clean any leftover cmd file from older versions
-        let old_cmd = temp_dir.join("slipstream_finish_update.cmd");
-        if old_cmd.exists() {
-            let _ = std::fs::remove_file(old_cmd);
+        // Clean any leftover helper scripts from older versions
+        for legacy in ["slipstream_finish_update.cmd", "slipstream_finish_update.vbs"] {
+            let p = temp_dir.join(legacy);
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
         Ok(())
@@ -2758,23 +2683,19 @@ fn main() {
 
             let is_portable_mode = is_portable_app();
 
-            // Resolve engine directory:
-            // For portable mode or when local engine folder is missing next to executable,
-            // use %LOCALAPPDATA%\Slipstream\engine (or %TEMP%\Slipstream\engine)
-            // and unpack embedded engine files so that NO files are created in the portable folder!
-            let engine_dir = if is_portable_mode || !exe_dir.join("engine").join("winws.exe").exists() {
+            // Resolve engine directory (containing official signed WinDivert.dll + WinDivert64.sys)
+            let engine_dir = if exe_dir.join("engine").join("WinDivert.dll").exists() {
+                exe_dir.join("engine")
+            } else {
                 let local_dir = std::env::var("LOCALAPPDATA")
                     .map(|l| PathBuf::from(l).join("Slipstream").join("engine"))
-                    .unwrap_or_else(|_| std::env::temp_dir().join("Slipstream").join("engine"));
+                    .unwrap_or_else(|_| exe_dir.join("engine"));
                 let _ = engine::ensure_engine_files(&local_dir);
                 local_dir
-            } else {
-                let p = exe_dir.join("engine");
-                let _ = engine::ensure_engine_files(&p);
-                p
             };
 
-            let bin = engine_dir.join("winws.exe");
+            let bin = engine_dir.join("WinDivert.dll");
+            let _ = is_portable_mode;
             diag::set_engine_dir(engine_dir.clone());
 
             let boot_cfg = Config::load(&dir);

@@ -1,6 +1,8 @@
 [package]
 name = "slipstream"
-version = "0.5.5"
+version = "0.5.6"
+description = "Slipstream - Native Windows Network DPI Assistant"
+authors = ["Slipstream Contributors"]
 edition = "2021"
 
 [build-dependencies]

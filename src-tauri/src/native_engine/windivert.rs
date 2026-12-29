@@ -388,11 +388,18 @@ impl WinDivertApi {
         let handle = unsafe { (self.open_fn)(c_filter.as_ptr(), layer, priority, flags) };
         if handle == 0 || handle == -1 {
             let code = unsafe { GetLastError() };
+            if code == 2150760458 {
+                if let Some(ac) = crate::resilience::detect_blocking_anticheat() {
+                    return Err(format!(
+                        "{ac} şu anda aktif olduğu için WinDivert ağ filtresini geçici olarak kilitliyor. Oyun kapandığında koruma otomatik olarak başlayacaktır. (Win32 Hata Kodu: {code})"
+                    ));
+                }
+            }
             let msg = match code {
                 5 => "Yönetici yetkisi gerekli (Erişim Engellendi).",
                 2 => "WinDivert64.sys sürücü dosyası bulunamadı.",
                 577 => "Windows dijital sürücü imza zorunluluğu WinDivert sürücüsünü engelledi.",
-                10 => "Ağ filtresi veya WFP başka bir uygulama tarafından kilitli.",
+                10 | 2150760458 => "Ağ filtresi veya WFP alt katmanı kilitli (FWP_E_IN_USE).",
                 _ => "WinDivert filtresi açılamadı.",
             };
             return Err(format!("{msg} (Win32 Hata Kodu: {code})"));

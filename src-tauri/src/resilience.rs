@@ -258,55 +258,46 @@ pub fn check_antivirus_status(engine_dir: &Path) -> AntivirusReport {
     }
 }
 
-/// Adds Windows Defender smart exclusions for the Slipstream installation directory,
-/// engine directory, and slipstream/winws processes.
-/// If running un-elevated, prompts for administrator elevation cleanly via PowerShell RunAs.
-/// Also self-heals missing engine files immediately after exclusion is added.
+/// Opens the official Windows Security Virus & Threat Protection settings page so the user
+/// can transparently review or allow the Slipstream installation folder without programmatic
+/// tampering of Defender preferences.
 pub fn add_defender_exclusions(install_dir: &Path, engine_dir: &Path) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
-        let install_path = install_dir.to_string_lossy().to_string();
-        let engine_path = engine_dir.to_string_lossy().to_string();
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
 
-        let ps_cmd = format!(
-            "Add-MpPreference -ExclusionPath '{install_path}', '{engine_path}' -ExclusionProcess 'slipstream.exe', 'winws.exe'"
-        );
-
-        let out = if is_elevated_admin() {
-            Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output_t()
-                .map_err(|e| format!("PowerShell çalıştırılamadı: {e}"))?
-        } else {
-            // Request elevation for Add-MpPreference
-            let elevated_ps = format!(
-                "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile -NonInteractive -Command \"{}\"'",
-                ps_cmd.replace('"', "\\\"")
-            );
-            Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &elevated_ps])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output_t()
-                .map_err(|e| format!("Yönetici olarak PowerShell başlatılamadı: {e}"))?
-        };
-
-        if out.status.success() {
-            // Restore any engine files that might have been deleted/quarantined
-            let restore_res = crate::engine::ensure_engine_files(engine_dir);
-            match restore_res {
-                Ok(_) => Ok("Windows Defender dışlama kuralları tanımlandı ve DPI dosyaları doğrulandı.".into()),
-                Err(e) => Ok(format!("Dışlama kuralları uygulandı, ancak dosya yenileme bildirimi: {e}")),
-            }
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr);
-            Err(format!("Dışlama kuralı eklenemedi (Yönetici onayı gereklidir): {err}"))
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lpOperation: *const u16,
+                lpFile: *const u16,
+                lpParameters: *const u16,
+                lpDirectory: *const u16,
+                nShowCmd: i32,
+            ) -> isize;
         }
+
+        let op: Vec<u16> = std::ffi::OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = std::ffi::OsStr::new("windowsdefender://threatsettings")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            ShellExecuteW(0, op.as_ptr(), target.as_ptr(), ptr::null(), ptr::null(), 1);
+        }
+
+        let _ = crate::engine::ensure_engine_files(engine_dir);
+        Ok(format!(
+            "Windows Güvenliği ayarları açıldı. Gerekirse şu klasöre izin verebilirsiniz: {}",
+            install_dir.display()
+        ))
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (install_dir, engine_dir);
-        Ok("Windows dışı sistemlerde Defender dışlaması gerekmez.".into())
+        Ok("Windows dışı sistemlerde ek ayar gerekmez.".into())
     }
 }
 
@@ -322,6 +313,22 @@ pub struct NetworkConflict {
     pub pid: u32,
     pub description: String,
     pub is_critical: bool,
+}
+
+/// Detects kernel-level anti-cheat drivers (e.g. EasyAntiCheat EOS) that actively block
+/// new `WINDIVERT_LAYER_NETWORK` WFP callout registrations with `0x8032000A` (`FWP_E_IN_USE`).
+/// Read-only check; never terminates or interferes with anti-cheat processes.
+pub fn detect_blocking_anticheat() -> Option<&'static str> {
+    #[cfg(target_os = "windows")]
+    {
+        for p in crate::get_running_processes() {
+            let lower = p.name.to_lowercase();
+            if lower == "easyanticheat_eos.exe" || lower == "easyanticheat.exe" {
+                return Some("EasyAntiCheat");
+            }
+        }
+    }
+    None
 }
 
 /// Detects competing DPI software (GoodbyeDPI, Zapret, Shroudly, ByeDPI, external winws)
@@ -416,6 +423,15 @@ pub fn detect_network_conflicts(
                 kind: "vpn".into(),
                 pid: p.pid,
                 description: "OpenVPN bağlantısı aktif.".into(),
+                is_critical: false,
+            });
+        } else if lower == "easyanticheat_eos.exe" || lower == "easyanticheat.exe" {
+            conflicts.push(NetworkConflict {
+                id: "easyanticheat".into(),
+                name: "EasyAntiCheat".into(),
+                kind: "driver".into(),
+                pid: p.pid,
+                description: "EasyAntiCheat açıkken yeni WinDivert bağlantıları geçici olarak kilitlenebilir; oyun kapandığında otomatik devam eder.".into(),
                 is_critical: false,
             });
         } else if lower == "nordvpn-service.exe" || lower == "protonvpn.service.exe" || lower == "mullvad-daemon.exe" {
@@ -608,6 +624,14 @@ pub fn stop_windivert_kernel_driver() {
                     };
                     if QueryServiceStatus(svc, &mut status) != 0 && status.dwCurrentState != SERVICE_STOPPED {
                         ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+                        // Wait up to 1200ms for the kernel driver to finish unwinding WFP callouts
+                        for _ in 0..12 {
+                            std::thread::sleep(Duration::from_millis(100));
+                            if QueryServiceStatus(svc, &mut status) == 0 || status.dwCurrentState == SERVICE_STOPPED {
+                                break;
+                            }
+                            ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+                        }
                     }
                     CloseServiceHandle(svc);
                 }
@@ -625,11 +649,143 @@ pub fn stop_windivert_kernel_driver() {
 #[cfg(not(target_os = "windows"))]
 pub fn stop_windivert_kernel_driver() {}
 
+/// Uses Windows native `fwpuclnt.dll` (WFP API) to delete any orphaned `WinDivert*` WFP sublayers
+/// and provider left in Base Filtering Engine (BFE) after an abrupt process crash or `taskkill /F`.
+/// Resolves `0x8032000A` (`FWP_E_IN_USE` / `2150760458`) without requiring a system reboot.
+#[cfg(target_os = "windows")]
+pub fn purge_orphaned_windivert_wfp_sublayers() -> usize {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct FwpDisplayData0 {
+        name: *const u16,
+        description: *const u16,
+    }
+
+    #[repr(C)]
+    struct FwpmSublayer0 {
+        sub_layer_key: Guid,
+        display_data: FwpDisplayData0,
+        flags: u32,
+        provider_key: *const Guid,
+        provider_data_size: u32,
+        provider_data_data: *const c_void,
+        weight: u16,
+    }
+
+    #[link(name = "fwpuclnt")]
+    extern "system" {
+        fn FwpmEngineOpen0(
+            server_name: *const u16,
+            authn_service: u32,
+            auth_identity: *const c_void,
+            session: *const c_void,
+            engine_handle: *mut *mut c_void,
+        ) -> u32;
+        fn FwpmEngineClose0(engine_handle: *mut c_void) -> u32;
+        fn FwpmSubLayerCreateEnumHandle0(
+            engine_handle: *mut c_void,
+            enum_template: *const c_void,
+            enum_handle: *mut *mut c_void,
+        ) -> u32;
+        fn FwpmSubLayerEnum0(
+            engine_handle: *mut c_void,
+            enum_handle: *mut c_void,
+            num_entries_requested: u32,
+            entries: *mut *mut *mut FwpmSublayer0,
+            num_entries_returned: *mut u32,
+        ) -> u32;
+        fn FwpmSubLayerDestroyEnumHandle0(
+            engine_handle: *mut c_void,
+            enum_handle: *mut c_void,
+        ) -> u32;
+        fn FwpmSubLayerDeleteByKey0(engine_handle: *mut c_void, key: *const Guid) -> u32;
+        fn FwpmProviderDeleteByKey0(engine_handle: *mut c_void, key: *const Guid) -> u32;
+        fn FwpmFreeMemory0(p: *mut *mut c_void);
+    }
+
+    const RPC_C_AUTHN_WINNT: u32 = 10;
+    // Official WinDivert 2.2 WFP Provider GUID: {450ec398-1eaf-49f5-85e0-228f0d293921}
+    const WINDIVERT_PROVIDER_GUID: Guid = Guid {
+        data1: 0x450ec398,
+        data2: 0x1eaf,
+        data3: 0x49f5,
+        data4: [0x85, 0xe0, 0x22, 0x8f, 0x0d, 0x29, 0x39, 0x21],
+    };
+
+    let mut deleted = 0usize;
+    unsafe {
+        let mut engine: *mut c_void = ptr::null_mut();
+        if FwpmEngineOpen0(ptr::null(), RPC_C_AUTHN_WINNT, ptr::null(), ptr::null(), &mut engine) != 0
+            || engine.is_null()
+        {
+            return 0;
+        }
+
+        let mut enum_h: *mut c_void = ptr::null_mut();
+        if FwpmSubLayerCreateEnumHandle0(engine, ptr::null(), &mut enum_h) == 0 && !enum_h.is_null() {
+            let mut entries: *mut *mut FwpmSublayer0 = ptr::null_mut();
+            let mut count: u32 = 0;
+            if FwpmSubLayerEnum0(engine, enum_h, 256, &mut entries, &mut count) == 0 && !entries.is_null() {
+                let mut keys_to_delete = Vec::new();
+                for i in 0..(count as usize) {
+                    let sl_ptr = *entries.add(i);
+                    if !sl_ptr.is_null() {
+                        let name_ptr = (*sl_ptr).display_data.name;
+                        if !name_ptr.is_null() {
+                            let mut len = 0usize;
+                            while len < 256 && *name_ptr.add(len) != 0 {
+                                len += 1;
+                            }
+                            let name = String::from_utf16_lossy(std::slice::from_raw_parts(name_ptr, len));
+                            if name.to_ascii_lowercase().contains("windivert") {
+                                keys_to_delete.push((*sl_ptr).sub_layer_key);
+                            }
+                        }
+                    }
+                }
+                let mut raw_ptr = entries as *mut c_void;
+                FwpmFreeMemory0(&mut raw_ptr);
+
+                for key in keys_to_delete {
+                    if FwpmSubLayerDeleteByKey0(engine, &key) == 0 {
+                        deleted += 1;
+                    }
+                }
+            }
+            FwpmSubLayerDestroyEnumHandle0(engine, enum_h);
+        }
+
+        let _ = FwpmProviderDeleteByKey0(engine, &WINDIVERT_PROVIDER_GUID);
+        FwpmEngineClose0(engine);
+    }
+
+    if deleted > 0 {
+        crate::diag::info("wfp", &format!("{deleted} adet askıda kalmış WinDivert WFP alt katmanı temizlendi"));
+    }
+    deleted
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn purge_orphaned_windivert_wfp_sublayers() -> usize {
+    0
+}
+
 /// Fast kernel-level WFP & WinDivert driver reset:
 /// 1. Terminates any dangling or zombie DPI bypass processes holding driver handles.
-/// 2. Stops the WinDivert kernel driver via Windows SCM to release all WFP sublayers & callout locks.
-/// 3. Ensures Base Filtering Engine (BFE) is active.
-/// 4. Waits 180ms for kernel netio teardown.
+/// 2. Stops the WinDivert kernel driver via Windows SCM (waiting until fully stopped).
+/// 3. Purges any orphaned `WinDivert*` WFP sublayers & provider from BFE (`0x8032000A` / `FWP_E_IN_USE`).
+/// 4. Ensures Base Filtering Engine (BFE) is active.
 pub fn reset_windivert_wfp_state() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
@@ -641,6 +797,7 @@ pub fn reset_windivert_wfp_state() -> Result<String, String> {
         }
 
         stop_windivert_kernel_driver();
+        let _ = purge_orphaned_windivert_wfp_sublayers();
 
         let _ = Command::new("sc.exe")
             .args(["start", "bfe"])
@@ -669,8 +826,9 @@ pub fn repair_wfp_and_network_filters() -> Result<String, String> {
                 .output_t();
         }
 
-        // 2. Safely stop windivert kernel drivers via SCM
+        // 2. Safely stop windivert kernel drivers via SCM & purge orphaned WFP sublayers
         stop_windivert_kernel_driver();
+        let _ = purge_orphaned_windivert_wfp_sublayers();
 
         // 3. Ensure Base Filtering Engine is running
         let _ = Command::new("sc.exe")
@@ -678,11 +836,7 @@ pub fn repair_wfp_and_network_filters() -> Result<String, String> {
             .creation_flags(CREATE_NO_WINDOW)
             .output_t();
 
-        // 4. Reset winsock and flush dns
-        let _ = Command::new("netsh")
-            .args(["winsock", "reset"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output_t();
+        // 4. Flush DNS cache (avoid destructive winsock reset that forces reboot)
 
         let _ = Command::new("ipconfig")
             .args(["/flushdns"])
@@ -815,10 +969,26 @@ pub fn ensure_webview2_runtime() -> Result<(), String> {
     };
 
     if choice == IDYES {
-        let _ = Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", "https://developer.microsoft.com/en-us/microsoft-edge/webview2/"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lpOperation: *const u16,
+                lpFile: *const u16,
+                lpParameters: *const u16,
+                lpDirectory: *const u16,
+                nShowCmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let url: Vec<u16> = std::ffi::OsStr::new("https://developer.microsoft.com/en-us/microsoft-edge/webview2/")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            ShellExecuteW(0, op.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+        }
     }
 
     Err("WebView2 Runtime bileşeni eksik. Lütfen yükledikten sonra Slipstream'i tekrar başlatın.".into())
@@ -871,6 +1041,17 @@ mod tests {
         let conflicts = detect_network_conflicts(&procs, None);
         assert_eq!(conflicts.len(), 3);
         assert!(!conflicts[0].is_critical, "VPN conflicts must be non-critical notifications");
+    }
+
+    #[test]
+    fn test_detect_network_conflicts_anticheat_is_informational() {
+        let procs = vec![
+            crate::ProcessItem { pid: 300, name: "EasyAntiCheat_EOS.exe".into(), parent_pid: 0 },
+        ];
+        let conflicts = detect_network_conflicts(&procs, None);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].id, "easyanticheat");
+        assert!(!conflicts[0].is_critical);
     }
 
     #[test]

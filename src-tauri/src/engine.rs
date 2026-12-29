@@ -221,10 +221,11 @@ impl Config {
 
         // One-time v5 migration: stop rewriting the DNS of every network adapter by default. The kernel DNS shield
         // and hosts-level clean IPs already neutralize poisoning without touching system-wide DNS (which slowed or
-        // broke unrelated sites on some connections).
+        // broke unrelated sites on some connections). Also remove any legacy QUIC block rule left by pre-0.5.5 builds.
         if cfg.app_defaults_version < 5 {
             cfg.manage_dns = false;
             cfg.app_defaults_version = 5;
+            remove_legacy_quic_firewall_rule();
             let _ = fs::write(
                 &config_path,
                 serde_json::to_string_pretty(&cfg).unwrap_or_default(),
@@ -577,82 +578,10 @@ pub fn ensure_windows_search_integration() {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    // 1. Gather all Start Menu directories (User + All Users/System)
-    let mut menu_dirs = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        menu_dirs.push(Path::new(&appdata).join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
-    }
-    if let Ok(programdata) = std::env::var("PROGRAMDATA") {
-        menu_dirs.push(Path::new(&programdata).join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
-    }
-
-    // 2. Build and run fast VBScript to create/update shortcuts
-    let mut targets_to_create = Vec::new();
-    for dir in &menu_dirs {
-        if dir.exists() {
-            for name in &["Slipstream.lnk", "ss.lnk", "Slipstream (ss).lnk"] {
-                targets_to_create.push(dir.join(name));
-            }
-        }
-    }
-
-    if !targets_to_create.is_empty() {
-        let vbs_lines: Vec<String> = targets_to_create
-            .iter()
-            .map(|lnk| {
-                format!(
-                    "Set sc = sh.CreateShortcut(\"{path}\")\n\
-                     sc.TargetPath = \"{target}\"\n\
-                     sc.WorkingDirectory = \"{workdir}\"\n\
-                     sc.Description = \"Slipstream (ss) - Ultra-Fast Zero-Latency DPI Bypass\"\n\
-                     sc.IconLocation = \"{target},0\"\n\
-                     sc.Save",
-                    path = lnk.to_string_lossy().replace('"', "\"\""),
-                    target = canonical_exe.replace('"', "\"\""),
-                    workdir = exe_dir.replace('"', "\"\""),
-                )
-            })
-            .collect();
-
-        let vbs_content = format!(
-            "On Error Resume Next\nSet sh = CreateObject(\"WScript.Shell\")\n{}\n",
-            vbs_lines.join("\n")
-        );
-
-        let temp_vbs = std::env::temp_dir().join("slipstream_shortcuts.vbs");
-        if let Ok(()) = std::fs::write(&temp_vbs, vbs_content) {
-            let _ = Command::new("cscript.exe")
-                .args(["//nologo", &temp_vbs.to_string_lossy()])
-                .creation_flags(0x0800_0000)
-                .output_t();
-            let _ = std::fs::remove_file(temp_vbs);
-        }
-    }
-
-    // 3. Create ss.cmd wrapper script in app directory for instant cmd/run launching
-    if !exe_dir.is_empty() {
-        let ss_cmd = Path::new(&exe_dir).join("ss.cmd");
-        if !ss_cmd.exists() {
-            let _ = std::fs::write(&ss_cmd, "@start \"\" \"%~dp0slipstream.exe\" %*\r\n");
-        }
-    }
-
-    // 4. Windows App Paths Registry (both HKCU and HKLM so "ss" or "slipstream" in Run/Search works everywhere)
-    for root in &["HKCU", "HKLM"] {
-        for alias in &["slipstream.exe", "ss.exe", "ss"] {
-            let key = format!(r"{root}\Software\Microsoft\Windows\CurrentVersion\App Paths\{alias}");
-            let _ = Command::new("reg.exe")
-                .args(["add", &key, "/ve", "/d", &canonical_exe, "/f"])
-                .creation_flags(0x0800_0000)
-                .output_t();
-            if !exe_dir.is_empty() {
-                let _ = Command::new("reg.exe")
-                    .args(["add", &key, "/v", "Path", "/d", &exe_dir, "/f"])
-                    .creation_flags(0x0800_0000)
-                    .output_t();
-            }
-        }
-    }
+    // Start Menu, Desktop shortcuts, and HKCU App Paths ("slipstream", "ss") are created
+    // cleanly by the NSIS installer; avoid dropping runtime .cmd/.vbs scripts or spawning
+    // repetitive HKLM reg.exe modifications on every launch (reduces AV false positives).
+    let _ = exe_dir;
 }
 
 #[cfg(test)]
@@ -772,6 +701,17 @@ pub fn apply_gaming_network_tweaks(enable: bool) {
                 .creation_flags(CREATE_NO_WINDOW)
                 .output_t();
         } else {
+            // Fast no-op when gaming tweaks were never enabled (avoids spawning reg.exe against HKLM on every startup)
+            const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+            let current = crate::query_registry_dword(
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
+                "NetworkThrottlingIndex",
+            );
+            if current != Some(0xFFFF_FFFF) {
+                return;
+            }
+
             // Restore clean Windows defaults
             let _ = Command::new("reg.exe")
                 .args(["add", sys_profile_key, "/v", "NetworkThrottlingIndex", "/t", "REG_DWORD", "/d", "10", "/f"])
@@ -809,57 +749,55 @@ pub fn apply_gaming_network_tweaks(enable: bool) {
     }
 }
 
-pub const WINWS_EXE_BYTES: &[u8] = include_bytes!("../../engine/winws.exe");
-pub const CYGWIN_DLL_BYTES: &[u8] = include_bytes!("../../engine/cygwin1.dll");
-pub const WINDIVERT_DLL_BYTES: &[u8] = include_bytes!("../../engine/WinDivert.dll");
-pub const WINDIVERT_SYS_BYTES: &[u8] = include_bytes!("../../engine/WinDivert64.sys");
-pub const LICENSE_BYTES: &[u8] = include_bytes!("../../engine/WinDivert-LICENSE.txt");
-
-/// Ensures engine driver and winws.exe files exist in target directory, extracting embedded copies if needed.
+/// Verifies that official WinDivert driver files (`WinDivert.dll`, `WinDivert64.sys`) exist
+/// in `target_dir`. Never embeds or drops PE executables from memory — if missing in `target_dir`,
+/// copies cleanly from the installed `engine/` directory next to the executable.
 pub fn ensure_engine_files(target_dir: &std::path::Path) -> Result<PathBuf, String> {
-    let winws_path = target_dir.join("winws.exe");
-    let cygwin_path = target_dir.join("cygwin1.dll");
     let dll_path = target_dir.join("WinDivert.dll");
     let sys_path = target_dir.join("WinDivert64.sys");
-    let lic_path = target_dir.join("WinDivert-LICENSE.txt");
+
+    if dll_path.exists() && sys_path.exists() {
+        return Ok(dll_path);
+    }
 
     fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
 
-    let write_if_needed = |path: &PathBuf, data: &[u8]| -> Result<(), String> {
-        let need_write = match fs::metadata(path) {
-            Ok(meta) if meta.len() == data.len() as u64 => match fs::read(path) {
-                Ok(existing) => existing != data,
-                Err(_) => true,
-            },
-            _ => true,
-        };
-        if need_write {
-            match fs::write(path, data) {
-                Ok(_) => Ok(()),
-                Err(e) => {
-                    let raw_err = e.raw_os_error();
-                    if e.kind() == std::io::ErrorKind::PermissionDenied || raw_err == Some(5) || raw_err == Some(225) {
-                        Err(format!(
-                            "DPI motor dosyası yazılamadı (Antivirüs / Yetki Engeli): {}. Windows Defender veya güvenlik yazılımınız bu dosyayı engellemiş olabilir. Lütfen 'Windows Defender Dışlama Ekle' seçeneğini kullanın.",
-                            path.display()
-                        ))
-                    } else {
-                        Err(format!("Dosya yazılamadı ({}): {e}", path.display()))
-                    }
-                }
-            }
-        } else {
-            Ok(())
+    // Locate installed engine directory (next to executable or standard %LOCALAPPDATA%\Slipstream\engine)
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("engine"));
         }
-    };
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Slipstream").join("engine"));
+    }
 
-    write_if_needed(&winws_path, WINWS_EXE_BYTES)?;
-    write_if_needed(&cygwin_path, CYGWIN_DLL_BYTES)?;
-    write_if_needed(&dll_path, WINDIVERT_DLL_BYTES)?;
-    write_if_needed(&sys_path, WINDIVERT_SYS_BYTES)?;
-    write_if_needed(&lic_path, LICENSE_BYTES)?;
+    for src_dir in candidates {
+        if src_dir == target_dir {
+            continue;
+        }
+        let src_dll = src_dir.join("WinDivert.dll");
+        let src_sys = src_dir.join("WinDivert64.sys");
+        if src_dll.exists() && src_sys.exists() {
+            let _ = fs::copy(&src_dll, &dll_path);
+            let _ = fs::copy(&src_sys, &sys_path);
+            let src_lic = src_dir.join("WinDivert-LICENSE.txt");
+            if src_lic.exists() {
+                let _ = fs::copy(&src_lic, target_dir.join("WinDivert-LICENSE.txt"));
+            }
+            break;
+        }
+    }
 
-    Ok(winws_path)
+    if dll_path.exists() && sys_path.exists() {
+        Ok(dll_path)
+    } else {
+        Err(format!(
+            "WinDivert sürücü dosyaları eksik (WinDivert.dll / WinDivert64.sys): {}. Lütfen Slipstream kurulumunu yeniden çalıştırın veya Windows Güvenliği karantinasını kontrol edin.",
+            target_dir.display()
+        ))
+    }
 }
 
 #[repr(C)]
@@ -1159,17 +1097,14 @@ impl Engine {
         let _ = crate::resilience::resolve_network_conflicts();
 
         let eng_dir = bin.parent().unwrap_or(dir);
-        let winws_path = eng_dir.join("winws.exe");
-        let cygwin_path = eng_dir.join("cygwin1.dll");
         let dll_path = eng_dir.join("WinDivert.dll");
         let sys_path = eng_dir.join("WinDivert64.sys");
 
-        let files_incomplete = !winws_path.exists() || !cygwin_path.exists() || !dll_path.exists() || !sys_path.exists();
-        if files_incomplete {
+        if !dll_path.exists() || !sys_path.exists() {
             ensure_engine_files(eng_dir)?;
-            if !winws_path.exists() || !cygwin_path.exists() || !dll_path.exists() || !sys_path.exists() {
+            if !dll_path.exists() || !sys_path.exists() {
                 return Err(
-                    "winws.exe veya WinDivert sürücü dosyaları eksik veya güvenlik yazılımı/Windows Defender tarafından karantinaya alınmış. Lütfen 'Windows Defender Dışlama Ekle' seçeneğini kullanın.".into()
+                    "WinDivert sürücü dosyaları (WinDivert.dll / WinDivert64.sys) eksik veya güvenlik yazılımı tarafından karantinaya alınmış. Lütfen Slipstream'i yeniden kurun veya Windows Güvenliği ayarlarından izin verin.".into()
                 );
             }
         }
@@ -1184,13 +1119,13 @@ impl Engine {
         let hosts = dir.join("hosts.txt");
         fs::write(&hosts, domains.join("\r\n")).map_err(|e| e.to_string())?;
 
-        // 3) Build winws argument list and matching native sidecar desync parameters
+        // 3) Resolve native engine desync parameters
         let args = build_args(cfg, &hosts);
         let strat_id = match cfg.strategy.as_deref() {
             Some(s) => s.to_string(),
             None => {
                 let default_order = isp::order_with_updates(&cfg.isp, Some(dir));
-                default_order.into_iter().next().unwrap_or_else(|| "fake-split-md5sig".to_string())
+                default_order.into_iter().next().unwrap_or_else(|| "fake-split-ttl4".to_string())
             }
         };
         let tls_flags = isp::resolve_strategy_tls(&strat_id, Some(dir));
@@ -1198,7 +1133,7 @@ impl Engine {
         let active_custom_exes = collect_active_custom_exes(cfg);
 
         Ok(EngineWorkerConfig {
-            bin: winws_path,
+            bin: dll_path.clone(),
             dll_path,
             args,
             work_dir: eng_dir.to_path_buf(),
@@ -1418,32 +1353,20 @@ impl Engine {
     }
 }
 
-/// Manages outbound UDP port 443 block rule in Windows Firewall.
-/// When active, Windows Firewall rejects outbound UDP 443 instantly at the socket layer (WSAEACCES).
-/// This forces Chromium, Brave, and Discord to immediately fall back to TCP TLS (HTTP/2 / HTTP/1.1) in 0.0ms,
-/// eliminating the 3-7 second QUIC handshake stalls caused by ISP packet drops without touching UDP voice or gaming ports.
-pub fn apply_quic_firewall_rule(block: bool) {
-    let _ = Command::new("netsh")
-        .args(["advfirewall", "firewall", "delete", "rule", "name=Slipstream-Block-QUIC"])
-        .creation_flags(0x0800_0000)
-        .output_t();
-    if block {
+/// One-time cleanup for the legacy UDP 443 firewall rule used prior to v0.5.5.
+/// Only invoked during migration from older configs so fresh installs never spawn `netsh advfirewall`.
+fn remove_legacy_quic_firewall_rule() {
+    #[cfg(target_os = "windows")]
+    {
         let _ = Command::new("netsh")
-            .args([
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                "name=Slipstream-Block-QUIC",
-                "dir=out",
-                "action=block",
-                "protocol=UDP",
-                "remoteport=443",
-            ])
+            .args(["advfirewall", "firewall", "delete", "rule", "name=Slipstream-Block-QUIC"])
             .creation_flags(0x0800_0000)
             .output_t();
     }
 }
+
+/// Legacy compatibility entry point — Slipstream no longer adds global Windows Firewall rules.
+pub fn apply_quic_firewall_rule(_block: bool) {}
 
 impl Drop for Engine {
     fn drop(&mut self) {

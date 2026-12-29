@@ -145,7 +145,7 @@ pub const ROBLOX_HOST_MAP: &[(&str, &str)] = &[
 
 fn ps(script: &str) -> String {
     Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(0x0800_0000)
         .output_t()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
