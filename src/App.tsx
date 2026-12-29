@@ -261,6 +261,7 @@ export default function App() {
 
   const logEndRef = useRef<HTMLDivElement>(null);
   const prevNetworkKeyRef = useRef<string | null>(null);
+  const skipNextAutoRestartRef = useRef<boolean>(false);
 
   // Update and EULA state
   const [updateInfo, setUpdateInfo] = useState<{
@@ -350,7 +351,7 @@ export default function App() {
   }, [isLangMenuOpen]);
 
   const getDisplayVersion = (rawVer?: string) => {
-    const v = (rawVer || "0.5.4").replace(/^v/, "");
+    const v = (rawVer || "0.5.5").replace(/^v/, "");
     const parts = v.split(/[.+]/);
     if (parts.length > 3) {
       return `${parts[0]}.${parts[1]}.${parts[2]}`;
@@ -494,8 +495,12 @@ export default function App() {
     });
 
     const unlistenState = listen<boolean>("engine_state_changed", (e) => {
-      setOn(e.payload);
-      if (soundEnabled && !busyRef.current) playTone(e.payload ? "on" : "off");
+      setOn((prev) => {
+        if (prev !== e.payload && soundEnabled && !busyRef.current) {
+          playTone(e.payload ? "on" : "off");
+        }
+        return e.payload;
+      });
     });
 
     const unlistenDns = listen("dns_flushed", () => {
@@ -511,6 +516,8 @@ export default function App() {
     });
 
     const unlistenStrategy = listen<string>("strategy_changed", (e) => {
+      // Backend already applied & restarted with this strategy; sync UI without triggering a duplicate start.
+      skipNextAutoRestartRef.current = true;
       setCfg((prev) => (prev ? { ...prev, strategy: e.payload } : null));
     });
 
@@ -682,6 +689,10 @@ export default function App() {
       return;
     }
     prevNetworkKeyRef.current = currentNetworkKey;
+    if (skipNextAutoRestartRef.current) {
+      skipNextAutoRestartRef.current = false;
+      return;
+    }
     const t = setTimeout(() => {
       invoke("start", { cfg }).catch((e) => setErr(String(e)));
     }, 400);
@@ -831,7 +842,7 @@ export default function App() {
             <img src={logoSvg} alt="Slipstream" className="brand-logo" />
             <div className="status-indicator busy" />
             <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.4")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.5")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
           </div>
           <div className="window-controls">
             <button className="win-btn minimize" title={t.minimizeTitle} onClick={() => invoke("hide_window")}>
@@ -1408,7 +1419,7 @@ export default function App() {
           <img src={logoSvg} alt="Slipstream" className="brand-logo" />
           <div className={`status-indicator ${busy ? "busy" : on ? "active" : "inactive"}`} />
           <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.4")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.5")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
         </div>
         <div className="window-controls">
           <button
@@ -2201,7 +2212,7 @@ export default function App() {
                     <div className="pref-meta">
                       <span className="pref-name">{t.versionCheckLabel}</span>
                       <span className="pref-desc">
-                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.5.4"}
+                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.5.5"}
                         {updateInfo?.has_update ? (
                           <span style={{ color: "var(--cyan)", fontWeight: 600, marginLeft: 6 }}>
                             {t.newVersionLiveTag(updateInfo.latest_version)}
@@ -3082,7 +3093,7 @@ export default function App() {
                 <span style={{ fontSize: 16 }}>🚀</span>
                 <h3 className="modal-title">
                   {t.releaseNotesTitle(
-                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.4"
+                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.5"
                   )}
                 </h3>
               </div>
@@ -3091,7 +3102,7 @@ export default function App() {
             <div className="modal-body" style={{ maxHeight: "320px", overflowY: "auto", padding: "14px 16px" }}>
               <div className="release-notes-list">
                 {(() => {
-                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.4";
+                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.5";
                   const notesText = updateInfo?.release_notes?.trim();
 
                   if (notesText && notesText.length > 0) {

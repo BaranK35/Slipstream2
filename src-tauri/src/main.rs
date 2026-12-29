@@ -1068,7 +1068,13 @@ async fn send_discord_feedback(
         }));
 
         let engine_dir = s.dir.clone();
-        let log_path = engine_dir.join("engine.log");
+        let log_path = if engine_dir.join("slipstream.log").exists() {
+            engine_dir.join("slipstream.log")
+        } else if engine_dir.join("native_engine.log").exists() {
+            engine_dir.join("native_engine.log")
+        } else {
+            engine_dir.join("engine.log")
+        };
         if let Ok(log_content) = std::fs::read_to_string(&log_path) {
             let lines: Vec<&str> = log_content.lines().collect();
             let recent_lines = if lines.len() > 15 {
@@ -1076,15 +1082,16 @@ async fn send_discord_feedback(
             } else {
                 &lines[..]
             };
-            let log_snippet = recent_lines.join("\n");
+            let log_snippet = diag::redact(&recent_lines.join("\n"));
             if !log_snippet.trim().is_empty() {
-                let trimmed_log = if log_snippet.len() > 950 {
-                    &log_snippet[log_snippet.len() - 950..]
+                let chars: Vec<char> = log_snippet.chars().collect();
+                let trimmed_log: String = if chars.len() > 950 {
+                    chars[chars.len() - 950..].iter().collect()
                 } else {
-                    &log_snippet
+                    log_snippet
                 };
                 fields.push(json!({
-                    "name": "📜 Son Motor Logları (engine.log)",
+                    "name": "📜 Son Motor Logları",
                     "value": format!("```text\n{}\n```", trimmed_log),
                     "inline": false
                 }));
@@ -1549,7 +1556,7 @@ async fn probe_one(url: &str) -> Option<String> {
     // 3) TLS + HTTP GET
     let client = match reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .timeout(Duration::from_millis(3500))
+        .timeout(Duration::from_millis(5000))
         .no_proxy()
         .pool_max_idle_per_host(0)
         .resolve(&clean_host, addr)
@@ -1560,13 +1567,10 @@ async fn probe_one(url: &str) -> Option<String> {
     };
 
     match client.get(url).send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            if (200..=399).contains(&status) {
-                None // Reached successfully!
-            } else {
-                Some(format!("HTTP Yanıt Kodu: {status}"))
-            }
+        Ok(_resp) => {
+            // Any HTTP response (including 403/404/429/503 from WAF or rate-limiters) proves
+            // TCP + TLS handshake + HTTP succeeded past ISP DPI.
+            None
         }
         Err(e) => Some(format!("TLS/DPI engeli ({addr}): {}", chain(&e))),
     }

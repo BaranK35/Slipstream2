@@ -134,7 +134,7 @@ impl Default for Config {
             auto_update: true,
             process_detection_mode: false,
             feedback_webhook: String::new(),
-            app_defaults_version: 5,
+            app_defaults_version: 6,
             auto_send_diagnostics: true,
         }
     }
@@ -225,6 +225,27 @@ impl Config {
         if cfg.app_defaults_version < 5 {
             cfg.manage_dns = false;
             cfg.app_defaults_version = 5;
+            let _ = fs::write(
+                &config_path,
+                serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+            );
+        }
+
+        // One-time v6 migration: restore universal fake-split-ttl4 if a previous false-positive probe loop
+        // rotated the user into an incompatible fallback strategy.
+        if cfg.app_defaults_version < 6 {
+            if matches!(
+                cfg.strategy.as_deref(),
+                Some("fake-ttl3")
+                    | Some("fake-ttl3-badseq")
+                    | Some("fake-ttl4-badseq")
+                    | Some("fake-split-badsum")
+                    | Some("fake-disorder-badsum")
+                    | Some("fake-disorder-md5sig")
+            ) {
+                cfg.strategy = Some("fake-split-ttl4".to_string());
+            }
+            cfg.app_defaults_version = 6;
             let _ = fs::write(
                 &config_path,
                 serde_json::to_string_pretty(&cfg).unwrap_or_default(),
@@ -1013,6 +1034,7 @@ fn build_args(cfg: &Config, hosts: &Path) -> Vec<String> {
     a
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct EngineWorkerConfig {
     pub bin: PathBuf,
@@ -1068,6 +1090,7 @@ impl Engine {
     }
 
     /// True while the engine is running (native DPI thread alive; DNS shield alive if it was started).
+    #[allow(dead_code)]
     pub fn is_on(&self) -> bool {
         let h = self.health();
         h.native_ok && h.shield_ok
@@ -1439,7 +1462,7 @@ mod tests {
     fn test_config_fresh_install_defaults() {
         let cfg = Config::default();
         assert_eq!(cfg.enabled_apps, vec!["discord".to_string(), "roblox".to_string(), "gofile".to_string()], "Default enabled apps: discord, roblox and the single extra default platform");
-        assert_eq!(cfg.app_defaults_version, 5, "Fresh install must set app_defaults_version to 5");
+        assert_eq!(cfg.app_defaults_version, 6, "Fresh install must set app_defaults_version to 6");
         assert!(cfg.auto_update, "auto_update must be true on fresh install");
         assert!(cfg.auto_start_pc, "auto_start_pc must be true on fresh install");
         assert!(cfg.hide_on_blur, "hide_on_blur must be true on fresh install");
@@ -1491,7 +1514,7 @@ mod tests {
 
         // 4) Subsequent load must NEVER touch user choices!
         let reloaded = Config::load(&temp_dir);
-        assert_eq!(reloaded.app_defaults_version, 5);
+        assert_eq!(reloaded.app_defaults_version, 6);
         assert_eq!(reloaded.enabled_apps, vec!["discord".to_string(), "youtube".to_string()], "User preferences must be strictly preserved");
 
         let _ = fs::remove_dir_all(&temp_dir);

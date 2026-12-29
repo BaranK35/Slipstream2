@@ -26,9 +26,9 @@ use tauri::{AppHandle, Emitter, Manager};
 pub static DESIRED_ON: AtomicBool = AtomicBool::new(false);
 
 const TICK: Duration = Duration::from_secs(4);
-const WARMUP: Duration = Duration::from_secs(20);
-const PROBE_INTERVAL_OK: Duration = Duration::from_secs(60);
-const PROBE_INTERVAL_FAIL: Duration = Duration::from_secs(12);
+const WARMUP: Duration = Duration::from_secs(25);
+const PROBE_INTERVAL_OK: Duration = Duration::from_secs(120);
+const PROBE_INTERVAL_FAIL: Duration = Duration::from_secs(15);
 const MAX_RESTARTS_PER_WINDOW: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(600);
 const STORM_COOLDOWN: Duration = Duration::from_secs(300);
@@ -71,12 +71,14 @@ fn probe_targets(cfg: &Config) -> Vec<String> {
         v.push("https://discord.com/api/v9/gateway".to_string());
     }
     if cfg.enabled_apps.iter().any(|a| a == "roblox") {
-        v.push("https://www.roblox.com".to_string());
+        v.push("https://clientsettings.roblox.com/v2/client-version/WindowsPlayer".to_string());
     }
     v
 }
 
 /// Returns (round_ok, failure_detail). `None` when there is nothing to probe.
+/// Bypass is considered healthy as long as at least one probed target succeeds;
+/// only when ALL probed targets fail with transport/TLS errors do we treat bypass as broken.
 async fn probe_round(cfg: &Config) -> Option<(bool, String)> {
     let targets = probe_targets(cfg);
     if targets.is_empty() {
@@ -88,7 +90,7 @@ async fn probe_round(cfg: &Config) -> Option<(bool, String)> {
             fails.push(format!("{t}: {e}"));
         }
     }
-    Some((fails.len() * 2 < targets.len(), fails.join(" | ")))
+    Some((fails.len() < targets.len(), fails.join(" | ")))
 }
 
 /// Next strategy in the ISP order that was not tried yet (pure, unit tested).
@@ -274,9 +276,9 @@ pub async fn run(app: AppHandle) {
                         next_probe = Instant::now() + PROBE_INTERVAL_FAIL;
                     } else {
                         fail_streak += 1;
-                        diag::warn("supervisor", &format!("Bağlantı testi başarısız ({fail_streak}): {detail}"));
+                        diag::warn("supervisor", &format!("Bağlantı testi başarısız ({fail_streak}/3): {detail}"));
                         next_probe = Instant::now() + PROBE_INTERVAL_FAIL;
-                        if fail_streak >= 2 {
+                        if fail_streak >= 3 {
                             fail_streak = 0;
                             let level = ladder_level;
                             ladder_level += 1;
@@ -323,9 +325,9 @@ pub async fn run(app: AppHandle) {
                                         "watchdog_recovery",
                                         format!("Bağlantı sorunu algılandı, otomatik onarım uygulandı ({action})."),
                                     );
-                                    let _ = app.emit("engine_state_changed", true);
+                                    // Engine remained ON throughout silent background recovery — no need to replay on/off sound.
                                     on_since = Some(Instant::now());
-                                    next_probe = Instant::now() + Duration::from_secs(15);
+                                    next_probe = Instant::now() + Duration::from_secs(20);
                                 }
                                 Err(e) if e == "giveup" => {
                                     diag::error("supervisor", "Tüm kurtarma adımları denendi, sorun sürüyor");

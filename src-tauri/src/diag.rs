@@ -507,21 +507,66 @@ pub fn allow_send(sent_in_last_hour: usize, last_same_signature_age_secs: Option
 fn post_report(webhook: &str, content: &str, filename: &str, body: Vec<u8>) -> Result<(), String> {
     let client = reqwest::blocking::Client::builder()
         .user_agent("Slipstream-Diag/1.0")
-        .timeout(Duration::from_secs(40))
+        .timeout(Duration::from_secs(30))
+        .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
+
+    // 1) Try multipart upload with full .txt attachment (works on direct Discord webhooks & full relays)
     let payload = serde_json::json!({
         "username": "Slipstream Diagnostics",
         "content": content.chars().take(1800).collect::<String>(),
     });
-    let part = reqwest::blocking::multipart::Part::bytes(body)
+    if let Ok(part) = reqwest::blocking::multipart::Part::bytes(body.clone())
         .file_name(filename.to_string())
         .mime_str("text/plain; charset=utf-8")
-        .map_err(|e| e.to_string())?;
-    let form = reqwest::blocking::multipart::Form::new()
-        .text("payload_json", payload.to_string())
-        .part("files[0]", part);
-    let resp = client.post(webhook).multipart(form).send().map_err(|e| error_chain(&e))?;
+    {
+        let form = reqwest::blocking::multipart::Form::new()
+            .text("payload_json", payload.to_string())
+            .part("files[0]", part);
+        if let Ok(resp) = client.post(webhook).multipart(form).send() {
+            if resp.status().is_success() {
+                return Ok(());
+            }
+        }
+    }
+
+    // 2) Fallback to pure application/json embed (works on JSON-only Cloudflare Worker relays)
+    let body_str = String::from_utf8_lossy(&body);
+    let head: String = body_str.chars().take(1800).collect();
+    let tail_chars: Vec<char> = body_str.chars().collect();
+    let tail: String = if tail_chars.len() > 2800 {
+        tail_chars[tail_chars.len() - 950..].iter().collect()
+    } else {
+        String::new()
+    };
+
+    let mut fields = Vec::new();
+    if !tail.trim().is_empty() {
+        fields.push(serde_json::json!({
+            "name": "Son Loglar",
+            "value": format!("```text\n{}\n```", tail.trim()),
+            "inline": false
+        }));
+    }
+
+    let json_payload = serde_json::json!({
+        "username": "Slipstream Diagnostics",
+        "content": content.chars().take(1800).collect::<String>(),
+        "embeds": [{
+            "title": filename,
+            "description": format!("```text\n{}\n```", head.trim()),
+            "color": 15548997,
+            "fields": fields
+        }]
+    });
+    let json_bytes = serde_json::to_vec(&json_payload).map_err(|e| e.to_string())?;
+    let resp = client
+        .post(webhook)
+        .header("Content-Type", "application/json")
+        .body(json_bytes)
+        .send()
+        .map_err(|e| error_chain(&e))?;
     if resp.status().is_success() {
         Ok(())
     } else {

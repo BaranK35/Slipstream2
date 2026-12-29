@@ -4,6 +4,20 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.5.5": {
+    tr: [
+      "Bağlantı Denetleyici Kararlılık Güncellemesi: Sunuculardan gelen geçici HTTP yanıtlarının (ör. yoğunluk/503) yanlışlıkla bağlantı kopması sanılıp motorun gereksiz yere yeniden başlatılması ve strateji değiştirmesi önlendi.",
+      "Bildirim Sesi ve Çift Başlatma Düzeltmesi: Arka plan kontrollerinde tekrarlayan açılma/kapanma sesi ve strateji senkronizasyonu sırasında oluşan çift motor başlatması tamamen giderildi.",
+      "Tanı Raporu ve Geri Bildirim İyileştirmesi: Otomatik tanı raporlarına JSON yedek gönderim desteği eklendi; geri bildirimler artık güncel motor loglarını güvenli ve karakter hatasız şekilde ekler.",
+      "Çekirdek Sürücü Temizleme İyileştirmesi: Çakışma çözümleme adımı doğrudan Windows SCM API ile sürücüyü güvenle durduracak şekilde güncellendi."
+    ],
+    en: [
+      "Connection Supervisor Stability Fix: Temporary HTTP responses (e.g. 503 rate limits) are no longer mistaken for DPI blocks, preventing unnecessary engine restarts and strategy rotations.",
+      "Sound & Double-Start Fix: Eliminated repeated connect/disconnect tones during background checks and prevented duplicate restarts when syncing strategies.",
+      "Diagnostics & Feedback Reliability: Added automatic JSON fallback for diagnostic report uploads and updated feedback logs to safely attach current engine logs with UTF-8 boundary safety.",
+      "Kernel Driver Cleanup Polish: Conflict resolution now stops WinDivert cleanly via the native Windows SCM API."
+    ]
+  },
   "0.5.4": {
     tr: [
       "İlgisiz Trafiğe Sıfır Etki: Paket yakalama yalnızca TLS ClientHello ve HTTP isteklerine daraltıldı; eklenmemiş siteler ve uygulamalar tam hızda, hiç müdahale edilmeden çalışır.",

@@ -453,13 +453,8 @@ pub fn resolve_network_conflicts() -> Result<String, String> {
                 .output_t();
         }
 
-        // Stop hung windivert driver instances
-        for svc in &["windivert", "windivert14"] {
-            let _ = Command::new("net")
-                .args(["stop", svc, "/y"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output_t();
-        }
+        // Stop hung windivert kernel driver instances cleanly via SCM
+        stop_windivert_kernel_driver();
 
         let _ = Command::new("ipconfig")
             .args(["/flushdns"])
