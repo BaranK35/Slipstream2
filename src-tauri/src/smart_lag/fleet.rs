@@ -1,0 +1,570 @@
+//! Authoritative ROB RUN (`0.7.0`, 966-host) fleet classification catalog.
+//!
+//! Splits the `178.107.8.0/21` supernet into exact `/24` subnets so EU-0 game
+//! servers (`.10`, `.11`, `.12`, `.15`) are accelerated while US-0 servers
+//! (`.13`, `.14`) are isolated for EU-only sinkholing and global GCP
+//! `prod-game-center-*` auth/lobby servers + HTTPS endpoints stay Direct.
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    fs,
+    net::{Ipv4Addr, SocketAddr, ToSocketAddrs},
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const CDN_CONFIG_URL: &str = "https://gcore-cdn-game-public.rob-run.kefir.games/prod/config.json";
+const FLEET_CACHE_FILE: &str = "fleet_cache.json";
+const FLEET_CACHE_TTL_SECS: u64 = 6 * 3600;
+
+/// Verified EU-0 direct game server `/24` prefixes (NEVER `/21`!).
+const STATIC_EU_GAME_PREFIXES: &[([u8; 3], [u8; 4])] = &[
+    ([178, 107, 10], [178, 107, 10, 199]),
+    ([178, 107, 11], [178, 107, 11, 16]),
+    ([178, 107, 12], [178, 107, 12, 77]),
+    ([178, 107, 15], [178, 107, 15, 60]),
+];
+
+/// Verified multi-game EU game-server-only `/24` prefixes (Valve SDR EU, Roblox EU).
+/// Strictly game relays only — NEVER includes Steam Auth, Riot Auth, EOS Auth, or web CDNs.
+/// Only probed when All-Games mode is active and the matching game is running; routed ONLY
+/// when the tunnel strictly improves ping by >=4ms with 0% loss and PMTU 1280.
+pub fn verified_extra_game_prefixes(game_name: &str) -> Vec<(Prefix24, Ipv4Addr)> {
+    match game_name {
+        "Counter-Strike 2" | "Dota 2" => vec![
+            (Prefix24([155, 133, 226]), Ipv4Addr::new(155, 133, 226, 68)),
+            (Prefix24([155, 133, 227]), Ipv4Addr::new(155, 133, 227, 68)),
+            (Prefix24([146, 66, 155]), Ipv4Addr::new(146, 66, 155, 1)),
+        ],
+        "Roblox" => vec![
+            (Prefix24([128, 116, 44]), Ipv4Addr::new(128, 116, 44, 3)),
+            (Prefix24([128, 116, 95]), Ipv4Addr::new(128, 116, 95, 3)),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// Verified US-0 / Non-EU direct game server `/24` prefixes that sit inside
+/// `178.107.8.0/21` at 155-175ms.
+const STATIC_NON_EU_PREFIXES: &[([u8; 3], [u8; 4])] = &[
+    ([178, 107, 13], [178, 107, 13, 102]),
+    ([178, 107, 14], [178, 107, 14, 100]),
+];
+
+/// Global auth/lobby `prod-game-center-[0..20]` GCP EU `/24` prefixes.
+/// NEVER routed through WARP and NEVER blocked (keeps 62-70ms Direct GCP & native TR GeoIP).
+const STATIC_CENTER_PREFIXES: &[[u8; 3]] = &[
+    [34, 14, 86],
+    [34, 14, 103],
+    [34, 34, 177],
+    [34, 38, 12],
+    [34, 38, 59],
+    [34, 38, 101],
+    [34, 38, 161],
+    [34, 38, 216],
+    [34, 53, 155],
+    [34, 76, 61],
+    [34, 77, 14],
+    [34, 77, 198],
+    [34, 79, 223],
+    [34, 140, 150],
+    [35, 205, 106],
+    [35, 241, 174],
+    [104, 199, 21],
+    [207, 175, 46],
+    [207, 175, 68],
+    [207, 175, 119],
+    [207, 175, 209],
+];
+
+/// EU DDoS relay proxy `/24` prefixes.
+/// Direct by default; NEVER sinkholed (`5.188.179.236` also hosts TCP:443 HTTPS `sops` API).
+const STATIC_RELAY_PREFIXES: &[([u8; 3], [u8; 4])] = &[
+    ([37, 128, 167], [37, 128, 167, 135]),
+    ([45, 147, 162], [45, 147, 162, 10]),
+    ([5, 188, 150], [5, 188, 150, 10]),
+    ([5, 188, 178], [5, 188, 178, 10]),
+    ([5, 188, 179], [5, 188, 179, 50]),
+    ([5, 188, 212], [5, 188, 212, 182]),
+    ([5, 188, 229], [5, 188, 229, 10]),
+    ([5, 189, 205], [5, 189, 205, 10]),
+    ([83, 229, 25], [83, 229, 25, 10]),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubnetRole {
+    EuGame,
+    NonEu,
+    Center,
+    Relay,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Prefix24(pub [u8; 3]);
+
+impl Prefix24 {
+    pub fn from_ip(ip: Ipv4Addr) -> Self {
+        let [a, b, c, _] = ip.octets();
+        Self([a, b, c])
+    }
+
+    #[allow(dead_code)]
+    pub fn network_ip(self) -> Ipv4Addr {
+        Ipv4Addr::new(self.0[0], self.0[1], self.0[2], 0)
+    }
+
+    #[allow(dead_code)]
+    pub fn to_cidr_string(self) -> String {
+        self.to_string()
+    }
+}
+
+impl fmt::Display for Prefix24 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}.0/24", self.0[0], self.0[1], self.0[2])
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedPrefixEntry {
+    prefix: [u8; 3],
+    probe_ip: String,
+    role: SubnetRole,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct FleetCacheFile {
+    updated_at_unix: u64,
+    entries: Vec<CachedPrefixEntry>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FleetCatalog {
+    eu_game: BTreeMap<Prefix24, Ipv4Addr>,
+    non_eu: BTreeMap<Prefix24, Ipv4Addr>,
+    center: BTreeSet<Prefix24>,
+    relays: BTreeMap<Prefix24, Ipv4Addr>,
+}
+
+impl Default for FleetCatalog {
+    fn default() -> Self {
+        Self::static_default()
+    }
+}
+
+impl FleetCatalog {
+    fn static_default() -> Self {
+        let mut eu_game = BTreeMap::new();
+        for &(p, ip) in STATIC_EU_GAME_PREFIXES {
+            eu_game.insert(Prefix24(p), Ipv4Addr::from(ip));
+        }
+        let mut non_eu = BTreeMap::new();
+        for &(p, ip) in STATIC_NON_EU_PREFIXES {
+            non_eu.insert(Prefix24(p), Ipv4Addr::from(ip));
+        }
+        let mut center = BTreeSet::new();
+        for &p in STATIC_CENTER_PREFIXES {
+            center.insert(Prefix24(p));
+        }
+        let mut relays = BTreeMap::new();
+        for &(p, ip) in STATIC_RELAY_PREFIXES {
+            relays.insert(Prefix24(p), Ipv4Addr::from(ip));
+        }
+        Self {
+            eu_game,
+            non_eu,
+            center,
+            relays,
+        }
+    }
+
+    /// Loads the static ROB RUN `0.7.0` catalog and overlays any valid entries
+    /// from `data_dir/fleet_cache.json`.
+    pub fn load_or_default(data_dir: &Path) -> Self {
+        let mut catalog = Self::static_default();
+        let cache_path = data_dir.join(FLEET_CACHE_FILE);
+        if let Some(cache) = fs::read_to_string(&cache_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<FleetCacheFile>(&raw).ok())
+        {
+            for entry in cache.entries {
+                if let Ok(probe_ip) = entry.probe_ip.parse::<Ipv4Addr>() {
+                    catalog.register_dynamic_prefix(Prefix24(entry.prefix), probe_ip, entry.role);
+                }
+            }
+        }
+        catalog
+    }
+
+    /// Optionally fetches `config.json` from the ROB RUN CDN (4s timeout) to discover
+    /// any newly added regional hostnames (`eu-0`, `us-0`, `ap-0`, etc.), resolves
+    /// their `/24`s, and updates `data_dir/fleet_cache.json`. Silently falls back to
+    /// the existing catalog on any network/DNS/parse error.
+    #[allow(dead_code)]
+    pub fn refresh_from_cdn_cached(&mut self, data_dir: &Path) {
+        let cache_path = data_dir.join(FLEET_CACHE_FILE);
+        let now = unix_now();
+        if let Some(cache) = fs::read_to_string(&cache_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<FleetCacheFile>(&raw).ok())
+        {
+            if now.saturating_sub(cache.updated_at_unix) < FLEET_CACHE_TTL_SECS {
+                return;
+            }
+        }
+
+        let client = match reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+
+        let body: serde_json::Value = match client.get(CDN_CONFIG_URL).send() {
+            Ok(resp) if resp.status().is_success() => match resp.json() {
+                Ok(v) => v,
+                Err(_) => return,
+            },
+            _ => return,
+        };
+
+        let mut hosts = BTreeSet::new();
+        collect_hostnames_from_json(&body, &mut hosts);
+
+        let mut discovered = Vec::new();
+        for host in hosts {
+            let role = Self::classify_hostname(&host);
+            if matches!(role, SubnetRole::Unknown) {
+                continue;
+            }
+            if let Ok(addrs) = (host.as_str(), 443u16).to_socket_addrs() {
+                for sa in addrs {
+                    if let SocketAddr::V4(v4) = sa {
+                        let ip = *v4.ip();
+                        let p = Prefix24::from_ip(ip);
+                        if is_valid_public_prefix(p) {
+                            self.register_dynamic_prefix(p, ip, role);
+                            discovered.push(CachedPrefixEntry {
+                                prefix: p.0,
+                                probe_ip: ip.to_string(),
+                                role,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let cache = FleetCacheFile {
+            updated_at_unix: now,
+            entries: discovered,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&cache) {
+            let _ = fs::create_dir_all(data_dir);
+            let _ = fs::write(&cache_path, json);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn classify_prefix(&self, p: Prefix24) -> SubnetRole {
+        if self.center.contains(&p) {
+            SubnetRole::Center
+        } else if self.eu_game.contains_key(&p) {
+            SubnetRole::EuGame
+        } else if self.non_eu.contains_key(&p) {
+            SubnetRole::NonEu
+        } else if self.relays.contains_key(&p) {
+            SubnetRole::Relay
+        } else {
+            SubnetRole::Unknown
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn classify_ip(&self, ip: Ipv4Addr) -> SubnetRole {
+        self.classify_prefix(Prefix24::from_ip(ip))
+    }
+
+    #[allow(dead_code)]
+    pub fn classify_hostname(host: &str) -> SubnetRole {
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if h.is_empty() {
+            return SubnetRole::Unknown;
+        }
+        if h.contains("http-proxy")
+            || h.contains("prod-game-center-")
+            || h == "ghl.rob-run.kefir.games"
+            || h == "sops.rob-run.kefir.games"
+        {
+            return SubnetRole::Center;
+        }
+        if h.contains("prod-game-eu-") {
+            return SubnetRole::EuGame;
+        }
+        if h.contains("prod-game-us-")
+            || h.contains("prod-game-ap-")
+            || h.contains("prod-game-asia-")
+            || h.contains("prod-game-na-")
+            || h.contains("prod-game-sa-")
+        {
+            return SubnetRole::NonEu;
+        }
+        SubnetRole::Unknown
+    }
+
+    /// Registers a dynamically discovered `/24` prefix while preserving safety
+    /// invariants: private/WARP ranges are ignored, and known `Center` or `Relay`
+    /// prefixes are never downgraded to `EuGame` or `NonEu`.
+    #[allow(dead_code)]
+    pub fn register_dynamic_prefix(&mut self, p: Prefix24, probe_ip: Ipv4Addr, role: SubnetRole) {
+        if role == SubnetRole::Unknown || !is_valid_public_prefix(p) {
+            return;
+        }
+        // Protect static authoritative prefixes from mis-reclassification.
+        if is_static_center_prefix(p) {
+            return;
+        }
+        if is_static_relay_prefix(p) && role != SubnetRole::Relay {
+            return;
+        }
+        if is_static_eu_prefix(p) && role != SubnetRole::EuGame {
+            return;
+        }
+        if is_static_non_eu_prefix(p) && role != SubnetRole::NonEu {
+            return;
+        }
+
+        match role {
+            SubnetRole::Center => {
+                self.eu_game.remove(&p);
+                self.non_eu.remove(&p);
+                self.relays.remove(&p);
+                self.center.insert(p);
+            }
+            SubnetRole::EuGame => {
+                if !self.center.contains(&p) && !self.relays.contains_key(&p) && !self.non_eu.contains_key(&p) {
+                    self.eu_game.entry(p).or_insert(probe_ip);
+                }
+            }
+            SubnetRole::NonEu => {
+                if !self.center.contains(&p) && !self.relays.contains_key(&p) && !self.eu_game.contains_key(&p) {
+                    self.non_eu.entry(p).or_insert(probe_ip);
+                }
+            }
+            SubnetRole::Relay => {
+                if !self.center.contains(&p) && !self.eu_game.contains_key(&p) && !self.non_eu.contains_key(&p) {
+                    self.relays.entry(p).or_insert(probe_ip);
+                }
+            }
+            SubnetRole::Unknown => {}
+        }
+    }
+
+    pub fn eu_game_prefixes(&self) -> Vec<(Prefix24, Ipv4Addr)> {
+        self.eu_game.iter().map(|(&p, &ip)| (p, ip)).collect()
+    }
+
+    pub fn non_eu_prefixes(&self) -> Vec<Prefix24> {
+        self.non_eu.keys().copied().collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn relay_prefixes(&self) -> Vec<(Prefix24, Ipv4Addr)> {
+        self.relays.iter().map(|(&p, &ip)| (p, ip)).collect()
+    }
+}
+
+/// Fast zero-allocation static classification helper for sibling modules (e.g. `gamewatch`).
+pub(crate) fn classify_static_ip(ip: Ipv4Addr) -> SubnetRole {
+    let p = Prefix24::from_ip(ip);
+    if is_static_center_prefix(p) {
+        SubnetRole::Center
+    } else if is_static_eu_prefix(p) {
+        SubnetRole::EuGame
+    } else if is_static_non_eu_prefix(p) {
+        SubnetRole::NonEu
+    } else if is_static_relay_prefix(p) {
+        SubnetRole::Relay
+    } else {
+        SubnetRole::Unknown
+    }
+}
+
+fn is_static_eu_prefix(p: Prefix24) -> bool {
+    STATIC_EU_GAME_PREFIXES.iter().any(|&(k, _)| k == p.0)
+}
+
+fn is_static_non_eu_prefix(p: Prefix24) -> bool {
+    STATIC_NON_EU_PREFIXES.iter().any(|&(k, _)| k == p.0)
+}
+
+fn is_static_center_prefix(p: Prefix24) -> bool {
+    STATIC_CENTER_PREFIXES.contains(&p.0)
+}
+
+fn is_static_relay_prefix(p: Prefix24) -> bool {
+    STATIC_RELAY_PREFIXES.iter().any(|&(k, _)| k == p.0)
+}
+
+fn is_valid_public_prefix(p: Prefix24) -> bool {
+    let [a, b, _] = p.0;
+    if a == 0 || a == 10 || a == 127 || a >= 224 {
+        return false;
+    }
+    if a == 169 && b == 254 {
+        return false;
+    }
+    if a == 172 && (16..=31).contains(&b) {
+        return false;
+    }
+    if a == 192 && b == 168 {
+        return false;
+    }
+    // Never classify Cloudflare WARP / Anycast ingress ranges as game subnets.
+    if (a == 162 && b == 159) || (a == 188 && b == 114) {
+        return false;
+    }
+    true
+}
+
+fn collect_hostnames_from_json(value: &serde_json::Value, out: &mut BTreeSet<String>) {
+    match value {
+        serde_json::Value::String(s) => {
+            if let Some(host) = extract_robrun_hostname(s) {
+                out.insert(host);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_hostnames_from_json(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(host) = extract_robrun_hostname(k) {
+                    out.insert(host);
+                }
+                collect_hostnames_from_json(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_robrun_hostname(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if !lower.contains("rob-run.kefir.games") {
+        return None;
+    }
+    let without_scheme = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or(&lower);
+    let host_port = without_scheme.split('/').next().unwrap_or("");
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    if host.ends_with("rob-run.kefir.games") && !host.contains(char::is_whitespace) {
+        Some(host.to_string())
+    } else {
+        None
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_authoritative_robrun_fleet() {
+        let catalog = FleetCatalog::default();
+
+        // US-0 / Non-EU inside 178.107.8.0/21
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(178, 107, 13, 102)), SubnetRole::NonEu);
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(178, 107, 14, 100)), SubnetRole::NonEu);
+
+        // EU-0 direct game /24s ONLY (.10, .11, .12, .15)
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(178, 107, 10, 199)), SubnetRole::EuGame);
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(178, 107, 11, 16)), SubnetRole::EuGame);
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(178, 107, 12, 77)), SubnetRole::EuGame);
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(178, 107, 15, 60)), SubnetRole::EuGame);
+
+        // Neighboring /24s inside old /21 MUST NOT be blindly classified as EuGame
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(178, 107, 8, 1)), SubnetRole::Unknown);
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(178, 107, 9, 1)), SubnetRole::Unknown);
+
+        // Global auth/lobby GCP Center (never routed or blocked)
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(35, 205, 106, 110)), SubnetRole::Center);
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(34, 34, 177, 122)), SubnetRole::Center);
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(207, 175, 68, 104)), SubnetRole::Center);
+        assert_eq!(STATIC_CENTER_PREFIXES.len(), 21);
+
+        // EU DDoS Relays (Direct by default, never sinkholed; 5.188.179.236 hosts sops TCP:443)
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(5, 188, 179, 236)), SubnetRole::Relay);
+        assert_eq!(catalog.classify_ip(Ipv4Addr::new(37, 128, 167, 135)), SubnetRole::Relay);
+        assert_eq!(catalog.relay_prefixes().len(), 9);
+        assert_eq!(catalog.eu_game_prefixes().len(), 4);
+        assert_eq!(catalog.non_eu_prefixes().len(), 2);
+    }
+
+    #[test]
+    fn classifies_robrun_hostnames_and_guards_dynamic_registration() {
+        assert_eq!(
+            FleetCatalog::classify_hostname("prod-game-eu-0-meta-gcore-25.rob-run.kefir.games."),
+            SubnetRole::EuGame
+        );
+        assert_eq!(
+            FleetCatalog::classify_hostname("prod-game-center-17.rob-run.kefir.games."),
+            SubnetRole::Center
+        );
+        assert_eq!(
+            FleetCatalog::classify_hostname("prod-edgecenter-sops-http-proxy-0.rob-run.kefir.games."),
+            SubnetRole::Center
+        );
+        assert_eq!(
+            FleetCatalog::classify_hostname("prod-game-us-0-meta-gcore-0.rob-run.kefir.games."),
+            SubnetRole::NonEu
+        );
+        assert_eq!(
+            FleetCatalog::classify_hostname("prod-game-ap-0-shooter-g1-gcore-0.rob-run.kefir.games."),
+            SubnetRole::NonEu
+        );
+        assert_eq!(
+            FleetCatalog::classify_hostname("prod-game-na-1-battle-0.rob-run.kefir.games"),
+            SubnetRole::NonEu
+        );
+
+        let mut catalog = FleetCatalog::default();
+        // Attempting to overwrite Center or Relay with NonEu must be ignored.
+        catalog.register_dynamic_prefix(Prefix24([35, 205, 106]), Ipv4Addr::new(35, 205, 106, 1), SubnetRole::NonEu);
+        catalog.register_dynamic_prefix(Prefix24([5, 188, 179]), Ipv4Addr::new(5, 188, 179, 236), SubnetRole::NonEu);
+        assert_eq!(catalog.classify_prefix(Prefix24([35, 205, 106])), SubnetRole::Center);
+        assert_eq!(catalog.classify_prefix(Prefix24([5, 188, 179])), SubnetRole::Relay);
+
+        // Private & WARP Anycast prefixes must never be registered.
+        catalog.register_dynamic_prefix(Prefix24([162, 159, 193]), Ipv4Addr::new(162, 159, 193, 13), SubnetRole::EuGame);
+        catalog.register_dynamic_prefix(Prefix24([192, 168, 1]), Ipv4Addr::new(192, 168, 1, 1), SubnetRole::NonEu);
+        assert_eq!(catalog.classify_prefix(Prefix24([162, 159, 193])), SubnetRole::Unknown);
+        assert_eq!(catalog.classify_prefix(Prefix24([192, 168, 1])), SubnetRole::Unknown);
+
+        // Genuine new Non-EU prefix succeeds.
+        catalog.register_dynamic_prefix(Prefix24([198, 51, 100]), Ipv4Addr::new(198, 51, 100, 42), SubnetRole::NonEu);
+        assert_eq!(catalog.classify_prefix(Prefix24([198, 51, 100])), SubnetRole::NonEu);
+
+        assert_eq!(Prefix24([178, 107, 12]).to_cidr_string(), "178.107.12.0/24");
+        assert_eq!(Prefix24([178, 107, 12]).network_ip(), Ipv4Addr::new(178, 107, 12, 0));
+    }
+}

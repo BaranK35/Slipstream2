@@ -109,6 +109,14 @@ pub struct Config {
     // === Otomatik Tanı Raporu (hata anında log gönderimi) ===
     #[serde(default = "default_true")]
     pub auto_send_diagnostics: bool,
+
+    // === SmartLag Oyun Ping & Takılma Kalkanı (Varsayılan: Kapalı) ===
+    #[serde(default)]
+    pub smart_lag_enabled: bool,
+    #[serde(default)]
+    pub smart_lag_robrun_only: bool,
+    #[serde(default = "default_true")]
+    pub smart_lag_eu_lock: bool,
 }
 
 impl Default for Config {
@@ -134,8 +142,11 @@ impl Default for Config {
             auto_update: true,
             process_detection_mode: false,
             feedback_webhook: String::new(),
-            app_defaults_version: 6,
+            app_defaults_version: 7,
             auto_send_diagnostics: true,
+            smart_lag_enabled: false,
+            smart_lag_robrun_only: false,
+            smart_lag_eu_lock: true,
         }
     }
 }
@@ -247,6 +258,19 @@ impl Config {
                 cfg.strategy = Some("fake-split-ttl4".to_string());
             }
             cfg.app_defaults_version = 6;
+            let _ = fs::write(
+                &config_path,
+                serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+            );
+        }
+
+        // One-time v7 migration (v0.6.0): ensure sound effects & SmartLag start OFF by default
+        if cfg.app_defaults_version < 7 {
+            cfg.sound_enabled = false;
+            cfg.smart_lag_enabled = false;
+            cfg.smart_lag_robrun_only = false;
+            cfg.smart_lag_eu_lock = true;
+            cfg.app_defaults_version = 7;
             let _ = fs::write(
                 &config_path,
                 serde_json::to_string_pretty(&cfg).unwrap_or_default(),
@@ -1426,7 +1450,7 @@ mod tests {
     fn test_config_fresh_install_defaults() {
         let cfg = Config::default();
         assert_eq!(cfg.enabled_apps, vec!["discord".to_string(), "roblox".to_string(), "gofile".to_string()], "Default enabled apps: discord, roblox and the single extra default platform");
-        assert_eq!(cfg.app_defaults_version, 6, "Fresh install must set app_defaults_version to 6");
+        assert_eq!(cfg.app_defaults_version, 7, "Fresh install must set app_defaults_version to 7");
         assert!(cfg.auto_update, "auto_update must be true on fresh install");
         assert!(cfg.auto_start_pc, "auto_start_pc must be true on fresh install");
         assert!(cfg.hide_on_blur, "hide_on_blur must be true on fresh install");
@@ -1437,6 +1461,9 @@ mod tests {
         assert!(!cfg.gaming_mode, "gaming_mode must default to false");
         assert!(!cfg.game_priority_boost, "game_priority_boost must default to false");
         assert!(!cfg.sound_enabled, "sound_enabled must default to false");
+        assert!(!cfg.smart_lag_enabled, "smart_lag_enabled must default to false");
+        assert!(!cfg.smart_lag_robrun_only, "smart_lag_robrun_only must default to false");
+        assert!(cfg.smart_lag_eu_lock, "smart_lag_eu_lock must default to true");
     }
 
     #[test]
@@ -1478,7 +1505,7 @@ mod tests {
 
         // 4) Subsequent load must NEVER touch user choices!
         let reloaded = Config::load(&temp_dir);
-        assert_eq!(reloaded.app_defaults_version, 6);
+        assert_eq!(reloaded.app_defaults_version, 7);
         assert_eq!(reloaded.enabled_apps, vec!["discord".to_string(), "youtube".to_string()], "User preferences must be strictly preserved");
 
         let _ = fs::remove_dir_all(&temp_dir);

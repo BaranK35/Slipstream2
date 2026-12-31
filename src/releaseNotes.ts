@@ -4,6 +4,20 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.6.0": {
+    tr: [
+      "Akıllı Oyun & Ping Kalkanı (SmartLag — Ayarlar > Gelişmiş & Performans): Varsayılan kapalı gelen, anti-cheat güvenli (EAC, Vanguard, BattlEye, VAC ile sıfır ban riski), çift omurgalı (TR-VPS Özel + Cloudflare İstanbul) ping düşürücü, 16MB mikro-burst takılma emici ve 'Sadece ROB RUN'da Çalış' / 'Sadece EU Sunucu' modları eklendi.",
+      "100ms Kara Kutu (Blackbox) Takılma Takipçisi: Oyun içi takılmaları milisaniye hassasiyetle analiz edip kök nedeni (İSS/Modem vs Omurga vs Yerel PC vs Oyun Sunucusu) otomatik tespit eder; Ctrl+F9 veya tek tıkla anlık iz kaydı alır.",
+      "Sıfırdan Yenilenen Platform & Oyun Ekleme Arayüzü: Pencere değiştirince küçülme/gizlenme hatası tamamen giderildi; anında otomatik tarama, pencere kapanmadan çoklu ekleme/kaldırma ve düzenlenebilir alan adı önizlemesi eklendi.",
+      "Daha Kompakt ve Keskin Arayüz: Yatay kompakt güç kartı, tek satır ping şeridi, birleştirilmiş arama/filtre çubuğu ve varsayılan kapalı ses efekti ile çok daha akıcı kullanım."
+    ],
+    en: [
+      "SmartLag Game Ping & Stutter Shield (Settings > Advanced & Performance): Off by default, 100% anti-cheat safe (zero ban risk with EAC, Vanguard, BattlEye, VAC), featuring dual-backbone Istanbul routing, 16MB micro-burst absorber, 'ROB RUN Only' auto-standby mode, and EU-0 server lock.",
+      "100ms Stutter Blackbox Flight Recorder: Automatically pinpoints root cause (ISP/Modem vs Backbone vs Local PC vs Game Server) with OS-native Ctrl+F9 instant capture.",
+      "Rebuilt Zero-Bug Add Platform / Game Studio: Fixed window shrinking and auto-hide on focus switch; added instant auto-scan, multi-add without closing, and editable domain preview.",
+      "Compact & Refined UI: Streamlined horizontal hero bar, unified filter toolbar, tighter density, and sound effects off by default."
+    ]
+  },
   "0.5.7": {
     tr: [
       "Kesintisiz Hibrit Motor (Anti-Cheat ve Antivirüs Koruması): EasyAntiCheat / Vanguard gibi oyun korumaları WinDivert ağ katmanını kilitlediğinde veya üçüncü parti güvenlik yazılımı sürücüyü engellediğinde, Slipstream artık otomatik olarak dahili kullanıcı modu TLS-parçalama + DoH motoruna geçerek bağlantıyı kesintisiz sürdürür.",

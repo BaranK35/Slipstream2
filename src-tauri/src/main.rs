@@ -7,6 +7,7 @@ pub mod native_engine;
 mod profiles;
 mod proxy;
 mod resilience;
+mod smart_lag;
 mod sound;
 mod diag;
 mod supervisor;
@@ -37,6 +38,7 @@ static MINIMIZE_TO_TRAY: AtomicBool = AtomicBool::new(true);
 static LAST_BLUR_HIDE_MS: AtomicI64 = AtomicI64::new(0);
 static LAUNCH_TIME_MS: AtomicI64 = AtomicI64::new(0);
 static FILE_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MODAL_LOCK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TRAY_CLICK_STARTED_FOCUSED: AtomicBool = AtomicBool::new(false);
 static IS_WINDOW_EXPANDED: AtomicBool = AtomicBool::new(false);
 static COLLAPSED_ORIGIN_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
@@ -565,9 +567,9 @@ fn get_calibrated_window_layout(
     let avail_logical_w = (avail_phys_w as f64 / scale).max(320.0);
     let avail_logical_h = (avail_phys_h as f64 / scale).max(440.0);
 
-    // Calibrate target logical size (default 380x620 or 820x620, clamped down if monitor is small)
-    let ideal_w: f64 = if is_expanded { 820.0 } else { 380.0 };
-    let ideal_h: f64 = 620.0;
+    // Calibrate target logical size (compact 372x585 default, 760x560 expanded)
+    let ideal_w: f64 = if is_expanded { 760.0 } else { 372.0 };
+    let ideal_h: f64 = if is_expanded { 560.0 } else { 585.0 };
 
     let target_logical_w = ideal_w.min(avail_logical_w.floor());
     let target_logical_h = ideal_h.min(avail_logical_h.floor());
@@ -592,13 +594,13 @@ fn get_calibrated_window_layout(
 }
 
 #[tauri::command]
+fn set_modal_open(open: bool) {
+    MODAL_LOCK_ACTIVE.store(open, Ordering::SeqCst);
+}
+
+#[tauri::command]
 fn set_window_expanded(app: tauri::AppHandle, expanded: bool) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
-        let currently_expanded = IS_WINDOW_EXPANDED.load(Ordering::SeqCst);
-        if expanded == currently_expanded {
-            return Ok(());
-        }
-
         let monitor = win
             .current_monitor()
             .ok()
@@ -607,11 +609,25 @@ fn set_window_expanded(app: tauri::AppHandle, expanded: bool) -> Result<(), Stri
             .or_else(|| win.available_monitors().ok().and_then(|v| v.into_iter().next()));
 
         if let Some(m) = monitor {
+            let scale = m.scale_factor();
             let (target_w, target_h, target_x, target_y) = get_calibrated_window_layout(&m, expanded);
+            let currently_expanded = IS_WINDOW_EXPANDED.load(Ordering::SeqCst);
+
+            // Verify actual window size matches before skipping (recovers automatically if OS/DPI altered size)
+            let target_phys_w = (target_w * scale).round() as i32;
+            let size_already_matches = win
+                .outer_size()
+                .map(|s| ((s.width as i32) - target_phys_w).abs() <= 16)
+                .unwrap_or(false);
+            if expanded == currently_expanded && size_already_matches {
+                return Ok(());
+            }
 
             if expanded {
-                if let Ok(cur_pos) = win.outer_position() {
-                    COLLAPSED_ORIGIN_X.store(cur_pos.x, Ordering::SeqCst);
+                if !currently_expanded {
+                    if let Ok(cur_pos) = win.outer_position() {
+                        COLLAPSED_ORIGIN_X.store(cur_pos.x, Ordering::SeqCst);
+                    }
                 }
 
                 let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(target_x, target_y)));
@@ -653,9 +669,9 @@ fn full_application_shutdown(app: Option<&tauri::AppHandle>, state: Option<&AppS
         let _ = app.remove_tray_by_id("main-tray");
     }
 
-    // Unconditional safety watchdog: guarantees process termination within 800ms under all conditions
+    // Unconditional safety watchdog: guarantees process termination cleanly after route & driver teardown
     std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(800));
+        std::thread::sleep(Duration::from_millis(1800));
         std::process::exit(0);
     });
 
@@ -663,6 +679,7 @@ fn full_application_shutdown(app: Option<&tauri::AppHandle>, state: Option<&AppS
     engine::apply_gaming_network_tweaks(false);
 
     if let Some(state) = state {
+        let _ = smart_lag::stop(&state.dir);
         if let Ok(mut eng) = state.engine.try_lock() {
             eng.ensure_relay(false);
             eng.stop_worker();
@@ -671,6 +688,7 @@ fn full_application_shutdown(app: Option<&tauri::AppHandle>, state: Option<&AppS
         Engine::cleanup_post_stop(&state.dir);
     } else if let Ok(appdata) = std::env::var("APPDATA") {
         let fallback_dir = PathBuf::from(appdata).join("app.slipstream.desktop");
+        let _ = smart_lag::stop(&fallback_dir);
         Engine::cleanup_post_stop(&fallback_dir);
     }
 
@@ -763,6 +781,76 @@ async fn set_autostart(s: State<'_, AppState>, enable: bool) -> Result<(), Strin
 #[tauri::command]
 fn is_autostart() -> bool {
     engine::is_windows_autostart()
+}
+
+#[tauri::command]
+fn get_smart_lag_status() -> smart_lag::SmartLagStatus {
+    smart_lag::get_status()
+}
+
+#[tauri::command]
+async fn toggle_smart_lag(enable: bool, s: State<'_, AppState>) -> Result<smart_lag::SmartLagStatus, String> {
+    let dir = s.dir.clone();
+    let eng_dir = s.bin.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| dir.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut cfg = Config::load(&dir);
+        cfg.smart_lag_enabled = enable;
+        cfg.save(&dir);
+        if enable {
+            smart_lag::start(&dir, &eng_dir, cfg.smart_lag_eu_lock, cfg.smart_lag_robrun_only)
+        } else {
+            Ok(smart_lag::stop(&dir))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reoptimize_smart_lag(s: State<'_, AppState>) -> Result<smart_lag::SmartLagStatus, String> {
+    let dir = s.dir.clone();
+    let eng_dir = s.bin.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| dir.clone());
+    tokio::task::spawn_blocking(move || smart_lag::rescan(&dir, &eng_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_smart_lag_eu_lock(enable: bool, s: State<'_, AppState>) -> Result<smart_lag::SmartLagStatus, String> {
+    let dir = s.dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut cfg = Config::load(&dir);
+        cfg.smart_lag_eu_lock = enable;
+        cfg.save(&dir);
+        Ok(smart_lag::set_eu_lock(&dir, enable))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_smart_lag_robrun_only(enable: bool, s: State<'_, AppState>) -> Result<smart_lag::SmartLagStatus, String> {
+    let dir = s.dir.clone();
+    let eng_dir = s.bin.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| dir.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut cfg = Config::load(&dir);
+        cfg.smart_lag_robrun_only = enable;
+        cfg.save(&dir);
+        smart_lag::set_robrun_only(&dir, &eng_dir, enable)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn capture_smart_lag_blackbox(
+    note: Option<String>,
+    s: State<'_, AppState>,
+) -> Result<smart_lag::SmartLagStatus, String> {
+    let dir = s.dir.clone();
+    tokio::task::spawn_blocking(move || smart_lag::capture_blackbox_now(&dir, note))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn is_portable_app() -> bool {
@@ -1354,6 +1442,31 @@ fn manage_game_process_priorities(cfg: &Config, running_procs: &[ProcessItem]) {
     forbidden_exes.insert("battle.net.exe".into());
     forbidden_exes.insert("eadesktop.exe".into());
     forbidden_exes.insert("rockstargameslauncher.exe".into());
+    // Kernel anti-cheat protected games MUST NEVER receive OpenProcess calls (100% zero-ban policy):
+    for ac_protected in [
+        "rob run.exe",
+        "start_protected_game.exe",
+        "valorant-win64-shipping.exe",
+        "league of legends.exe",
+        "fortniteclient-win64-shipping.exe",
+        "r5apex.exe",
+        "rustclient.exe",
+        "tslgame.exe",
+        "rainbowsix.exe",
+        "rainbowsix_vulkan.exe",
+        "escapefromtarkov.exe",
+        "cod.exe",
+        "deadbydaylight-win64-shipping.exe",
+        "fc24.exe",
+        "fc25.exe",
+        "fc26.exe",
+        "robloxplayerbeta.exe",
+        "easyanticheat_eos.exe",
+        "easyanticheat.exe",
+        "vgtray.exe",
+    ] {
+        forbidden_exes.insert(ac_protected.into());
+    }
 
     let mut lock = match BOOSTED_GAME_PIDS.lock() {
         Ok(l) => l,
@@ -2373,11 +2486,17 @@ async fn autotune(
     }
 }
 
-/// Positions window in bottom-right corner of current work area (cleanly above taskbar).
+/// Positions window in bottom-right corner on cold boot (collapsed).
 fn position_bottom_right(w: &WebviewWindow) -> Result<(), Box<dyn std::error::Error>> {
     IS_WINDOW_EXPANDED.store(false, Ordering::SeqCst);
     COLLAPSED_ORIGIN_X.store(i32::MIN, Ordering::SeqCst);
+    position_window_preserving_mode(w)
+}
 
+/// Positions and sizes the window while strictly preserving its current expanded/collapsed modal mode.
+/// Prevents an open Add Platform / Game modal from ever shrinking back to 372px on focus/tray restore.
+fn position_window_preserving_mode(w: &WebviewWindow) -> Result<(), Box<dyn std::error::Error>> {
+    let expanded = IS_WINDOW_EXPANDED.load(Ordering::SeqCst);
     let monitor = w
         .current_monitor()
         .ok()
@@ -2386,7 +2505,7 @@ fn position_bottom_right(w: &WebviewWindow) -> Result<(), Box<dyn std::error::Er
         .or_else(|| w.available_monitors().ok().and_then(|v| v.into_iter().next()));
 
     if let Some(m) = monitor {
-        let (target_w, target_h, x, y) = get_calibrated_window_layout(&m, false);
+        let (target_w, target_h, x, y) = get_calibrated_window_layout(&m, expanded);
         let _ = w.set_size(tauri::Size::Logical(tauri::LogicalSize::new(target_w, target_h)));
         let _ = w.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
     }
@@ -2486,7 +2605,7 @@ fn open_main_from_toast(app: tauri::AppHandle) {
         let _ = toast_w.destroy();
     }
     if let Some(main_w) = app.get_webview_window("main") {
-        let _ = position_bottom_right(&main_w);
+        let _ = position_window_preserving_mode(&main_w);
         let _ = main_w.emit("app_window_visibility", true);
         let _ = main_w.show();
         let _ = main_w.unminimize();
@@ -2558,7 +2677,7 @@ fn toggle_window(w: &WebviewWindow) {
     if is_vis && !is_min {
         perform_hide_window(w);
     } else {
-        let _ = position_bottom_right(w);
+        let _ = position_window_preserving_mode(w);
         let _ = w.emit("app_window_visibility", true);
         let _ = w.show();
         let _ = w.unminimize();
@@ -2575,7 +2694,7 @@ fn main() {
         extern "system" {
             fn CreateMutexW(lpMutexAttributes: *mut std::ffi::c_void, bInitialOwner: i32, lpName: *const u16) -> isize;
             fn GetLastError() -> u32;
-            fn CreateEventW(lpEventAttributes: *mut std::ffi::c_void, bManualReset: i32, bInitialState: i32, lpName: *const u16) -> isize;
+            fn CreateEventW(lpEventAttributes: *const std::ffi::c_void, bManualReset: i32, bInitialState: i32, lpName: *const u16) -> isize;
             fn SetEvent(hEvent: isize) -> i32;
             fn CloseHandle(hObject: isize) -> i32;
         }
@@ -2612,7 +2731,7 @@ fn main() {
             // Another instance is already running!
             // Only signal the wakeup event if this is an interactive user launch (NOT an autostart or minimized background launch)
             if !is_background_launch {
-                let ev_handle = unsafe { CreateEventW(ptr::null_mut(), 0, 0, event_name.as_ptr()) };
+                let ev_handle = unsafe { CreateEventW(ptr::null(), 0, 0, event_name.as_ptr()) };
                 if ev_handle != 0 {
                     unsafe {
                         SetEvent(ev_handle);
@@ -2641,7 +2760,7 @@ fn main() {
                 use std::ptr;
                 #[link(name = "kernel32")]
                 extern "system" {
-                    fn CreateEventW(lpEventAttributes: *mut std::ffi::c_void, bManualReset: i32, bInitialState: i32, lpName: *const u16) -> isize;
+                    fn CreateEventW(lpEventAttributes: *const std::ffi::c_void, bManualReset: i32, bInitialState: i32, lpName: *const u16) -> isize;
                     fn WaitForSingleObject(hHandle: isize, dwMilliseconds: u32) -> u32;
                     fn CloseHandle(hObject: isize) -> i32;
                 }
@@ -2649,7 +2768,7 @@ fn main() {
                 let app_handle = app.handle().clone();
                 std::thread::spawn(move || {
                     let event_name: Vec<u16> = "Local\\Slipstream_Wakeup_Event\0".encode_utf16().collect();
-                    let ev_handle = unsafe { CreateEventW(ptr::null_mut(), 0, 0, event_name.as_ptr()) };
+                    let ev_handle = unsafe { CreateEventW(ptr::null(), 0, 0, event_name.as_ptr()) };
                     if ev_handle != 0 {
                         const INFINITE: u32 = 0xFFFF_FFFF;
                         loop {
@@ -2659,7 +2778,7 @@ fn main() {
                                     let _ = toast_w.destroy();
                                 }
                                 if let Some(w) = app_handle.get_webview_window("main") {
-                                    let _ = position_bottom_right(&w);
+                                    let _ = position_window_preserving_mode(&w);
                                     let _ = w.emit("app_window_visibility", true);
                                     let _ = w.show();
                                     let _ = w.unminimize();
@@ -2680,6 +2799,7 @@ fn main() {
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from("data"));
             diag::init(&dir);
+            smart_lag::cleanup_stale_routes_on_boot(&dir);
             
             // Exhaustive pre-flight clean sweep: stop and cleanup any stale WinDivert driver instances,
             // flush leftover firewall rules, ensure no orphan processes or stuck states exist from prior sessions
@@ -2726,6 +2846,7 @@ fn main() {
             HIDE_ON_BLUR.store(boot_cfg.hide_on_blur, Ordering::SeqCst);
             MINIMIZE_TO_TRAY.store(boot_cfg.minimize_to_tray, Ordering::SeqCst);
             sound::set_enabled(boot_cfg.sound_enabled);
+            smart_lag::init_preferences(boot_cfg.smart_lag_eu_lock, boot_cfg.smart_lag_robrun_only);
 
             // Ensure Windows startup registry is repaired, healed and synchronized with current/canonical executable
             engine::repair_and_sync_autostart(boot_cfg.auto_start_pc, boot_cfg.start_minimized);
@@ -2916,7 +3037,7 @@ fn main() {
                                         if let Some(toast_w) = app.get_webview_window("toast") {
                                             let _ = toast_w.destroy();
                                         }
-                                        let _ = position_bottom_right(&w);
+                                        let _ = position_window_preserving_mode(&w);
                                         let _ = w.emit("app_window_visibility", true);
                                         let _ = w.show();
                                         let _ = w.unminimize();
@@ -3020,6 +3141,20 @@ fn main() {
                 }
             });
 
+            // Start SmartLag ONLY if the user explicitly enabled it (default OFF!)
+            if boot_cfg.smart_lag_enabled {
+                let dir_sl = dir.clone();
+                let eng_sl = engine_dir.clone();
+                let eu_lock = boot_cfg.smart_lag_eu_lock;
+                let robrun_only = boot_cfg.smart_lag_robrun_only;
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = smart_lag::start(&dir_sl, &eng_sl, eu_lock, robrun_only);
+                    })
+                    .await;
+                });
+            }
+
             LAUNCH_TIME_MS.store(now_ms(), Ordering::SeqCst);
 
             Ok(())
@@ -3032,7 +3167,10 @@ fn main() {
                     if launch_time > 0 && (now - launch_time) < 1200 {
                         return;
                     }
-                    if FILE_DIALOG_ACTIVE.load(Ordering::SeqCst) {
+                    if FILE_DIALOG_ACTIVE.load(Ordering::SeqCst)
+                        || IS_WINDOW_EXPANDED.load(Ordering::SeqCst)
+                        || MODAL_LOCK_ACTIVE.load(Ordering::SeqCst)
+                    {
                         return;
                     }
                     if HIDE_ON_BLUR.load(Ordering::SeqCst) && window.label() == "main" {
@@ -3098,6 +3236,7 @@ fn main() {
             scan_apps,
             pick_exe_file,
             set_window_expanded,
+            set_modal_open,
             refresh_game_priorities,
             is_window_visible,
             play_sound,
@@ -3112,7 +3251,13 @@ fn main() {
             resolve_conflicts,
             diagnose_wfp,
             repair_wfp,
-            fetch_remote_isp_updates
+            fetch_remote_isp_updates,
+            get_smart_lag_status,
+            toggle_smart_lag,
+            reoptimize_smart_lag,
+            set_smart_lag_eu_lock,
+            set_smart_lag_robrun_only,
+            capture_smart_lag_blackbox
         ])
         .build(tauri::generate_context!())
         .expect("error while building Slipstream")

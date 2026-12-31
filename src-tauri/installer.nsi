@@ -32,10 +32,10 @@ ${StrLoc}
 
 !define WEBVIEW2APPGUID "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
-!define MANUFACTURER "Slipstream"
+!define MANUFACTURER "Slipstream Network Labs"
 !define PRODUCTNAME "Slipstream"
-!define VERSION "0.5.7"
-!define VERSIONWITHBUILD "0.5.7.0"
+!define VERSION "0.6.0"
+!define VERSIONWITHBUILD "0.6.0.0"
 !define HOMEPAGE "https://github.com/BaranK35/Slipstream2"
 !define INSTALLMODE "currentUser"
 !define LICENSE "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\target\release\nsis\x64\license_file"
@@ -47,7 +47,7 @@ ${StrLoc}
 !define MAINBINARYNAME "slipstream"
 !define MAINBINARYSRCPATH "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\target\release\slipstream.exe"
 !define BUNDLEID "app.slipstream.desktop"
-!define COPYRIGHT "Copyright (c) 2026 Slipstream"
+!define COPYRIGHT "Copyright (c) 2026 Slipstream Network Labs. All rights reserved."
 !define OUTFILE "nsis-output.exe"
 !define ARCH "x64"
 !define ADDITIONALPLUGINSPATH "C:\Users\Administrator\AppData\Local\tauri\NSIS\Plugins\x86-unicode\additional"
@@ -672,6 +672,7 @@ Section Install
   ; Stop running Slipstream instance and WinDivert driver cleanly before updating/installing
   nsExec::Exec 'taskkill.exe /IM winws.exe /T /F'
   nsExec::Exec 'taskkill.exe /IM slipstream.exe /T /F'
+  nsExec::Exec 'taskkill.exe /IM Slipstream-SmartLag-Portable.exe /T /F'
   nsExec::Exec 'sc.exe stop windivert'
   nsExec::Exec 'sc.exe stop windivert14'
   Sleep 300
@@ -687,11 +688,13 @@ Section Install
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
-  ; Copy resources (only official signed WinDivert driver & DLL)
+  ; Copy resources (official signed WinDivert & Wintun driver/DLL files)
     CreateDirectory "$INSTDIR\engine"
     File /a "/oname=engine\WinDivert-LICENSE.txt" "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\engine\WinDivert-LICENSE.txt"
     File /a "/oname=engine\WinDivert.dll" "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\engine\WinDivert.dll"
     File /a "/oname=engine\WinDivert64.sys" "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\engine\WinDivert64.sys"
+    File /a "/oname=engine\Wintun-LICENSE.txt" "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\engine\Wintun-LICENSE.txt"
+    File /a "/oname=engine\wintun.dll" "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\engine\wintun.dll"
 
   ; Copy external binaries
 
@@ -853,6 +856,8 @@ Section Uninstall
     Delete "$INSTDIR\engine\WinDivert-LICENSE.txt"
     Delete "$INSTDIR\engine\WinDivert.dll"
     Delete "$INSTDIR\engine\WinDivert64.sys"
+    Delete "$INSTDIR\engine\Wintun-LICENSE.txt"
+    Delete "$INSTDIR\engine\wintun.dll"
 
   ; Delete external binaries
 

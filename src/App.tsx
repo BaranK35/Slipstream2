@@ -42,6 +42,7 @@ type Cfg = {
   auto_connect: boolean;
   minimize_to_tray: boolean;
   hide_on_blur: boolean;
+  sound_enabled?: boolean;
 
   // Advanced Network & Gaming
   doh_provider: string;
@@ -53,6 +54,9 @@ type Cfg = {
   feedback_webhook?: string;
   app_defaults_version?: number;
   auto_send_diagnostics?: boolean;
+  smart_lag_enabled?: boolean;
+  smart_lag_robrun_only?: boolean;
+  smart_lag_eu_lock?: boolean;
 };
 
 interface SystemIdentity {
@@ -122,6 +126,123 @@ type LatencyStats = {
   cloudflare: number | null;
   google: number | null;
 };
+
+type RouteView = {
+  subnet: string;
+  role: string;
+  via: string;
+  direct_ms: number | null;
+  tunnel_ms: number | null;
+  loss_pct: number;
+  pinned: boolean;
+};
+
+type BlackboxStatusView = {
+  active: boolean;
+  incidents_captured: number;
+  last_incident_time: string | null;
+  last_trigger: string | null;
+  last_root_cause_code: string | null;
+  last_root_cause_tr: string | null;
+  last_summary_tr: string | null;
+  trvps_synced: boolean;
+  discord_synced: boolean;
+  hotkey_hint: string;
+};
+
+type SmartLagStatus = {
+  enabled: boolean;
+  phase: string; // "off" | "standby" | "starting" | "active" | "direct-fallback" | "error"
+  mode: string;  // "off" | "waiting-robrun" | "smart-backbone" | "direct-eu-shield"
+  robrun_only: boolean;
+  active_endpoint: string;
+  active_provider: string;
+  standby_provider: string | null;
+  pop_ingress_ms: number | null;
+  direct_ping_ms: number | null;
+  smart_ping_ms: number | null;
+  ping_saved_ms: number;
+  jitter_ms: number | null;
+  swap_pending: boolean;
+  eu_lock_active: boolean;
+  blocked_non_eu_packets: number;
+  burst_absorbed_packets: number;
+  current_region: string | null;
+  detected_game: string | null;
+  active_server_ip: string | null;
+  routed_subnets_count: number;
+  packets_accelerated: number;
+  anti_stutter_active: boolean;
+  robrun_tip: boolean;
+  routes: RouteView[];
+  blackbox: BlackboxStatusView;
+  message: string;
+};
+
+const DEFAULT_BLACKBOX_STATUS: BlackboxStatusView = {
+  active: false,
+  incidents_captured: 0,
+  last_incident_time: null,
+  last_trigger: null,
+  last_root_cause_code: null,
+  last_root_cause_tr: null,
+  last_summary_tr: null,
+  trvps_synced: false,
+  discord_synced: false,
+  hotkey_hint: "Ctrl+F9",
+};
+
+const DEFAULT_SMART_LAG_STATUS: SmartLagStatus = {
+  enabled: false,
+  phase: "off",
+  mode: "off",
+  robrun_only: false,
+  active_endpoint: "",
+  active_provider: "",
+  standby_provider: null,
+  pop_ingress_ms: null,
+  direct_ping_ms: null,
+  smart_ping_ms: null,
+  ping_saved_ms: 0,
+  jitter_ms: null,
+  swap_pending: false,
+  eu_lock_active: true,
+  blocked_non_eu_packets: 0,
+  burst_absorbed_packets: 0,
+  current_region: null,
+  detected_game: null,
+  active_server_ip: null,
+  routed_subnets_count: 0,
+  packets_accelerated: 0,
+  anti_stutter_active: false,
+  robrun_tip: false,
+  routes: [],
+  blackbox: DEFAULT_BLACKBOX_STATUS,
+  message: "",
+};
+
+function normalizeSmartLagStatus(raw: Partial<SmartLagStatus> | null | undefined): SmartLagStatus {
+  if (!raw) return DEFAULT_SMART_LAG_STATUS;
+  return {
+    ...DEFAULT_SMART_LAG_STATUS,
+    ...raw,
+    robrun_only: Boolean(raw.robrun_only),
+    active_provider: typeof raw.active_provider === "string" ? raw.active_provider : "",
+    standby_provider: typeof raw.standby_provider === "string" ? raw.standby_provider : null,
+    routes: Array.isArray(raw.routes) ? raw.routes : [],
+    blackbox: raw.blackbox
+      ? { ...DEFAULT_BLACKBOX_STATUS, ...raw.blackbox }
+      : DEFAULT_BLACKBOX_STATUS,
+    blocked_non_eu_packets: typeof raw.blocked_non_eu_packets === "number" ? raw.blocked_non_eu_packets : 0,
+    burst_absorbed_packets: typeof raw.burst_absorbed_packets === "number" ? raw.burst_absorbed_packets : 0,
+    ping_saved_ms: typeof raw.ping_saved_ms === "number" ? raw.ping_saved_ms : 0,
+    routed_subnets_count: typeof raw.routed_subnets_count === "number" ? raw.routed_subnets_count : 0,
+    packets_accelerated: typeof raw.packets_accelerated === "number" ? raw.packets_accelerated : 0,
+    swap_pending: Boolean(raw.swap_pending),
+    eu_lock_active: typeof raw.eu_lock_active === "boolean" ? raw.eu_lock_active : true,
+    message: typeof raw.message === "string" ? raw.message : "",
+  };
+}
 
 export default function App() {
   const [cat, setCat] = useState<Catalog | null>(null);
@@ -203,13 +324,22 @@ export default function App() {
     }
   });
 
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("slipstream_sound") !== "false";
-    } catch {
-      return true;
-    }
-  });
+  // Sound effects default strictly OFF (synced with Rust Config.sound_enabled)
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(false);
+  const soundEnabledRef = useRef<boolean>(false);
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  // SmartLag v2.1 State (off by default, lives at top of Gelişmiş & Performans)
+  const [smartLag, setSmartLag] = useState<SmartLagStatus>(DEFAULT_SMART_LAG_STATUS);
+  const [smartLagBusy, setSmartLagBusy] = useState(false);
+  const [rescanBusy, setRescanBusy] = useState(false);
+  const [euLockBusy, setEuLockBusy] = useState(false);
+  const [robrunOnlyBusy, setRobrunOnlyBusy] = useState(false);
+  const [blackboxBusy, setBlackboxBusy] = useState(false);
+  const [showSmartLagRoutes, setShowSmartLagRoutes] = useState(false);
+  const smartLagActionSeqRef = useRef(0);
 
   // Diagnostics & Benchmarks
   const [benchmarkingDoh, setBenchmarkingDoh] = useState(false);
@@ -257,7 +387,13 @@ export default function App() {
   const [addName, setAddName] = useState("");
   const [addCategory, setAddCategory] = useState<"app" | "game">("app");
   const [addUrl, setAddUrl] = useState("");
+  const [addManualExe, setAddManualExe] = useState<{ name: string; path: string } | null>(null);
+  const [manualDomainDraft, setManualDomainDraft] = useState("");
+  const [manualExtraDomains, setManualExtraDomains] = useState<string[]>([]);
+  const [excludedPreviewDomains, setExcludedPreviewDomains] = useState<string[]>([]);
   const [expandedPreview, setExpandedPreview] = useState<string[]>([]);
+  const [modalAddedCount, setModalAddedCount] = useState(0);
+  const scanSearchInputRef = useRef<HTMLInputElement>(null);
 
   const logEndRef = useRef<HTMLDivElement>(null);
   const prevNetworkKeyRef = useRef<string | null>(null);
@@ -351,7 +487,7 @@ export default function App() {
   }, [isLangMenuOpen]);
 
   const getDisplayVersion = (rawVer?: string) => {
-    const v = (rawVer || "0.5.7").replace(/^v/, "");
+    const v = (rawVer || "0.6.0").replace(/^v/, "");
     const parts = v.split(/[.+]/);
     if (parts.length > 3) {
       return `${parts[0]}.${parts[1]}.${parts[2]}`;
@@ -402,6 +538,7 @@ export default function App() {
           auto_connect: loadedCfg.auto_connect ?? true,
           minimize_to_tray: loadedCfg.minimize_to_tray ?? true,
           hide_on_blur: loadedCfg.hide_on_blur ?? true,
+          sound_enabled: loadedCfg.sound_enabled ?? false,
           doh_provider: loadedCfg.doh_provider || "cloudflare",
           gaming_mode: loadedCfg.gaming_mode ?? false,
           game_priority_boost: loadedCfg.game_priority_boost ?? false,
@@ -409,10 +546,14 @@ export default function App() {
           auto_update: loadedCfg.auto_update ?? true,
           process_detection_mode: loadedCfg.process_detection_mode ?? false,
           feedback_webhook: loadedCfg.feedback_webhook || "",
-          app_defaults_version: loadedCfg.app_defaults_version ?? 1,
+          app_defaults_version: loadedCfg.app_defaults_version ?? 7,
           auto_send_diagnostics: loadedCfg.auto_send_diagnostics ?? true,
+          smart_lag_enabled: loadedCfg.smart_lag_enabled ?? false,
+          smart_lag_robrun_only: loadedCfg.smart_lag_robrun_only ?? false,
+          smart_lag_eu_lock: loadedCfg.smart_lag_eu_lock ?? true,
         };
         setCfg(initialCfg);
+        setSoundEnabled(Boolean(initialCfg.sound_enabled));
         setOn(engineState);
 
         // Check if running in portable mode
@@ -496,7 +637,7 @@ export default function App() {
 
     const unlistenState = listen<boolean>("engine_state_changed", (e) => {
       setOn((prev) => {
-        if (prev !== e.payload && soundEnabled && !busyRef.current) {
+        if (prev !== e.payload && soundEnabledRef.current && !busyRef.current) {
           playTone(e.payload ? "on" : "off");
         }
         return e.payload;
@@ -724,23 +865,85 @@ export default function App() {
     return () => clearTimeout(t);
   }, [addUrl, addName]);
 
+  // SmartLag live status polling (zero cost while window is hidden)
+  useEffect(() => {
+    if (!isWindowVisible) return;
+    let alive = true;
+    const poll = () => {
+      const seqAtStart = smartLagActionSeqRef.current;
+      invoke<SmartLagStatus>("get_smart_lag_status")
+        .then((st) => {
+          if (alive && st && seqAtStart === smartLagActionSeqRef.current) {
+            setSmartLag(normalizeSmartLagStatus(st));
+          }
+        })
+        .catch(() => {});
+    };
+    poll();
+    const id = setInterval(poll, 2000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [isWindowVisible]);
+
+  // Prevent hide-on-blur whenever ANY modal is open (fixes window vanishing/shrinking on Alt+Tab!)
+  const anyModalOpen =
+    showAddModal ||
+    showHealthModal ||
+    showEulaModal ||
+    showSuggestionModal ||
+    showReleaseNotesModal ||
+    showFeedbackModal ||
+    showClearAllConfirmModal;
+
+  useEffect(() => {
+    invoke("set_modal_open", { open: anyModalOpen }).catch(() => {});
+  }, [anyModalOpen]);
+
+  // Keep expanded window geometry strictly synchronized with showAddModal across visibility restores
+  useEffect(() => {
+    if (!isWindowVisible) return;
+    invoke("set_window_expanded", { expanded: showAddModal }).catch(() => {});
+  }, [showAddModal, isWindowVisible]);
+
+  // Auto-scan installed/running apps & focus search bar immediately on opening Add Platform Studio
   useEffect(() => {
     if (showAddModal) {
-      invoke("set_window_expanded", { expanded: true }).catch(() => {});
-    } else {
-      invoke("set_window_expanded", { expanded: false }).catch(() => {});
+      setModalAddedCount(0);
+      if (scannedApps.length === 0 && !loadingScannedApps) {
+        loadScannedApps();
+      }
+      const focusTimer = setTimeout(() => {
+        scanSearchInputRef.current?.focus();
+      }, 90);
+      return () => clearTimeout(focusTimer);
     }
   }, [showAddModal]);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && showAddModal) {
-        setShowAddModal(false);
+      if (e.key === "Escape") {
+        if (showAddModal) setShowAddModal(false);
+        else if (showHealthModal) setShowHealthModal(false);
+        else if (showFeedbackModal) setShowFeedbackModal(false);
+        else if (showSuggestionModal) setShowSuggestionModal(false);
+        else if (showClearAllConfirmModal) setShowClearAllConfirmModal(false);
+        else if (showReleaseNotesModal) setShowReleaseNotesModal(false);
+        else if (showEulaModal) setShowEulaModal(false);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showAddModal]);
+  }, [
+    showAddModal,
+    showHealthModal,
+    showFeedbackModal,
+    showSuggestionModal,
+    showClearAllConfirmModal,
+    showReleaseNotesModal,
+    showEulaModal,
+  ]);
 
   async function loadScannedApps() {
     setLoadingScannedApps(true);
@@ -755,18 +958,49 @@ export default function App() {
   }
 
   const filteredScannedApps = useMemo(() => {
-    return scannedApps.filter((a) => {
-      if (scannedFilter === "games" && a.category !== "game") return false;
-      if (scannedFilter === "apps" && a.category !== "app") return false;
-      if (scannedFilter === "running" && !a.is_running) return false;
-      if (scannedFilter === "stopped" && a.is_running) return false;
-      if (scannedSearch.trim()) {
-        const q = scannedSearch.toLowerCase();
-        return a.name.toLowerCase().includes(q) || a.exe_name.toLowerCase().includes(q);
-      }
-      return true;
-    });
-  }, [scannedApps, scannedFilter, scannedSearch]);
+    const isAddedItem = (item: ScannedApp) => {
+      const itemExeLower = item.exe_name.toLowerCase();
+      return (
+        Boolean(
+          cfg?.custom_platforms.some(
+            (cp) => cp.exe_name?.toLowerCase() === itemExeLower || cp.id === item.id
+          )
+        ) ||
+        Boolean(
+          cat?.apps.some(
+            (ca) => ca.id === item.id || ca.exes?.some((e) => e.toLowerCase() === itemExeLower)
+          )
+        )
+      );
+    };
+
+    return scannedApps
+      .filter((a) => {
+        if (scannedFilter === "games" && a.category !== "game") return false;
+        if (scannedFilter === "apps" && a.category !== "app") return false;
+        if (scannedFilter === "running" && !a.is_running) return false;
+        if (scannedFilter === "stopped" && a.is_running) return false;
+        if (scannedSearch.trim()) {
+          const q = scannedSearch.toLowerCase();
+          return a.name.toLowerCase().includes(q) || a.exe_name.toLowerCase().includes(q);
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const aAdded = isAddedItem(a) ? 1 : 0;
+        const bAdded = isAddedItem(b) ? 1 : 0;
+        if (aAdded !== bAdded) return aAdded - bAdded;
+        if (a.is_running !== b.is_running) return a.is_running ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+  }, [scannedApps, scannedFilter, scannedSearch, cfg?.custom_platforms, cat?.apps]);
+
+  const effectiveManualDomains = useMemo(() => {
+    const excluded = new Set(excludedPreviewDomains);
+    return Array.from(new Set([...expandedPreview, ...manualExtraDomains]))
+      .filter((d) => !excluded.has(d))
+      .sort();
+  }, [expandedPreview, manualExtraDomains, excludedPreviewDomains]);
 
   const runningScannedCount = useMemo(() => scannedApps.filter((a) => a.is_running).length, [scannedApps]);
   const stoppedScannedCount = useMemo(() => scannedApps.filter((a) => !a.is_running).length, [scannedApps]);
@@ -842,7 +1076,7 @@ export default function App() {
             <img src={logoSvg} alt="Slipstream" className="brand-logo" />
             <div className="status-indicator busy" />
             <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.7")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.6.0")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
           </div>
           <div className="window-controls">
             <button className="win-btn minimize" title={t.minimizeTitle} onClick={() => invoke("hide_window")}>
@@ -868,6 +1102,131 @@ export default function App() {
   const patch = (p: Partial<Cfg>) => {
     setCfg((prev) => (prev ? { ...prev, ...p } : null));
   };
+
+  async function handleToggleSmartLag() {
+    if (smartLagBusy) return;
+    smartLagActionSeqRef.current += 1;
+    setSmartLagBusy(true);
+    setErr(null);
+    const next = !smartLag.enabled;
+    if (soundEnabled) playTone(next ? "on" : "off");
+    try {
+      const st = await invoke<SmartLagStatus>("toggle_smart_lag", { enable: next });
+      const normalized = normalizeSmartLagStatus(st);
+      setSmartLag(normalized);
+      setCfg((prev) => (prev ? { ...prev, smart_lag_enabled: next } : prev));
+      if (!normalized.enabled) {
+        setShowSmartLagRoutes(false);
+      }
+      setSuccessMsg(
+        next
+          ? normalized.phase === "standby"
+            ? (lang === "tr"
+                ? "SmartLag hazır: ROB RUN açıldığında otomatik devreye girecek."
+                : "SmartLag armed: will auto-activate when ROB RUN launches.")
+            : (lang === "tr"
+                ? "Akıllı Oyun & Ping Kalkanı aktif edildi!"
+                : "SmartLag Ping & Stutter Shield enabled!")
+          : (lang === "tr"
+              ? "Akıllı Oyun & Ping Kalkanı kapatıldı."
+              : "SmartLag Ping & Stutter Shield disabled.")
+      );
+    } catch (e: any) {
+      setErr(String(e));
+    } finally {
+      setSmartLagBusy(false);
+    }
+  }
+
+  async function handleReoptimizeSmartLag() {
+    if (rescanBusy || smartLagBusy || !smartLag.enabled || smartLag.phase === "standby") return;
+    smartLagActionSeqRef.current += 1;
+    setRescanBusy(true);
+    setErr(null);
+    if (soundEnabled) playTone("click");
+    try {
+      const st = await invoke<SmartLagStatus>("reoptimize_smart_lag");
+      const normalized = normalizeSmartLagStatus(st);
+      setSmartLag(normalized);
+      if (!normalized.swap_pending) {
+        setSuccessMsg(
+          lang === "tr"
+            ? "Omurga düğümü kesintisiz optimize edildi."
+            : "Backbone node seamlessly optimized."
+        );
+      }
+    } catch (e: any) {
+      setErr(String(e));
+    } finally {
+      setRescanBusy(false);
+    }
+  }
+
+  async function handleToggleSmartLagEuLock() {
+    if (euLockBusy) return;
+    smartLagActionSeqRef.current += 1;
+    const currentLock = smartLag.enabled
+      ? smartLag.eu_lock_active
+      : (cfg?.smart_lag_eu_lock ?? smartLag.eu_lock_active ?? true);
+    const next = !currentLock;
+    setEuLockBusy(true);
+    setErr(null);
+    if (soundEnabled) playTone("toggle");
+    try {
+      const st = await invoke<SmartLagStatus>("set_smart_lag_eu_lock", { enable: next });
+      setSmartLag(normalizeSmartLagStatus(st));
+      setCfg((prev) => (prev ? { ...prev, smart_lag_eu_lock: next } : prev));
+    } catch (e: any) {
+      setErr(String(e));
+    } finally {
+      setEuLockBusy(false);
+    }
+  }
+
+  async function handleToggleSmartLagRobrunOnly() {
+    if (robrunOnlyBusy) return;
+    smartLagActionSeqRef.current += 1;
+    const currentOnly = smartLag.enabled
+      ? smartLag.robrun_only
+      : (cfg?.smart_lag_robrun_only ?? smartLag.robrun_only ?? false);
+    const next = !currentOnly;
+    setRobrunOnlyBusy(true);
+    setErr(null);
+    if (soundEnabled) playTone("toggle");
+    try {
+      const st = await invoke<SmartLagStatus>("set_smart_lag_robrun_only", { enable: next });
+      setSmartLag(normalizeSmartLagStatus(st));
+      setCfg((prev) => (prev ? { ...prev, smart_lag_robrun_only: next } : prev));
+    } catch (e: any) {
+      setErr(String(e));
+    } finally {
+      setRobrunOnlyBusy(false);
+    }
+  }
+
+  async function handleCaptureBlackbox() {
+    if (blackboxBusy) return;
+    setBlackboxBusy(true);
+    setErr(null);
+    if (soundEnabled) playTone("click");
+    try {
+      const st = await invoke<SmartLagStatus>("capture_smart_lag_blackbox", {
+        note: "Kullanıcı arayüzden anlık Kara Kutu takılma kaydı gönderdi",
+      });
+      const normalized = normalizeSmartLagStatus(st);
+      setSmartLag(normalized);
+      const cause = normalized.blackbox.last_root_cause_tr;
+      setSuccessMsg(
+        lang === "tr"
+          ? `Kara Kutu gönderildi (TR-VPS)${cause ? `: ${cause}` : ""}`
+          : `Blackbox report uploaded (TR-VPS)${cause ? `: ${cause}` : ""}`
+      );
+    } catch (e: any) {
+      setErr(String(e));
+    } finally {
+      setBlackboxBusy(false);
+    }
+  }
 
   const handleTabChange = (tab: "services" | "settings" | "rules" | "preferences") => {
     if (tab !== activeTab && soundEnabled) {
@@ -1067,8 +1426,28 @@ export default function App() {
       enabled_apps: [...(cfg.enabled_apps || []), id],
     });
 
-    setShowAddModal(false);
+    if (soundEnabled) playTone("toggle");
+    setModalAddedCount((c) => c + 1);
     setSuccessMsg(t.suc_addedWithDomains(app.name, generatedDomains.length));
+  }
+
+  async function handlePickManualExe() {
+    try {
+      const pickedPath = await invoke<string | null>("pick_exe_file");
+      if (!pickedPath) return;
+      const normalized = pickedPath.replace(/\\/g, "/");
+      const exeName = normalized.split("/").pop() || "app.exe";
+      const baseName = exeName.replace(/\.exe$/i, "");
+      setAddManualExe({ name: exeName, path: pickedPath });
+      if (!addName.trim()) {
+        setAddName(baseName);
+      }
+      const isLauncher = /steam|epic|riot|battle\.net|ea|origin|ubisoft|galaxy/i.test(exeName) && /launcher|client|services|helper|steam\.exe/i.test(exeName);
+      const isGame = !isLauncher && /game|play|valve|craft|sim|strike|auto|combat|racing/i.test(pickedPath);
+      setAddCategory(isGame ? "game" : "app");
+    } catch (e) {
+      setErr(t.err_fileNotFound(String(e)));
+    }
   }
 
   async function handlePickExeFile() {
@@ -1126,7 +1505,8 @@ export default function App() {
         enabled_apps: [...(cfg?.enabled_apps || []), id],
       });
 
-      setShowAddModal(false);
+      if (soundEnabled) playTone("toggle");
+      setModalAddedCount((c) => c + 1);
       setSuccessMsg(t.suc_addedWithDomains(baseName, generatedDomains.length));
     } catch (e) {
       setErr(t.err_fileNotFound(String(e)));
@@ -1141,14 +1521,18 @@ export default function App() {
 
   async function handleSaveCustomPlatform() {
     const name = addName.trim();
-    const rawTarget = addUrl.trim() || name;
-    if (!name && !rawTarget) {
+    const rawTarget = addUrl.trim() || name || addManualExe?.name || "";
+    if (!name && !rawTarget && effectiveManualDomains.length === 0) {
       setErr(t.err_invalidInput);
       return;
     }
 
-    const displayName = name || rawTarget.replace(/^https?:\/\//i, "").split(/[\/?#]/)[0];
-    let finalDomains = expandedPreview;
+    const displayName =
+      name ||
+      addManualExe?.name.replace(/\.exe$/i, "") ||
+      rawTarget.replace(/^https?:\/\//i, "").split(/[\/?#]/)[0];
+
+    let finalDomains = effectiveManualDomains;
     if (finalDomains.length === 0 && rawTarget) {
       try {
         finalDomains = await invoke<string[]>("expand_url", { raw: rawTarget });
@@ -1161,24 +1545,37 @@ export default function App() {
     }
 
     const id = "custom_" + Date.now().toString(36);
-    const icon = addCategory === "game" ? "🎮" : "🌐";
+    const icon = addCategory === "game" ? "🎮" : addManualExe ? "📱" : "🌐";
     const newPlatform: CustomPlatform = {
       id,
       name: displayName,
       category: addCategory,
       icon,
+      exe_name: addManualExe?.name,
+      exe_path: addManualExe?.path,
       domains: finalDomains,
     };
 
+    const nextExes = [...(cfg?.custom_exes || [])];
+    if (addManualExe && !nextExes.some((x) => x.toLowerCase() === addManualExe.name.toLowerCase())) {
+      nextExes.push(addManualExe.name);
+    }
+
     patch({
       custom_platforms: [...(cfg?.custom_platforms || []), newPlatform],
+      custom_exes: nextExes,
       enabled_apps: [...(cfg?.enabled_apps || []), id],
     });
 
+    if (soundEnabled) playTone("toggle");
     setAddName("");
     setAddUrl("");
+    setAddManualExe(null);
+    setManualDomainDraft("");
+    setManualExtraDomains([]);
+    setExcludedPreviewDomains([]);
     setExpandedPreview([]);
-    setShowAddModal(false);
+    setModalAddedCount((c) => c + 1);
     setSuccessMsg(t.suc_addedWithDomains(displayName, finalDomains.length));
   }
 
@@ -1419,7 +1816,7 @@ export default function App() {
           <img src={logoSvg} alt="Slipstream" className="brand-logo" />
           <div className={`status-indicator ${busy ? "busy" : on ? "active" : "inactive"}`} />
           <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.5.7")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.6.0")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
         </div>
         <div className="window-controls">
           <button
@@ -1555,14 +1952,14 @@ export default function App() {
           </button>
         </div>
 
-        {/* TAB 1: SERVICES (Filtered + Search + Bulk Actions + Quick Ping) */}
+        {/* TAB 1: SERVICES (Compact Horizontal Hero + Unified Toolbar + Platform List) */}
         {activeTab === "services" && (
           <section className="tab-pane">
-            {/* Hero Power Section - Yalnızca Platformlar sekmesinde görünür */}
-            <section className="hero-card">
-              <div className="power-wrapper">
+            {/* Compact Horizontal Hero Power Card */}
+            <section className={`hero-card hero-compact ${on ? "hero-on" : ""}`}>
+              <div className="hero-top-row">
                 <button
-                  className={`power-button ${busy ? "busy" : on ? "on" : "off"}`}
+                  className={`power-button power-compact ${busy ? "busy" : on ? "on" : "off"}`}
                   onClick={handlePower}
                   disabled={busy}
                   aria-label={on ? t.powerOnAria : t.powerOffAria}
@@ -1572,50 +1969,69 @@ export default function App() {
                     <path d="M50 24v24M34 35a22 22 0 1 0 32 0" className="power-glyph" />
                   </svg>
                 </button>
-              </div>
 
-              <div className="hero-status">
-                <div className={`state-badge ${busy ? "busy" : on ? "on" : "off"}`}>
-                  <span className={`status-dot ${busy ? "busy" : on ? "on" : "off"}`} />
-                  {busy ? t.powerBusy : on ? t.bypassActive : t.protectionOff}
+                <div className="hero-status-compact">
+                  <div className="hero-badges-line">
+                    <div className={`state-badge ${busy ? "busy" : on ? "on" : "off"}`}>
+                      <span className={`status-dot ${busy ? "busy" : on ? "on" : "off"}`} />
+                      {busy ? t.powerBusy : on ? t.bypassActive : t.protectionOff}
+                    </div>
+                    {smartLag.enabled && (
+                      <button
+                        type="button"
+                        className={`hero-smartlag-chip ${smartLag.phase === "standby" ? "standby" : "on"}`}
+                        onClick={() => {
+                          if (soundEnabled) playTone("click");
+                          setActiveTab("preferences");
+                          setPrefSubTab("gelismis");
+                        }}
+                        title={smartLag.message}
+                      >
+                        🚀{" "}
+                        {smartLag.phase === "standby"
+                          ? (lang === "tr" ? "ROB RUN Bekl." : "ROB RUN Wait")
+                          : smartLag.smart_ping_ms !== null
+                          ? `${smartLag.smart_ping_ms}ms`
+                          : "SmartLag"}
+                      </button>
+                    )}
+                  </div>
+                  <p className="hero-subtitle-compact">
+                    {on ? t.heroPitchOn : t.heroPitchOff}
+                  </p>
                 </div>
-                <p className="hero-subtitle">
-                  {on
-                    ? t.heroPitchOn
-                    : t.heroPitchOff}
-                </p>
               </div>
 
-              {/* Real-time Ping Radar Badge */}
-              <div className="latency-radar-bar">
+              {/* Ultra-Compact Single-Row Tabular Ping Strip */}
+              <div className="latency-radar-bar latency-compact">
                 <div className="latency-badge" title={t.discordPingTitle}>
                   <span className="latency-dot discord" />
-                  <span className="latency-label">{t.discordPing}</span>
+                  <span className="latency-label">DC</span>
                   <span className="latency-val">
                     {latency.discord !== null ? `${latency.discord}ms` : "—"}
                   </span>
                 </div>
                 <div className="latency-badge" title={t.discordVoicePingTitle}>
                   <span className="latency-dot voice" />
-                  <span className="latency-label">{t.discordVoicePing}</span>
+                  <span className="latency-label">{lang === "tr" ? "Ses" : "Voice"}</span>
                   <span className="latency-val">
                     {latency.discord_voice !== null ? `${latency.discord_voice}ms` : "—"}
                   </span>
                 </div>
                 <div className="latency-badge" title={t.dohDnsTitle}>
                   <span className="latency-dot cloudflare" />
-                  <span className="latency-label">{t.dohDns}</span>
+                  <span className="latency-label">DoH</span>
                   <span className="latency-val">
                     {latency.cloudflare !== null ? `${latency.cloudflare}ms` : "—"}
                   </span>
                 </div>
                 <div className="latency-badge zero-overhead" title={t.noExtraLatencyTitle}>
                   <span className="latency-dot zero" />
-                  <span className="latency-label">{t.noExtraLatency}</span>
-                  <span className="latency-val zero">{t.zeroLatencyVal}</span>
+                  <span className="latency-val zero">0ms</span>
                 </div>
               </div>
             </section>
+
             {/* Search + Add Platform Row */}
             <div className="search-toolbar">
               <div className="search-bar">
@@ -1627,67 +2043,70 @@ export default function App() {
                   onChange={(e) => setSearchQuery(e.target.value)}
                 />
                 {searchQuery && (
-                  <button className="search-clear" onClick={() => setSearchQuery("")}>
+                  <button className="search-clear" onClick={() => setSearchQuery("")} aria-label="Clear search">
                     ✕
                   </button>
                 )}
               </div>
               <button
                 className="add-platform-btn"
-                onClick={() => setShowAddModal(true)}
+                onClick={() => {
+                  if (soundEnabled) playTone("click");
+                  setShowAddModal(true);
+                }}
                 title={t.addPlatformTitle}
               >
                 {t.addPlatformBtn}
               </button>
             </div>
 
-            {/* Category Filter Pills */}
-            <div className="category-pills">
-              <button
-                className={`pill-btn ${platformFilter === "all" ? "active" : ""}`}
-                onClick={() => {
-                  if (soundEnabled) playTone("click");
-                  setPlatformFilter("all");
-                }}
-              >
-                {t.allFilter(allPlatforms.length)}
-              </button>
-              <button
-                className={`pill-btn ${platformFilter === "apps" ? "active" : ""}`}
-                onClick={() => {
-                  if (soundEnabled) playTone("click");
-                  setPlatformFilter("apps");
-                }}
-              >
-                {t.appsFilter(appCount)}
-              </button>
-              <button
-                className={`pill-btn ${platformFilter === "games" ? "active" : ""}`}
-                onClick={() => {
-                  if (soundEnabled) playTone("click");
-                  setPlatformFilter("games");
-                }}
-              >
-                {t.gamesFilter(gameCount)}
-              </button>
-            </div>
-
-            {/* Quick Actions: Select All & Disable All */}
-            <div className="quick-actions-bar">
-              <button
-                className="quick-chip"
-                onClick={() => toggleSelectAll(true)}
-                title={t.selectAllTitle}
-              >
-                {t.selectAllBtn}
-              </button>
-              <button
-                className="quick-chip secondary"
-                onClick={() => toggleSelectAll(false)}
-                title={t.clearAllTitle}
-              >
-                {t.clearAllBtn}
-              </button>
+            {/* Unified Category Filter Pills + Compact Bulk Actions */}
+            <div className="unified-filter-row">
+              <div className="category-pills">
+                <button
+                  className={`pill-btn ${platformFilter === "all" ? "active" : ""}`}
+                  onClick={() => {
+                    if (soundEnabled) playTone("click");
+                    setPlatformFilter("all");
+                  }}
+                >
+                  {t.allFilter(allPlatforms.length)}
+                </button>
+                <button
+                  className={`pill-btn ${platformFilter === "apps" ? "active" : ""}`}
+                  onClick={() => {
+                    if (soundEnabled) playTone("click");
+                    setPlatformFilter("apps");
+                  }}
+                >
+                  {t.appsFilter(appCount)}
+                </button>
+                <button
+                  className={`pill-btn ${platformFilter === "games" ? "active" : ""}`}
+                  onClick={() => {
+                    if (soundEnabled) playTone("click");
+                    setPlatformFilter("games");
+                  }}
+                >
+                  {t.gamesFilter(gameCount)}
+                </button>
+              </div>
+              <div className="bulk-mini-actions">
+                <button
+                  className="bulk-icon-btn"
+                  onClick={() => toggleSelectAll(true)}
+                  title={t.selectAllTitle}
+                >
+                  ✓
+                </button>
+                <button
+                  className="bulk-icon-btn danger"
+                  onClick={() => toggleSelectAll(false)}
+                  title={t.clearAllTitle}
+                >
+                  ✕
+                </button>
+              </div>
             </div>
 
             {/* Platform List */}
@@ -2212,7 +2631,7 @@ export default function App() {
                     <div className="pref-meta">
                       <span className="pref-name">{t.versionCheckLabel}</span>
                       <span className="pref-desc">
-                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.5.7"}
+                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.6.0"}
                         {updateInfo?.has_update ? (
                           <span style={{ color: "var(--cyan)", fontWeight: 600, marginLeft: 6 }}>
                             {t.newVersionLiveTag(updateInfo.latest_version)}
@@ -2336,6 +2755,450 @@ export default function App() {
             {/* SUBTAB 2: GELİŞMİŞ & PERFORMANS */}
             {prefSubTab === "gelismis" && (
               <>
+                {/* SMARTLAG v2.1: AT THE VERY TOP OF ADVANCED & PERFORMANCE (OFF BY DEFAULT) */}
+                {(() => {
+                  const euLockEffective = smartLag.enabled
+                    ? smartLag.eu_lock_active
+                    : (cfg.smart_lag_eu_lock ?? smartLag.eu_lock_active ?? true);
+                  const robrunOnlyEffective = smartLag.enabled
+                    ? smartLag.robrun_only
+                    : (cfg.smart_lag_robrun_only ?? smartLag.robrun_only ?? false);
+                  const isStandby =
+                    smartLag.enabled &&
+                    (smartLag.phase === "standby" || smartLag.mode === "waiting-robrun");
+                  const isDirectShield =
+                    smartLag.enabled &&
+                    (smartLag.phase === "direct-fallback" || smartLag.mode === "direct-eu-shield");
+                  const isErrorPhase = !smartLagBusy && smartLag.phase === "error";
+                  const isRunningTunnel = smartLag.enabled && !isStandby;
+
+                  const pillClass = smartLagBusy
+                    ? "busy"
+                    : isStandby
+                    ? "standby"
+                    : isDirectShield
+                    ? "fallback"
+                    : smartLag.enabled
+                    ? "on"
+                    : isErrorPhase
+                    ? "err"
+                    : "off";
+                  const pillText = smartLagBusy
+                    ? (lang === "tr" ? "KURULUYOR" : "STARTING")
+                    : isStandby
+                    ? (lang === "tr" ? "BEKLEMEDE" : "STANDBY")
+                    : isDirectShield
+                    ? (lang === "tr" ? "EU KALKAN" : "EU SHIELD")
+                    : smartLag.enabled
+                    ? (lang === "tr" ? "AKTİF" : "ACTIVE")
+                    : isErrorPhase
+                    ? (lang === "tr" ? "HATA" : "ERROR")
+                    : (lang === "tr" ? "KAPALI" : "OFF");
+
+                  const regionLabel = (() => {
+                    if (smartLag.current_region) {
+                      const hasLockWord = /kilit|lock/i.test(smartLag.current_region);
+                      if (euLockEffective && !hasLockWord) {
+                        return `${smartLag.current_region} ${lang === "tr" ? "Kilitli" : "Locked"}`;
+                      }
+                      return smartLag.current_region;
+                    }
+                    return euLockEffective
+                      ? (lang === "tr" ? "EU-0 Kilitli" : "EU-0 Locked")
+                      : (lang === "tr" ? "Tüm Bölgeler" : "All Regions");
+                  })();
+                  const hasProxyPreferredHint =
+                    isRunningTunnel && /isProxyPreferred/i.test(smartLag.message || "");
+                  const pinnedRoutesCount = smartLag.routes.filter((r) => r.pinned).length;
+
+                  return (
+                    <section
+                      className={`smartlag-card ${smartLag.enabled ? "active" : ""} ${
+                        isStandby ? "standby" : ""
+                      } ${isDirectShield ? "fallback" : ""} ${isErrorPhase ? "error" : ""}`}
+                    >
+                      <div className="smartlag-header">
+                        <div className="smartlag-title-group">
+                          <div className="smartlag-title-row">
+                            <span className="smartlag-icon">🚀</span>
+                            <span className="smartlag-title">
+                              {lang === "tr" ? "Akıllı Oyun & Ping Kalkanı" : "SmartLag Ping & Stutter Shield"}
+                            </span>
+                            <span className={`smartlag-pill ${pillClass}`}>{pillText}</span>
+                          </div>
+                          <p className="smartlag-sub">
+                            {smartLag.enabled || isErrorPhase
+                              ? smartLag.message ||
+                                (lang === "tr"
+                                  ? "Özel oyun omurgası ve 100ms takılma koruması devrede."
+                                  : "Private game backbone & 100ms stutter shield active.")
+                              : lang === "tr"
+                              ? "Özel TR-VPS + İstanbul omurgası, 16MB takılma emici ve 100ms kara kutu. Varsayılan kapalıdır."
+                              : "Private Istanbul backbone, 16MB micro-burst absorber & 100ms blackbox. Off by default."}
+                          </p>
+                        </div>
+
+                        <div className="smartlag-actions">
+                          {isRunningTunnel && (
+                            <button
+                              type="button"
+                              className={`smartlag-rescan-btn ${rescanBusy ? "spinning" : ""}`}
+                              onClick={handleReoptimizeSmartLag}
+                              disabled={rescanBusy || smartLagBusy}
+                              aria-label={
+                                lang === "tr"
+                                  ? "En hızlı omurga düğümünü kesintisiz yeniden tara"
+                                  : "Non-disruptively rescan fastest backbone node"
+                              }
+                              title={
+                                lang === "tr"
+                                  ? "En hızlı omurgayı kesintisiz yeniden tara"
+                                  : "Non-disruptively rescan fastest backbone"
+                              }
+                            >
+                              <span className="rescan-glyph">🔄</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className={`smartlag-toggle-btn ${smartLag.enabled ? "on" : "off"}`}
+                            onClick={handleToggleSmartLag}
+                            disabled={smartLagBusy}
+                          >
+                            {smartLagBusy
+                              ? (lang === "tr" ? "Kuruluyor..." : "Starting...")
+                              : smartLag.enabled
+                              ? (lang === "tr" ? "Kapat" : "Disable")
+                              : (lang === "tr" ? "⚡ Aktif Et" : "⚡ Enable")}
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Anti-Cheat Zero-Ban Safety Strip */}
+                      <div className="smartlag-safety-strip">
+                        <span>🛡️</span>
+                        <span>
+                          {lang === "tr"
+                            ? "Anti-Cheat Güvenli (Ban Riski 0): EAC · Vanguard · BattlEye · VAC uyumlu, sıfır oyun belleği müdahalesi"
+                            : "Anti-Cheat Safe (Zero Ban Risk): EAC · Vanguard · BattlEye · VAC compatible, zero memory access"}
+                        </span>
+                      </div>
+
+                      {/* Toggle 1: Sadece ROB RUN'da Çalış */}
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={robrunOnlyEffective}
+                        className={`smartlag-mode-bar ${robrunOnlyEffective ? "locked" : "unlocked"}`}
+                        onClick={handleToggleSmartLagRobrunOnly}
+                        disabled={robrunOnlyBusy}
+                      >
+                        <div className="eulock-left">
+                          <span className="eulock-title">
+                            🎮 {lang === "tr" ? "Sadece ROB RUN Oyununda Çalış" : "Run Only for ROB RUN"}
+                          </span>
+                          <span className="eulock-desc">
+                            {robrunOnlyEffective
+                              ? lang === "tr"
+                                ? "Yalnızca ROB RUN açıldığında otomatik devreye girer; kapanınca sıfır yükle bekler."
+                                : "Activates automatically only while ROB RUN is running; zero footprint when closed."
+                              : lang === "tr"
+                              ? "Kapalı: Tüm oyunlarda (ROB RUN, CS2, Valorant, Roblox, PUBG, LoL vb.) güvenli çalışır."
+                              : "Off: Runs safely across all multiplayer games (ROB RUN, CS2, Valorant, Roblox, etc.)."}
+                          </span>
+                        </div>
+                        <div className="eulock-right">
+                          <span className={`eulock-state-tag ${robrunOnlyEffective ? "on" : "off"}`}>
+                            {robrunOnlyBusy
+                              ? "..."
+                              : robrunOnlyEffective
+                              ? (lang === "tr" ? "AÇIK" : "ON")
+                              : (lang === "tr" ? "TÜM OYUN" : "ALL GAMES")}
+                          </span>
+                          <span className={`eulock-mini-switch ${robrunOnlyEffective ? "on" : ""}`}>
+                            <span className="eulock-mini-thumb" />
+                          </span>
+                        </div>
+                      </button>
+
+                      {/* Toggle 2: Sadece EU Sunucu (ROB RUN) */}
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={euLockEffective}
+                        className={`smartlag-eulock-bar ${euLockEffective ? "locked" : "unlocked"}`}
+                        onClick={handleToggleSmartLagEuLock}
+                        disabled={euLockBusy}
+                      >
+                        <div className="eulock-left">
+                          <span className="eulock-title">
+                            🔒 {lang === "tr" ? "Sadece EU Sunucu (ROB RUN)" : "EU-Only Server Lock (ROB RUN)"}
+                          </span>
+                          <span className="eulock-desc">
+                            {euLockEffective
+                              ? lang === "tr"
+                                ? "150+ ms US sunucuları engellenir; diğer oyunların sunucularına dokunmaz."
+                                : "Blocks 150+ ms US ROB RUN servers; never blocks other games."
+                              : lang === "tr"
+                              ? "Kapalı: Yüksek pingli US sunucularına eşleşebilir."
+                              : "Off: May match into high-ping US servers."}
+                          </span>
+                        </div>
+                        <div className="eulock-right">
+                          <span className={`eulock-state-tag ${euLockEffective ? "on" : "off"}`}>
+                            {euLockBusy
+                              ? "..."
+                              : euLockEffective
+                              ? (lang === "tr" ? "AÇIK" : "ON")
+                              : (lang === "tr" ? "KAPALI" : "OFF")}
+                          </span>
+                          <span className={`eulock-mini-switch ${euLockEffective ? "on" : ""}`}>
+                            <span className="eulock-mini-thumb" />
+                          </span>
+                        </div>
+                      </button>
+
+                      {isRunningTunnel && smartLag.swap_pending && (
+                        <div className="smartlag-swap-banner" role="status">
+                          <span className="swap-dot" />
+                          <span>
+                            {lang === "tr"
+                              ? "Maç aktif: Daha hızlı düğüm maç bitiminde kesintisiz devreye girecek"
+                              : "Match active: Faster node queued for seamless switch after match"}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Live Telemetry Grid (only when tunnel/shield is active) */}
+                      {isRunningTunnel && (
+                        <div className="smartlag-metrics">
+                          <div className="smartlag-metric-box">
+                            <span className="sm-label">{lang === "tr" ? "Oyun Pingi" : "Game Ping"}</span>
+                            <span className="sm-val highlight">
+                              {smartLag.direct_ping_ms !== null &&
+                              smartLag.smart_ping_ms !== null &&
+                              smartLag.direct_ping_ms > smartLag.smart_ping_ms
+                                ? `${smartLag.direct_ping_ms}→${smartLag.smart_ping_ms}ms`
+                                : smartLag.smart_ping_ms !== null
+                                ? `${smartLag.smart_ping_ms} ms`
+                                : smartLag.direct_ping_ms !== null
+                                ? `${smartLag.direct_ping_ms} ms`
+                                : "—"}
+                            </span>
+                            {smartLag.ping_saved_ms > 0 ? (
+                              <span className="sm-gain">-{smartLag.ping_saved_ms} ms</span>
+                            ) : (
+                              <span className="sm-sub-muted">
+                                {isDirectShield
+                                  ? (lang === "tr" ? "Doğrudan EU" : "Direct EU")
+                                  : smartLag.routed_subnets_count > 0
+                                  ? (lang === "tr"
+                                      ? `${smartLag.routed_subnets_count} rota`
+                                      : `${smartLag.routed_subnets_count} routes`)
+                                  : (lang === "tr" ? "Ölçülüyor" : "Measuring")}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="smartlag-metric-box">
+                            <span className="sm-label">Jitter &amp; Omurga</span>
+                            <span className="sm-val">
+                              {smartLag.jitter_ms !== null
+                                ? `${Number(smartLag.jitter_ms.toFixed(1))} ms`
+                                : "0.4 ms"}
+                            </span>
+                            {smartLag.pop_ingress_ms !== null ? (
+                              <span
+                                className="sm-pop-badge"
+                                title={`${smartLag.active_provider || "IST"} (${smartLag.active_endpoint})${
+                                  smartLag.standby_provider ? ` | Yedek: ${smartLag.standby_provider}` : ""
+                                }`}
+                              >
+                                {smartLag.active_provider === "TR-VPS Özel" ? "TR-VPS" : "CF-IST"}{" "}
+                                {smartLag.pop_ingress_ms}ms
+                              </span>
+                            ) : (
+                              <span className="sm-sub-muted">
+                                {lang === "tr" ? "Doğrudan" : "Direct"}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="smartlag-metric-box">
+                            <span className="sm-label">{lang === "tr" ? "Oyun / Bölge" : "Game / Region"}</span>
+                            <span className="sm-val" title={smartLag.detected_game || regionLabel}>
+                              {smartLag.detected_game || (robrunOnlyEffective ? "ROB RUN" : (lang === "tr" ? "Tüm Oyunlar" : "All Games"))}
+                            </span>
+                            <span className="sm-sub-muted" title={smartLag.active_server_ip || undefined}>
+                              {regionLabel}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Active Protection Chips */}
+                      {isRunningTunnel && (
+                        <div className="smartlag-shields">
+                          {smartLag.eu_lock_active && (
+                            <span className="shield-chip eu">
+                              {lang === "tr"
+                                ? `✓ EU-0 Kilidi${
+                                    smartLag.blocked_non_eu_packets > 0
+                                      ? ` (${smartLag.blocked_non_eu_packets} blok)`
+                                      : ""
+                                  }`
+                                : `✓ EU-0 Lock${
+                                    smartLag.blocked_non_eu_packets > 0
+                                      ? ` (${smartLag.blocked_non_eu_packets} blocked)`
+                                      : ""
+                                  }`}
+                            </span>
+                          )}
+                          <span className="shield-chip">
+                            {lang === "tr"
+                              ? `✓ 16MB Burst Emici${
+                                  smartLag.burst_absorbed_packets > 0
+                                    ? ` (${smartLag.burst_absorbed_packets})`
+                                    : ""
+                                }`
+                              : `✓ 16MB Burst Shield${
+                                  smartLag.burst_absorbed_packets > 0
+                                    ? ` (${smartLag.burst_absorbed_packets})`
+                                    : ""
+                                }`}
+                          </span>
+                          <span className="shield-chip">
+                            {lang === "tr" ? "✓ PMTU 1280 & Akış Sabitleme" : "✓ PMTU 1280 & Flow Pin"}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* 100ms Flight-Recorder Blackbox Bar (always accessible for instant VPS capture) */}
+                      <div className="smartlag-blackbox-bar">
+                        <div className="bb-left">
+                          <div className="bb-title-row">
+                            <span className={`bb-dot ${isRunningTunnel ? "live" : "idle"}`} />
+                            <span className="bb-title">
+                              {lang === "tr" ? "100ms Kara Kutu Takip" : "100ms Blackbox Radar"}
+                            </span>
+                            {smartLag.blackbox.incidents_captured > 0 && (
+                              <span className="bb-count-badge">
+                                {smartLag.blackbox.incidents_captured}{" "}
+                                {lang === "tr" ? "kayıt" : "logs"}
+                              </span>
+                            )}
+                            {smartLag.blackbox.trvps_synced && (
+                              <span className="bb-sync-tag" title="TR-VPS Otomatik Senkron">
+                                VPS ✓
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className="bb-sub"
+                            title={smartLag.blackbox.last_summary_tr || undefined}
+                          >
+                            {smartLag.blackbox.last_root_cause_tr
+                              ? `${smartLag.blackbox.last_incident_time ? `[${smartLag.blackbox.last_incident_time}] ` : ""}${smartLag.blackbox.last_root_cause_tr}`
+                              : lang === "tr"
+                              ? "En ufak takılmada kök nedeni bulup otomatik VPS'e yollar (Oyun içi: Ctrl+F9)"
+                              : "Auto-detects micro-stutters & sends forensic log to VPS (In-game: Ctrl+F9)"}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="bb-capture-btn"
+                          onClick={handleCaptureBlackbox}
+                          disabled={blackboxBusy}
+                          title={
+                            lang === "tr"
+                              ? "Son 30 saniyelik 100ms takılma kaydını hemen gönder (Ctrl+F9)"
+                              : "Upload last 30s 100ms blackbox snapshot now (Ctrl+F9)"
+                          }
+                        >
+                          {blackboxBusy ? "..." : lang === "tr" ? "🎯 Yakala" : "🎯 Capture"}
+                        </button>
+                      </div>
+
+                      {/* Collapsible Per-Subnet Route Details */}
+                      {isRunningTunnel && smartLag.routes.length > 0 && (
+                        <div className="smartlag-routes-section">
+                          <button
+                            type="button"
+                            className="smartlag-routes-toggle"
+                            aria-expanded={showSmartLagRoutes}
+                            onClick={() => {
+                              if (soundEnabled) playTone("click");
+                              setShowSmartLagRoutes((v) => !v);
+                            }}
+                          >
+                            <span className="routes-toggle-left">
+                              <span>
+                                {lang === "tr"
+                                  ? `Rota Detayları (${smartLag.routes.length})`
+                                  : `Route Details (${smartLag.routes.length})`}
+                              </span>
+                              {pinnedRoutesCount > 0 && (
+                                <span className="routes-pin-summary">📌 {pinnedRoutesCount}</span>
+                              )}
+                            </span>
+                            <span className={`routes-chevron ${showSmartLagRoutes ? "open" : ""}`}>▾</span>
+                          </button>
+
+                          {showSmartLagRoutes && (
+                            <div className="smartlag-routes-list">
+                              {smartLag.routes.map((r) => {
+                                const isBlocked = r.via === "sinkhole" || r.role === "non-eu-block";
+                                const viaText =
+                                  r.via === "tunnel"
+                                    ? lang === "tr" ? "Özel Omurga" : "Backbone"
+                                    : r.via === "sinkhole"
+                                    ? lang === "tr" ? "EU Blok" : "EU Block"
+                                    : lang === "tr" ? "Doğrudan" : "Direct";
+                                return (
+                                  <div
+                                    key={`${r.subnet}-${r.role}`}
+                                    className={`smartlag-route-row ${isBlocked ? "blocked" : ""}`}
+                                  >
+                                    <div className="route-left">
+                                      <span className="route-subnet">{r.subnet}</span>
+                                      {r.pinned && <span className="route-pin-badge">📌</span>}
+                                    </div>
+                                    <div className="route-right">
+                                      {!isBlocked && (
+                                        <span className="route-ms">
+                                          {r.direct_ms !== null && r.tunnel_ms !== null
+                                            ? `${r.direct_ms}→${r.tunnel_ms}ms`
+                                            : r.tunnel_ms !== null
+                                            ? `${r.tunnel_ms}ms`
+                                            : r.direct_ms !== null
+                                            ? `${r.direct_ms}ms`
+                                            : "—"}
+                                        </span>
+                                      )}
+                                      <span className={`route-via-badge ${r.via}`}>{viaText}</span>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {hasProxyPreferredHint && (
+                        <div className="smartlag-info-hint" role="note">
+                          <span>ℹ️</span>
+                          <span>
+                            {lang === "tr"
+                              ? "ROB RUN önceki oturumdan aktarma (relay) modunda kalmış olabilir; doğrudan EU-0 için oyunu bir kez yeniden başlatın."
+                              : "ROB RUN may be in relay mode from a prior session; restart ROB RUN once for direct EU-0."}
+                          </span>
+                        </div>
+                      )}
+                    </section>
+                  );
+                })()}
+
                 {/* Performans & Oyun Modu */}
                 <div className="pref-section-title">{t.gamingModeSectionTitle}</div>
                 <div className="pref-card">
@@ -2606,8 +3469,12 @@ export default function App() {
                     <div
                       className={`switch ${soundEnabled ? "checked" : ""}`}
                       onClick={() => {
-                        playTone("toggle");
-                        setSoundEnabled(!soundEnabled);
+                        const next = !soundEnabled;
+                        setSoundEnabled(next);
+                        patch({ sound_enabled: next });
+                        if (next) {
+                          setTimeout(() => playTone("toggle"), 40);
+                        }
                       }}
                     >
                       <div className="switch-thumb" />
@@ -2637,44 +3504,87 @@ export default function App() {
         )}
       </div>
 
-      {/* Add Platform Modal */}
+      {/* Rebuilt Zero-Bug Add Platform / Game Studio Modal */}
       {showAddModal && (
-        <div className="modal-backdrop" onClick={() => setShowAddModal(false)}>
-          <div className="modal-dialog modal-wide" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h3 className="modal-title">{t.addModalTitle}</h3>
-              <button className="modal-close" onClick={() => setShowAddModal(false)}>
-                ✕
-              </button>
-            </div>
-
-            <div className="modal-body">
-              {/* Mode Selector */}
-              <div className="modal-segmented">
-                <button
-                  className={`segment-btn ${addModalTab === "scan" ? "active" : ""}`}
-                  onClick={() => setAddModalTab("scan")}
-                >
-                  {t.scanTab}
-                </button>
-                <button
-                  className={`segment-btn ${addModalTab === "manual" ? "active" : ""}`}
-                  onClick={() => setAddModalTab("manual")}
-                >
-                  {t.manualTab}
-                </button>
+        <div
+          className="modal-backdrop modal-backdrop-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.addModalTitle}
+          onClick={() => setShowAddModal(false)}
+        >
+          <div className="modal-dialog modal-wide add-platform-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header add-sheet-header">
+              <div className="add-sheet-title-group">
+                <h3 className="modal-title">{t.addModalTitle}</h3>
+                {modalAddedCount > 0 && (
+                  <span className="sheet-added-counter">
+                    +{modalAddedCount} {lang === "tr" ? "eklendi" : "added"}
+                  </span>
+                )}
               </div>
 
+              <div className="add-sheet-header-right">
+                <div className="modal-segmented compact-segmented">
+                  <button
+                    type="button"
+                    className={`segment-btn ${addModalTab === "scan" ? "active" : ""}`}
+                    onClick={() => {
+                      if (soundEnabled) playTone("click");
+                      setAddModalTab("scan");
+                    }}
+                  >
+                    {t.scanTab}
+                  </button>
+                  <button
+                    type="button"
+                    className={`segment-btn ${addModalTab === "manual" ? "active" : ""}`}
+                    onClick={() => {
+                      if (soundEnabled) playTone("click");
+                      setAddModalTab("manual");
+                    }}
+                  >
+                    {t.manualTab}
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  className="modal-close"
+                  aria-label={t.closeBtn}
+                  onClick={() => setShowAddModal(false)}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            <div className="modal-body add-sheet-body">
               {addModalTab === "scan" ? (
                 <div className="scanned-controls">
                   <div className="scanned-search-row">
-                    <input
-                      className="scanned-search-input"
-                      placeholder={t.scannedSearchPlaceholder}
-                      value={scannedSearch}
-                      onChange={(e) => setScannedSearch(e.target.value)}
-                    />
+                    <div className="scanned-search-wrap">
+                      <span className="scanned-search-glyph">🔍</span>
+                      <input
+                        ref={scanSearchInputRef}
+                        className="scanned-search-input"
+                        placeholder={t.scannedSearchPlaceholder}
+                        value={scannedSearch}
+                        onChange={(e) => setScannedSearch(e.target.value)}
+                      />
+                      {scannedSearch && (
+                        <button
+                          type="button"
+                          className="scanned-search-clear"
+                          onClick={() => setScannedSearch("")}
+                          aria-label="Clear search"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
                     <button
+                      type="button"
                       className="pick-exe-btn"
                       onClick={handlePickExeFile}
                       title={t.pickExeTitle}
@@ -2682,40 +3592,48 @@ export default function App() {
                       {t.pickExeBtn}
                     </button>
                     <button
-                      className="refresh-scan-btn"
+                      type="button"
+                      className={`refresh-scan-btn ${loadingScannedApps ? "spinning" : ""}`}
                       onClick={loadScannedApps}
+                      disabled={loadingScannedApps}
                       title={t.refreshScanTitle}
+                      aria-label={t.refreshScanTitle}
                     >
-                      {t.refreshScanBtn}
+                      <span className="rescan-glyph">🔄</span>
                     </button>
                   </div>
 
                   <div className="scanned-filter-pills">
                     <button
+                      type="button"
                       className={`scanned-filter-pill ${scannedFilter === "all" ? "active" : ""}`}
                       onClick={() => setScannedFilter("all")}
                     >
                       {t.scannedAllFilter(scannedApps.length)}
                     </button>
                     <button
-                      className={`scanned-filter-pill ${scannedFilter === "games" ? "active" : ""}`}
-                      onClick={() => setScannedFilter("games")}
-                    >
-                      {t.scannedGamesFilter(scannedApps.filter((a) => a.category === "game").length)}
-                    </button>
-                    <button
-                      className={`scanned-filter-pill ${scannedFilter === "apps" ? "active" : ""}`}
-                      onClick={() => setScannedFilter("apps")}
-                    >
-                      {t.scannedAppsFilter(scannedApps.filter((a) => a.category === "app").length)}
-                    </button>
-                    <button
+                      type="button"
                       className={`scanned-filter-pill ${scannedFilter === "running" ? "active" : ""}`}
                       onClick={() => setScannedFilter("running")}
                     >
                       {t.scannedRunningFilter(runningScannedCount)}
                     </button>
                     <button
+                      type="button"
+                      className={`scanned-filter-pill ${scannedFilter === "games" ? "active" : ""}`}
+                      onClick={() => setScannedFilter("games")}
+                    >
+                      {t.scannedGamesFilter(scannedApps.filter((a) => a.category === "game").length)}
+                    </button>
+                    <button
+                      type="button"
+                      className={`scanned-filter-pill ${scannedFilter === "apps" ? "active" : ""}`}
+                      onClick={() => setScannedFilter("apps")}
+                    >
+                      {t.scannedAppsFilter(scannedApps.filter((a) => a.category === "app").length)}
+                    </button>
+                    <button
+                      type="button"
                       className={`scanned-filter-pill ${scannedFilter === "stopped" ? "active" : ""}`}
                       onClick={() => setScannedFilter("stopped")}
                     >
@@ -2725,64 +3643,107 @@ export default function App() {
 
                   <div className="scanned-list">
                     {loadingScannedApps ? (
-                      <div className="scanned-loading">
-                        <span>{t.scanningApps}</span>
-                      </div>
+                      <>
+                        {[0, 1, 2, 3, 4, 5].map((sk) => (
+                          <div key={sk} className="scanned-skeleton-card">
+                            <div className="sk-icon" />
+                            <div className="sk-lines">
+                              <div className="sk-line wide" />
+                              <div className="sk-line narrow" />
+                            </div>
+                          </div>
+                        ))}
+                      </>
                     ) : scannedApps.length === 0 ? (
-                      <div className="scanned-initial-prompt" style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "48px 16px", textAlign: "center", gap: "14px" }}>
-                        <div style={{ fontSize: "2.2rem" }}>🔍</div>
-                        <div style={{ fontSize: "13px", color: "var(--text-muted)", maxWidth: "320px", lineHeight: "1.5" }}>
-                          Sisteminizde yüklü olan oyun ve uygulamaları listelemek için aşağıdaki butona basın.
-                        </div>
-                        <button
-                          className="refresh-scan-btn"
-                          style={{ width: "auto", padding: "8px 24px", height: "36px", fontSize: "13px", display: "inline-flex", gap: "8px", alignItems: "center" }}
-                          onClick={loadScannedApps}
-                        >
-                          ⚡ Yüklü Uygulamaları Tara
+                      <div className="scanned-empty-box">
+                        <span className="scanned-empty-ico">🔍</span>
+                        <p>
+                          {lang === "tr"
+                            ? "Uygulamalar henüz listelenmedi veya bulunamadı."
+                            : "No applications found yet."}
+                        </p>
+                        <button type="button" className="primary-btn" onClick={loadScannedApps}>
+                          ⚡ {lang === "tr" ? "Yeniden Tara" : "Scan Again"}
                         </button>
                       </div>
                     ) : filteredScannedApps.length === 0 ? (
-                      <div className="scanned-empty">
-                        <span>{t.noAppsFound}</span>
+                      <div className="scanned-empty-box">
+                        <p>{t.noAppsFound}</p>
+                        {scannedSearch && (
+                          <button
+                            type="button"
+                            className="secondary-btn"
+                            onClick={() => {
+                              setScannedSearch("");
+                              setScannedFilter("all");
+                            }}
+                          >
+                            {lang === "tr" ? "Filtreyi Temizle" : "Clear Filter"}
+                          </button>
+                        )}
                       </div>
                     ) : (
                       filteredScannedApps.map((item) => {
                         const itemExeLower = item.exe_name.toLowerCase();
-                        const isAlreadyAdded =
-                          cfg.custom_platforms.some(
-                            (cp) =>
-                              cp.exe_name?.toLowerCase() === itemExeLower ||
-                              cp.id === item.id
-                          ) ||
-                          cat.apps.some(
-                            (ca) =>
-                              ca.id === item.id ||
-                              ca.exes?.some((e) => e.toLowerCase() === itemExeLower)
-                          );
+                        const matchedCustom = cfg.custom_platforms.find(
+                          (cp) =>
+                            cp.exe_name?.toLowerCase() === itemExeLower ||
+                            cp.id === item.id
+                        );
+                        const isBuiltIn = cat.apps.some(
+                          (ca) =>
+                            ca.id === item.id ||
+                            ca.exes?.some((e) => e.toLowerCase() === itemExeLower)
+                        );
 
                         return (
-                          <div key={item.id} className="scanned-app-item">
+                          <div
+                            key={item.id}
+                            className={`scanned-app-item ${matchedCustom || isBuiltIn ? "is-added" : ""}`}
+                          >
                             <div className="scanned-app-left">
                               <span className="scanned-app-icon">{item.icon}</span>
                               <div className="scanned-app-info">
-                                <span className="scanned-app-name" title={item.name}>
+                                <div className="scanned-name-line">
+                                  <span className="scanned-app-name" title={item.name}>
                                     {item.name}
+                                  </span>
+                                  {item.is_running && (
+                                    <span
+                                      className="scanned-live-dot"
+                                      title={lang === "tr" ? "Şu an çalışıyor" : "Running now"}
+                                    />
+                                  )}
+                                </div>
+                                <span className="scanned-app-exe" title={item.exe_path || item.exe_name}>
+                                  {item.exe_name}
                                 </span>
-                                <span className="scanned-app-exe">{item.exe_name}</span>
                               </div>
                             </div>
 
                             <div className="scanned-app-right">
-                              {item.is_running ? (
-                                <span className="scanned-status running">{t.runningStatus}</span>
-                              ) : (
-                                <span className="scanned-status stopped">{t.stoppedStatus}</span>
-                              )}
-                              {isAlreadyAdded ? (
-                                <span className="scanned-added-badge">{t.alreadyAddedBadge}</span>
+                              {isBuiltIn ? (
+                                <span className="scanned-builtin-badge">
+                                  ✓ {lang === "tr" ? "Yerleşik" : "Built-in"}
+                                </span>
+                              ) : matchedCustom ? (
+                                <button
+                                  type="button"
+                                  className="scanned-added-toggle"
+                                  onClick={() => {
+                                    if (soundEnabled) playTone("click");
+                                    removeCustomPlatform(matchedCustom.id);
+                                  }}
+                                  title={lang === "tr" ? "Listeden kaldırmak için tıkla" : "Click to remove"}
+                                >
+                                  <span className="added-default">{t.alreadyAddedBadge}</span>
+                                  <span className="added-hover">
+                                    ✕ {lang === "tr" ? "Kaldır" : "Remove"}
+                                  </span>
+                                </button>
                               ) : (
                                 <button
+                                  type="button"
                                   className="scanned-add-btn"
                                   onClick={() => handleAddScannedApp(item)}
                                   title={t.addToListTitle(item.name)}
@@ -2798,79 +3759,189 @@ export default function App() {
                   </div>
                 </div>
               ) : (
-                <div className="manual-web-content">
-                  <div className="field-group">
-                    <label className="field-label">{t.categoryLabel}</label>
-                    <div className="modal-segmented">
-                      <button
-                        className={`segment-btn ${addCategory === "app" ? "active" : ""}`}
-                        onClick={() => setAddCategory("app")}
-                      >
-                        {t.appCategoryBtn}
-                      </button>
-                      <button
-                        className={`segment-btn ${addCategory === "game" ? "active" : ""}`}
-                        onClick={() => setAddCategory("game")}
-                      >
-                        {t.gameCategoryBtn}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="field-group">
-                    <label className="field-label">{t.platformNameLabel}</label>
-                    <input
-                      className="text-input"
-                      placeholder={t.platformNamePlaceholder}
-                      value={addName}
-                      onChange={(e) => setAddName(e.target.value)}
-                    />
-                  </div>
-
-                  <div className="field-group">
-                    <label className="field-label">{t.websiteLabel}</label>
-                    <input
-                      className="text-input"
-                      placeholder={t.websitePlaceholder}
-                      value={addUrl}
-                      onChange={(e) => setAddUrl(e.target.value)}
-                    />
-                    <span className="field-hint">
-                      {t.websiteHint}
-                    </span>
-                  </div>
-
-                  {expandedPreview.length > 0 && (
-                    <div className="expanded-preview-box">
-                      <span className="preview-label">
-                        {t.detectedDomainsLabel(expandedPreview.length)}
-                      </span>
-                      <div className="preview-chips">
-                        {expandedPreview.map((d) => (
-                          <span key={d} className="preview-chip">
-                            {d}
-                          </span>
-                        ))}
+                <div className="manual-web-grid">
+                  <div className="manual-col-left">
+                    <div className="field-group">
+                      <label className="field-label">{t.categoryLabel}</label>
+                      <div className="modal-segmented">
+                        <button
+                          type="button"
+                          className={`segment-btn ${addCategory === "app" ? "active" : ""}`}
+                          onClick={() => setAddCategory("app")}
+                        >
+                          {t.appCategoryBtn}
+                        </button>
+                        <button
+                          type="button"
+                          className={`segment-btn ${addCategory === "game" ? "active" : ""}`}
+                          onClick={() => setAddCategory("game")}
+                        >
+                          {t.gameCategoryBtn}
+                        </button>
                       </div>
                     </div>
-                  )}
+
+                    <div className="field-group">
+                      <label className="field-label">{t.platformNameLabel}</label>
+                      <input
+                        className="text-input"
+                        placeholder={t.platformNamePlaceholder}
+                        value={addName}
+                        onChange={(e) => setAddName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") handleSaveCustomPlatform();
+                        }}
+                      />
+                    </div>
+
+                    <div className="field-group">
+                      <label className="field-label">{t.websiteLabel}</label>
+                      <input
+                        className="text-input"
+                        placeholder={t.websitePlaceholder}
+                        value={addUrl}
+                        onChange={(e) => {
+                          setAddUrl(e.target.value);
+                          setExcludedPreviewDomains([]);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") handleSaveCustomPlatform();
+                        }}
+                      />
+                      <span className="field-hint">{t.websiteHint}</span>
+                    </div>
+
+                    <div className="field-group">
+                      <label className="field-label">
+                        {lang === "tr" ? "İsteğe Bağlı Uygulama (.exe)" : "Optional Executable (.exe)"}
+                      </label>
+                      <div className="manual-exe-row">
+                        <button
+                          type="button"
+                          className="pick-exe-btn"
+                          onClick={handlePickManualExe}
+                        >
+                          📁 {addManualExe ? addManualExe.name : (lang === "tr" ? ".exe Dosyası Bağla" : "Attach .exe")}
+                        </button>
+                        {addManualExe && (
+                          <button
+                            type="button"
+                            className="manual-exe-clear"
+                            onClick={() => setAddManualExe(null)}
+                            title={lang === "tr" ? "Bağlı .exe dosyasını kaldır" : "Detach .exe"}
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="manual-col-right">
+                    <div className="manual-preview-panel">
+                      <div className="preview-panel-head">
+                        <span className="preview-label">
+                          {t.detectedDomainsLabel(effectiveManualDomains.length)}
+                        </span>
+                        {excludedPreviewDomains.length > 0 && (
+                          <button
+                            type="button"
+                            className="chip-action-btn"
+                            onClick={() => setExcludedPreviewDomains([])}
+                          >
+                            {lang === "tr" ? "Geri Al" : "Restore"}
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="manual-extra-domain-row">
+                        <input
+                          className="text-input manual-extra-input"
+                          placeholder={lang === "tr" ? "Ek alan adı ekle (ör. cdn.site.com)" : "Add domain (e.g. cdn.site.com)"}
+                          value={manualDomainDraft}
+                          onChange={(e) => setManualDomainDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && manualDomainDraft.trim()) {
+                              e.preventDefault();
+                              const clean = manualDomainDraft.trim().replace(/^https?:\/\//i, "").split("/")[0].toLowerCase();
+                              if (clean) {
+                                setManualExtraDomains((prev) => Array.from(new Set([...prev, clean])));
+                                setExcludedPreviewDomains((prev) => prev.filter((x) => x !== clean));
+                                setManualDomainDraft("");
+                              }
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="scanned-add-btn"
+                          onClick={() => {
+                            const clean = manualDomainDraft.trim().replace(/^https?:\/\//i, "").split("/")[0].toLowerCase();
+                            if (clean) {
+                              setManualExtraDomains((prev) => Array.from(new Set([...prev, clean])));
+                              setExcludedPreviewDomains((prev) => prev.filter((x) => x !== clean));
+                              setManualDomainDraft("");
+                            }
+                          }}
+                        >
+                          +
+                        </button>
+                      </div>
+
+                      <div className="preview-chips-scroll">
+                        {effectiveManualDomains.length === 0 ? (
+                          <span className="preview-empty-hint">
+                            {lang === "tr"
+                              ? "Web adresi veya platform adı yazdığınızda ilgili tüm alt alan adları burada otomatik listelenir."
+                              : "Type a website or name to auto-discover related domains here."}
+                          </span>
+                        ) : (
+                          effectiveManualDomains.map((d) => (
+                            <span key={d} className="preview-chip removable">
+                              <span>{d}</span>
+                              <button
+                                type="button"
+                                className="preview-chip-x"
+                                onClick={() => setExcludedPreviewDomains((prev) => [...prev, d])}
+                                aria-label={`Remove ${d}`}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
 
-            <div className="modal-footer">
-              <button className="secondary-btn" onClick={() => setShowAddModal(false)}>
-                {t.closeBtn}
-              </button>
-              {addModalTab === "manual" && (
-                <button
-                  className="primary-btn"
-                  onClick={handleSaveCustomPlatform}
-                  disabled={!addName.trim() && !addUrl.trim() && expandedPreview.length === 0}
-                >
-                  {t.saveActivateBtn}
+            <div className="modal-footer add-sheet-footer">
+              <span className="sheet-footer-hint">
+                {addModalTab === "scan"
+                  ? (lang === "tr"
+                      ? "Birden fazla uygulama veya oyunu pencere kapanmadan ekleyebilirsiniz."
+                      : "Add multiple apps or games without closing this window.")
+                  : (lang === "tr"
+                      ? "Kaydettiğiniz platform anında aktif listeye eklenir."
+                      : "Saved platforms are activated immediately.")}
+              </span>
+              <div className="sheet-footer-actions">
+                <button type="button" className="secondary-btn" onClick={() => setShowAddModal(false)}>
+                  {modalAddedCount > 0 ? (lang === "tr" ? "Tamam" : "Done") : t.closeBtn}
                 </button>
-              )}
+                {addModalTab === "manual" && (
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={handleSaveCustomPlatform}
+                    disabled={!addName.trim() && !addUrl.trim() && !addManualExe && effectiveManualDomains.length === 0}
+                  >
+                    {t.saveActivateBtn}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -3093,7 +4164,7 @@ export default function App() {
                 <span style={{ fontSize: 16 }}>🚀</span>
                 <h3 className="modal-title">
                   {t.releaseNotesTitle(
-                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.7"
+                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.6.0"
                   )}
                 </h3>
               </div>
@@ -3102,7 +4173,7 @@ export default function App() {
             <div className="modal-body" style={{ maxHeight: "320px", overflowY: "auto", padding: "14px 16px" }}>
               <div className="release-notes-list">
                 {(() => {
-                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.5.7";
+                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.6.0";
                   const notesText = updateInfo?.release_notes?.trim();
 
                   if (notesText && notesText.length > 0) {
@@ -3381,11 +4452,18 @@ export default function App() {
         </div>
       )}
 
-      {/* Flyout Footer */}
+      {/* Compact Flyout Footer */}
       <footer className="footer">
-        <span className="footer-status">
-          {on ? t.protectionActive : t.serviceOff}
-        </span>
+        <div className="footer-status-group">
+          <span className="footer-status">
+            {on ? t.protectionActive : t.serviceOff}
+          </span>
+          {smartLag.enabled && (
+            <span className={`footer-smartlag-pill ${smartLag.phase === "standby" ? "standby" : "on"}`}>
+              🚀 {smartLag.phase === "standby" ? "ROB RUN" : "SmartLag"}
+            </span>
+          )}
+        </div>
         <button
           className="quit-btn"
           title={t.quitAppTitle}

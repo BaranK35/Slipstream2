@@ -1,6 +1,6 @@
 {
   "productName": "Slipstream",
-  "version": "0.5.7",
+  "version": "0.6.0",
   "identifier": "app.slipstream.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -11,8 +11,8 @@
       {
         "label": "main",
         "title": "Slipstream",
-        "width": 380,
-        "height": 620,
+        "width": 372,
+        "height": 585,
         "resizable": false,
         "decorations": false,
         "transparent": false,
@@ -28,6 +28,9 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Slipstream Network Labs",
+    "shortDescription": "Slipstream DPI Bypass & SmartLag Game Optimizer",
+    "copyright": "Copyright (c) 2026 Slipstream Network Labs. All rights reserved.",
     "targets": [
       "nsis"
     ],
