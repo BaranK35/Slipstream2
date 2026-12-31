@@ -272,7 +272,18 @@ impl RouteManager {
 }
 
 /// Computes the pure desired `RouteVia` for a prefix before Flow Pinning / hysteresis.
-fn compute_desired(prefix: Prefix24, input: &PrefixEvalInput) -> RouteVia {
+///
+/// Anti-stutter tunnel policy (`v0.7.0`):
+/// - For `SubnetRole::EuGame` (e.g. ROB RUN `178.107.10/11/12/15.0/24`):
+///   Whenever the WireGuard tunnel is healthy (`0%` loss, PMTU `1280` verified), prefer `Tunnel`
+///   whenever `tunnel <= direct + 3ms` (enter) or `tunnel <= direct + 8ms` (stay), OR when direct
+///   has `>= 5%` loss or high jitter (`>= 6ms`). Even when direct ping is within 0-3ms of tunnel
+///   (e.g. 53ms direct vs 50ms tunnel), routing EU battle servers through TR-VPS WireGuard
+///   eliminates consumer ISP NAT/QoS micro-stutter, activates the 16MB Micro-Burst Absorber +
+///   Priority De-Bloat, and enables full 100ms per-packet Blackbox telemetry.
+/// - For `SubnetRole::Relay` (`5.188.179.236`, etc.): stay conservative (`tunnel + 4 < direct` or
+///   direct loss >= 10%) since EU relays also carry HTTPS `sops` traffic.
+fn compute_desired(prefix: Prefix24, input: &PrefixEvalInput, current: RouteVia) -> RouteVia {
     if is_forbidden_prefix(prefix, input.role) {
         return RouteVia::Direct;
     }
@@ -286,7 +297,7 @@ fn compute_desired(prefix: Prefix24, input: &PrefixEvalInput) -> RouteVia {
                 RouteVia::Direct
             }
         }
-        SubnetRole::EuGame | SubnetRole::Relay => {
+        SubnetRole::EuGame => {
             if !input.tunnel_healthy || !input.pmtu_ok {
                 return RouteVia::Direct;
             }
@@ -296,9 +307,34 @@ fn compute_desired(prefix: Prefix24, input: &PrefixEvalInput) -> RouteVia {
             if tunnel.loss_pct != 0 {
                 return RouteVia::Direct;
             }
-            let clearly_faster = tunnel.median_ms.saturating_add(5) < direct.median_ms;
+            // Asymmetric anti-flap hysteresis band: enter tunnel at <= direct+3ms, stay up to direct+8ms
+            let max_overhead_ms: u32 = if current == RouteVia::Tunnel { 8 } else { 3 };
+            let tunnel_clean_or_faster =
+                tunnel.median_ms <= direct.median_ms.saturating_add(max_overhead_ms);
             let direct_lossy_rescue =
-                direct.loss_pct >= 20 && tunnel.median_ms <= direct.median_ms.saturating_add(3);
+                direct.loss_pct >= 5 && tunnel.median_ms <= direct.median_ms.saturating_add(15);
+            let direct_jittery_rescue = direct.jitter_ms >= 6.0
+                && tunnel.jitter_ms + 2.0 < direct.jitter_ms
+                && tunnel.median_ms <= direct.median_ms.saturating_add(8);
+            if tunnel_clean_or_faster || direct_lossy_rescue || direct_jittery_rescue {
+                RouteVia::Tunnel
+            } else {
+                RouteVia::Direct
+            }
+        }
+        SubnetRole::Relay => {
+            if !input.tunnel_healthy || !input.pmtu_ok {
+                return RouteVia::Direct;
+            }
+            let (Some(direct), Some(tunnel)) = (input.direct, input.tunnel) else {
+                return RouteVia::Direct;
+            };
+            if tunnel.loss_pct != 0 {
+                return RouteVia::Direct;
+            }
+            let clearly_faster = tunnel.median_ms.saturating_add(4) < direct.median_ms;
+            let direct_lossy_rescue =
+                direct.loss_pct >= 10 && tunnel.median_ms <= direct.median_ms.saturating_add(3);
             if clearly_faster || direct_lossy_rescue {
                 RouteVia::Tunnel
             } else {
@@ -310,7 +346,7 @@ fn compute_desired(prefix: Prefix24, input: &PrefixEvalInput) -> RouteVia {
 
 /// Applies Flow Pinning and startup vs steady-state 3-tick hysteresis.
 fn evaluate_prefix(state: &mut PrefixState, prefix: Prefix24, input: PrefixEvalInput) -> RouteVia {
-    let desired = compute_desired(prefix, &input);
+    let desired = compute_desired(prefix, &input, state.current);
 
     // Flow Pinning: NEVER flip an active prefix while a live socket/flow uses it.
     if input.pinned {
@@ -694,7 +730,7 @@ mod tests {
         assert_eq!(mgr.update_prefix(p, tunnel_wins), RouteVia::Tunnel);
 
         let direct_wins = PrefixEvalInput {
-            direct: Some(stats(58, 0)),
+            direct: Some(stats(48, 0)),
             tunnel: Some(stats(60, 0)),
             ..tunnel_wins
         };
@@ -704,7 +740,7 @@ mod tests {
         assert_eq!(mgr.update_prefix(p, direct_wins), RouteVia::Tunnel);
         assert_eq!(mgr.update_prefix(p, tunnel_wins), RouteVia::Tunnel);
 
-        // Now 3 consecutive ticks of direct winning flips to Direct on tick 3.
+        // Now 3 consecutive ticks of direct winning (>8ms faster) flips to Direct on tick 3.
         assert_eq!(mgr.update_prefix(p, direct_wins), RouteVia::Tunnel);
         assert_eq!(mgr.update_prefix(p, direct_wins), RouteVia::Tunnel);
         assert_eq!(mgr.update_prefix(p, direct_wins), RouteVia::Direct);
@@ -713,6 +749,32 @@ mod tests {
         assert_eq!(mgr.update_prefix(p, tunnel_wins), RouteVia::Direct);
         assert_eq!(mgr.update_prefix(p, tunnel_wins), RouteVia::Direct);
         assert_eq!(mgr.update_prefix(p, tunnel_wins), RouteVia::Tunnel);
+    }
+
+    #[test]
+    fn eu_game_protects_close_ping_battle_subnet_via_tunnel() {
+        // Real incident scenario: 178.107.15.0/24 had direct=53ms, tunnel=50ms (3ms gain).
+        // Must route via Tunnel so battle traffic gets 16MB burst absorber + clean WG path.
+        let mut mgr = RouteManager::new_dry_run(Path::new("."));
+        let p = Prefix24([178, 107, 15]);
+        let input = PrefixEvalInput {
+            role: SubnetRole::EuGame,
+            direct: Some(stats(53, 0)),
+            tunnel: Some(stats(50, 0)),
+            pmtu_ok: true,
+            pinned: false,
+            eu_lock: true,
+            tunnel_healthy: true,
+        };
+        assert_eq!(mgr.update_prefix(p, input), RouteVia::Tunnel);
+
+        // Equal ping or +2ms tunnel overhead stays protected on Tunnel without flapping.
+        let near_equal = PrefixEvalInput {
+            direct: Some(stats(50, 0)),
+            tunnel: Some(stats(52, 0)),
+            ..input
+        };
+        assert_eq!(mgr.update_prefix(p, near_equal), RouteVia::Tunnel);
     }
 
     #[test]

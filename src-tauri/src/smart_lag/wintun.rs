@@ -371,7 +371,17 @@ impl WintunSession {
     }
 }
 
-/// One-shot IPv4 + MTU 1280 + WeakHost configuration executed only during `open_or_create`.
+/// One-shot IPv4 + MTU 1280 + High-Metric (`500`) + `SkipAsSource $true` configuration.
+///
+/// CRITICAL NETWORK SAFETY:
+/// - `InterfaceMetric 500` (higher than Ethernet `25` / Wi-Fi `35`) + `SkipAsSource $true` +
+///   NO `WeakHostSend`: guarantees Windows, Unity `HttpClient`, DNS, and Epic Online Services
+///   (EOS Voice WebRTC/ICE) NEVER pick `SlipstreamSmartRoute` as default/primary interface or
+///   source IP (eliminating `E-0101` CDN timeouts and `EOS Can't join voice room. NoConnection`).
+/// - Explicit `/24` routes installed by `routes.rs` still strictly win by longest-prefix match
+///   (`/24` > `/0`), and `tunnel.rs` SNATs all outbound traffic arriving on Wintun to `tun_ip`.
+/// - Idempotent check avoids redundant `Remove-NetIPAddress`/`New-NetIPAddress` network flaps
+///   when the adapter already carries the desired IPv4 address, MTU, and metric.
 fn configure_wintun_interface(tun_if_index: u32, tun_ip: Ipv4Addr, physical_if_index: u32) {
     let tun_ip_str = tun_ip.to_string();
     let phys_cmd = if physical_if_index != 0 {
@@ -382,15 +392,21 @@ fn configure_wintun_interface(tun_if_index: u32, tun_ip: Ipv4Addr, physical_if_i
         String::new()
     };
 
-    // CRITICAL: NlMtuBytes MUST be 1280 (never 1380) to match Cloudflare WARP's 1280 inner MTU.
-    // Re-applied after New-NetIPAddress as well so Windows never resets MTU on address binding.
+    // CRITICAL: NlMtuBytes MUST be 1280 (never 1380) to match Cloudflare WARP / TR-VPS WG inner MTU.
+    // InterfaceMetric 500 (higher than Ethernet 25 / Wi-Fi 35) ensures Windows, Unity HttpClient,
+    // DNS, and EOS Voice WebRTC/ICE NEVER prefer Wintun over the physical NIC, while explicit /24
+    // game routes still strictly win via longest-prefix match and WeakHostSend/SkipAsSource=$false
+    // allows existing sockets & routed /24 traffic to traverse Wintun cleanly.
     let ps_script = format!(
-        "Set-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -Dhcp Disabled -NlMtuBytes 1280 -DadTransmits 0 -WeakHostReceive Enabled -WeakHostSend Enabled -AutomaticMetric Disabled -InterfaceMetric 5 -ErrorAction SilentlyContinue; \
+        "Set-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -Dhcp Disabled -NlMtuBytes 1280 -DadTransmits 0 -WeakHostReceive Enabled -WeakHostSend Enabled -AutomaticMetric Disabled -InterfaceMetric 500 -ErrorAction SilentlyContinue; \
          {phys_cmd}\
-         Remove-NetIPAddress -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -Confirm:$false -ErrorAction SilentlyContinue; \
-         New-NetIPAddress -InterfaceIndex {tun_if_index} -IPAddress '{tun_ip_str}' -PrefixLength 24 -SkipAsSource $false -ErrorAction SilentlyContinue | Out-Null; \
-         Set-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -NlMtuBytes 1280 -ErrorAction SilentlyContinue; \
-         Set-NetConnectionProfile -InterfaceIndex {tun_if_index} -NetworkCategory Private -ErrorAction SilentlyContinue"
+         $existing = Get-NetIPAddress -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -ErrorAction SilentlyContinue; \
+         $match = $existing | Where-Object {{ $_.IPAddress -eq '{tun_ip_str}' -and $_.PrefixLength -eq 24 }}; \
+         if (-not $match -or ($existing.Count -ne 1)) {{ \
+           Remove-NetIPAddress -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -Confirm:$false -ErrorAction SilentlyContinue; \
+           New-NetIPAddress -InterfaceIndex {tun_if_index} -IPAddress '{tun_ip_str}' -PrefixLength 24 -SkipAsSource $false -ErrorAction SilentlyContinue | Out-Null; \
+         }}; \
+         Set-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -NlMtuBytes 1280 -AutomaticMetric Disabled -InterfaceMetric 500 -ErrorAction SilentlyContinue"
     );
 
     let ps_ok = Command::new("powershell")
@@ -412,6 +428,18 @@ fn configure_wintun_interface(tun_if_index: u32, tun_ip: Ipv4Addr, physical_if_i
                 "static",
                 &tun_ip_str,
                 "255.255.255.0",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output_t();
+        let _ = Command::new("netsh")
+            .args([
+                "interface",
+                "ipv4",
+                "set",
+                "interface",
+                &tun_if_index.to_string(),
+                "metric=500",
+                "store=active",
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output_t();

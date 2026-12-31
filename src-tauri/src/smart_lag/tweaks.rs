@@ -51,16 +51,22 @@ pub fn apply_once(data_dir: &Path) {
     set_kernel_timer_resolution(true);
 
     let snap_path = data_dir.join(TWEAKS_SNAPSHOT_FILE);
+    let current_uro = query_uro_enabled();
     if !snap_path.exists() {
-        let uro_was_enabled = query_uro_enabled();
-        let snap = TweaksSnapshot { uro_was_enabled };
+        let snap = TweaksSnapshot {
+            uro_was_enabled: current_uro,
+        };
         if let Ok(json) = serde_json::to_string_pretty(&snap) {
             let _ = fs::create_dir_all(data_dir);
             let _ = fs::write(&snap_path, json);
         }
     }
 
-    set_uro_state(false);
+    // Only invoke netsh UDP URO write if URO is actually enabled; avoids redundant
+    // Windows UDP stack resets when activating on game launch (`robrun_only` mode).
+    if current_uro == Some(true) {
+        set_uro_state(false);
+    }
 
     // Clean leftover v1 backup marker without performing any NIC/AFD/QoS/MMCSS churn.
     let legacy_path = data_dir.join(LEGACY_V1_BACKUP_FILE);

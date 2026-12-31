@@ -41,6 +41,7 @@ pub struct EngineStats {
     pub packets_bypassed: AtomicU64,
     pub bytes_processed: AtomicU64,
     pub errors: AtomicU64,
+    pub send_errors: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -50,6 +51,7 @@ pub struct EngineStatsSnapshot {
     pub packets_bypassed: u64,
     pub bytes_processed: u64,
     pub errors: u64,
+    pub send_errors: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -67,18 +69,46 @@ pub struct NativeEngineConfig {
     pub dynamic_domains: Arc<RwLock<HashSet<String>>>,
 }
 
-/// Protected unblocked domains (Steam, Akamai CDN, Turkish e-Gov, local networks)
-/// that must NEVER be desynced by wildcard browser/app rules unless explicitly added
-/// to the user's hostlist — prevents white screens / broken CSS on Steam and Akamai.
+/// Protected unblocked domains (Steam, ROB RUN / Kefir, game CDNs, Epic Online Services / EAC,
+/// major anti-cheat game platforms, Akamai CDN, Turkish e-Gov, local networks) that must NEVER
+/// be desynced by wildcard browser/app rules — prevents broken CSS/white screens on Steam,
+/// `E-0101` config timeouts on ROB RUN, and `NoConnection` on EOS voice/anti-cheat heartbeats.
 pub fn is_protected_unblocked_domain(host: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     const PROTECTED: &[&str] = &[
+        // Steam & Valve
         "steampowered.com",
         "steamcommunity.com",
         "steamstatic.com",
         "steamcontent.com",
         "steamserver.net",
         "steamgames.com",
+        // ROB RUN / Kefir & game CDNs
+        "kefir.games",
+        "kefirgames.com",
+        "cachefly.net",
+        "digitaloceanspaces.com",
+        "gcore.com",
+        "gcorelabs.com",
+        "edgecenter.ru",
+        "edgecdn.ru",
+        // Epic Online Services & Anti-Cheat (EAC / BattlEye / Riot / Blizzard / EA / Ubisoft)
+        "epicgames.com",
+        "epicgames.dev",
+        "epicgames.net",
+        "unrealengine.com",
+        "easyanticheat.net",
+        "eac-cdn.com",
+        "battleye.com",
+        "riotgames.com",
+        "riotcdn.net",
+        "pvp.net",
+        "battle.net",
+        "blizzard.com",
+        "ea.com",
+        "ubisoft.com",
+        "faceit.com",
+        // Core CDNs, Turkish e-Gov & local networks
         "akamaihd.net",
         "akamaized.net",
         "akamai.net",
@@ -92,6 +122,34 @@ pub fn is_protected_unblocked_domain(host: &str) -> bool {
     PROTECTED
         .iter()
         .any(|&p| h == p || h.ends_with(&format!(".{p}")))
+}
+
+/// Protected online game & anti-cheat executables that are NOT DPI-blocked and must NEVER
+/// receive wildcard custom-EXE TLS desync (prevents game CDN `E-0101` timeouts and EAC/RTC drops).
+pub fn is_protected_game_exe(exe_name: &str) -> bool {
+    let clean = std::path::Path::new(exe_name.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe_name.trim())
+        .to_ascii_lowercase();
+    const PROTECTED_EXES: &[&str] = &[
+        "rob run.exe",
+        "robrun.exe",
+        "rob-run.exe",
+        "easyanticheat_eos.exe",
+        "easyanticheat.exe",
+        "cs2.exe",
+        "valorant.exe",
+        "valorant-win64-shipping.exe",
+        "rocketleague.exe",
+        "r5apex.exe",
+        "fortniteclient-win64-shipping.exe",
+        "bf2042.exe",
+        "cod.exe",
+        "steam.exe",
+        "steamwebhelper.exe",
+    ];
+    PROTECTED_EXES.contains(&clean.as_str())
 }
 
 pub struct NativeWorkerHandle {
@@ -120,6 +178,7 @@ impl NativeWorkerHandle {
             packets_bypassed: self.stats.packets_bypassed.load(Ordering::Relaxed),
             bytes_processed: self.stats.bytes_processed.load(Ordering::Relaxed),
             errors: self.stats.errors.load(Ordering::Relaxed),
+            send_errors: self.stats.send_errors.load(Ordering::Relaxed),
         }
     }
 
@@ -215,7 +274,31 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
 
             let mut panic_count: u32 = 0;
             let mut consecutive_errors: u32 = 0;
+            let mut cached_wintun_idx: u32 = crate::smart_lag::wintun::WintunSession::find_existing_if_index().unwrap_or(0);
+            let mut last_wintun_check = std::time::Instant::now();
             crate::diag::info("engine", &format!("Yerel DPI motoru döngüsü başladı (hostlist={}, exe={})", matcher.len(), config.custom_exes.len()));
+
+            // Helper closure: never silently drop a bypassed packet if WinDivertSend fails
+            // (e.g. due to NIC checksum offload flags); retry once after recalculating checksums.
+            let reinject_safe = |handle: &WinDivertHandle,
+                                 pkt: &[u8],
+                                 a: &WinDivertAddress,
+                                 stats: &EngineStats| {
+                if let Err(code) = handle.send(pkt, a) {
+                    let mut retry_buf = pkt.to_vec();
+                    let mut retry_addr = *a;
+                    handle.calc_checksums(&mut retry_buf, &mut retry_addr, 0);
+                    if let Err(code2) = handle.send(&retry_buf, &retry_addr) {
+                        let n = stats.send_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n <= 5 || n % 100 == 0 {
+                            crate::diag::warn(
+                                "engine",
+                                &format!("WinDivert paket yeniden enjeksiyonu başarısız (err={code}, retry={code2}, toplam={n})"),
+                            );
+                        }
+                    }
+                }
+            };
 
             // Supervised receive loop: a panic while handling one packet must never kill the engine.
             loop {
@@ -228,8 +311,18 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                         thread_stats.bytes_processed.fetch_add(len as u64, Ordering::Relaxed);
 
                         let raw = &packet_buf[..len];
+                        // Never touch packets traversing SmartLag's Wintun interface
+                        if last_wintun_check.elapsed() >= Duration::from_secs(5) {
+                            cached_wintun_idx = crate::smart_lag::wintun::WintunSession::find_existing_if_index().unwrap_or(0);
+                            last_wintun_check = std::time::Instant::now();
+                        }
+                        if cached_wintun_idx != 0 && addr.if_idx() == cached_wintun_idx {
+                            reinject_safe(&thread_handle, raw, &addr, &thread_stats);
+                            thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         if len < 20 {
-                            let _ = thread_handle.send(raw, &addr);
+                            reinject_safe(&thread_handle, raw, &addr, &thread_stats);
                             thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
@@ -238,7 +331,7 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                         let (proto, ihl, total_len) = if version == 4 {
                             let ihl = ((raw[0] & 0x0f) * 4) as usize;
                             if len < ihl {
-                                let _ = thread_handle.send(raw, &addr);
+                                reinject_safe(&thread_handle, raw, &addr, &thread_stats);
                                 thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
@@ -247,7 +340,7 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                             (proto, ihl, total_len)
                         } else if version == 6 {
                             if len < 40 {
-                                let _ = thread_handle.send(raw, &addr);
+                                reinject_safe(&thread_handle, raw, &addr, &thread_stats);
                                 thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
@@ -255,14 +348,14 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                             let payload_len = u16::from_be_bytes([raw[4], raw[5]]) as usize;
                             (proto, 40, 40 + payload_len)
                         } else {
-                            let _ = thread_handle.send(raw, &addr);
+                            reinject_safe(&thread_handle, raw, &addr, &thread_stats);
                             thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
 
                         // Non-TCP protocols: pass through untouched in nanoseconds
                         if proto != 6 {
-                            let _ = thread_handle.send(raw, &addr);
+                            reinject_safe(&thread_handle, raw, &addr, &thread_stats);
                             thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
@@ -270,7 +363,7 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                         // === FAST PATH: TCP Traffic (Protocol 6) ===
                         if proto == 6 {
                             if len < ihl + 20 {
-                                let _ = thread_handle.send(raw, &addr);
+                                reinject_safe(&thread_handle, raw, &addr, &thread_stats);
                                 thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
@@ -284,7 +377,7 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                             // Pure TCP ACKs, SYN, FIN, RST, Window probes: zero payload.
                             // 90% of all TCP traffic has zero payload. Re-inject in 5ns without heap allocations!
                             if payload_len == 0 {
-                                let _ = thread_handle.send(raw, &addr);
+                                reinject_safe(&thread_handle, raw, &addr, &thread_stats);
                                 thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
@@ -295,7 +388,7 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
 
                             // Fast bypass for non-target ports
                             if dst_port != 80 && dst_port != 443 {
-                                let _ = thread_handle.send(raw, &addr);
+                                reinject_safe(&thread_handle, raw, &addr, &thread_stats);
                                 thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
@@ -308,7 +401,7 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                                     || payload[1] != 0x03
                                     || payload[5] != 0x01)
                             {
-                                let _ = thread_handle.send(raw, &addr);
+                                reinject_safe(&thread_handle, raw, &addr, &thread_stats);
                                 thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
@@ -322,7 +415,7 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                                     || payload.starts_with(b"PUT ")
                                     || payload.starts_with(b"OPTIONS "))
                             {
-                                let _ = thread_handle.send(raw, &addr);
+                                reinject_safe(&thread_handle, raw, &addr, &thread_stats);
                                 thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
@@ -440,14 +533,14 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                                 }
                             }
 
-                            // Candidate packet not matched or desync empty: reinject untouched
-                            let _ = thread_handle.send(raw, &addr);
+                            // Candidate packet not matched or desync empty: reinject untouched safely
+                            reinject_safe(&thread_handle, raw, &addr, &thread_stats);
                             thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
 
-                        // Other protocols: reinject untouched
-                        let _ = thread_handle.send(raw, &addr);
+                        // Other protocols: reinject untouched safely
+                        reinject_safe(&thread_handle, raw, &addr, &thread_stats);
                         thread_stats.packets_bypassed.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(code) => {
@@ -519,9 +612,24 @@ mod tests {
         assert!(is_protected_unblocked_domain("shared.fastly.steamstatic.com"));
         assert!(is_protected_unblocked_domain("cdn.akamaihd.net"));
         assert!(is_protected_unblocked_domain("www.turkiye.gov.tr"));
+        assert!(is_protected_unblocked_domain("edgecenter-cdn-game-public.rob-run.kefir.games"));
+        assert!(is_protected_unblocked_domain("rob-run-game-public.cachefly.net"));
+        assert!(is_protected_unblocked_domain("rob-run-game-public.ams3.cdn.digitaloceanspaces.com"));
+        assert!(is_protected_unblocked_domain("api.epicgames.dev"));
+        assert!(is_protected_unblocked_domain("modules-cdn.eac-prod.on.epicgames.com"));
         assert!(!is_protected_unblocked_domain("example.com"));
         assert!(!is_protected_unblocked_domain("store1.example.com"));
         assert!(!is_protected_unblocked_domain("discord.com"));
+    }
+
+    #[test]
+    fn test_protected_game_exes_never_wildcard_desynced() {
+        assert!(is_protected_game_exe("ROB RUN.exe"));
+        assert!(is_protected_game_exe(r"C:\Games\ROB RUN\ROB RUN.exe"));
+        assert!(is_protected_game_exe("EasyAntiCheat_EOS.exe"));
+        assert!(is_protected_game_exe("cs2.exe"));
+        assert!(!is_protected_game_exe("Discord.exe"));
+        assert!(!is_protected_game_exe("RobloxPlayerBeta.exe"));
     }
 }
 

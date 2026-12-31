@@ -13,11 +13,13 @@
 //!   current status immediately via `try_lock()`.
 
 pub mod blackbox;
+pub mod etw_net;
 pub mod fleet;
 pub mod gamewatch;
 pub mod packet;
 pub mod probe;
 pub mod routes;
+pub mod sys_telemetry;
 pub mod tunnel;
 pub mod tweaks;
 pub mod wintun;
@@ -1133,6 +1135,7 @@ fn start_active_inner(
     let bb_recorder = BlackboxRecorder::start(
         data_dir.to_path_buf(),
         physical_ip,
+        physical_if_index,
         Arc::clone(&dp_arc),
         initial_target,
     );
@@ -1208,16 +1211,17 @@ fn sync_blackbox_from_runtime(
     };
     let bb_g = rt.blackbox.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref bb) = *bb_g {
-        bb.sync_runtime_context(
+        bb.update_context(
             gw_snap.detected_game.clone(),
+            gw_snap.active_game_pids.clone(),
             gw_snap.current_region.clone(),
             target_ip,
-            status.active_endpoint.clone(),
             status.active_provider.clone(),
+            status.active_endpoint.clone(),
             standby_txt,
             status.routes.clone(),
-            gw_snap.anomalies.clone(),
             gw_snap.recent_network_lines.clone(),
+            gw_snap.anomalies.clone(),
         );
     }
 }
@@ -1652,15 +1656,16 @@ pub fn capture_blackbox_now(data_dir: &Path, note: Option<String>) -> Result<Sma
         }
     }
 
-    // Fallback when SmartLag tunnel is currently OFF: spin a temporary snapshot capture
-    let (phys_ip, _) = probe::detect_physical_egress().unwrap_or((Ipv4Addr::new(0, 0, 0, 0), 0));
+    // Fallback when SmartLag tunnel is currently OFF: spin a temporary 6-layer snapshot capture
+    let (phys_ip, phys_if) = probe::detect_physical_egress().unwrap_or((Ipv4Addr::new(0, 0, 0, 0), 0));
     let mut temp_bb = BlackboxRecorder::start(
         data_dir.to_path_buf(),
         phys_ip,
+        phys_if,
         Arc::new(RwLock::new(None)),
         PRIMARY_EU_PROBE,
     );
-    thread::sleep(Duration::from_millis(250));
+    thread::sleep(Duration::from_millis(600));
     let view = temp_bb.capture_manual_blocking(note)?;
     temp_bb.stop();
 
@@ -2071,24 +2076,54 @@ mod tests {
     #[ignore]
     fn test_live_l6_blackbox_dual_upload_and_trvps_backbone() {
         let (guard, eng_dir) = LiveTestGuard::new("l6");
-        let st = start(&guard.data_dir, &eng_dir, true, false).expect("SmartLag v2.1 start");
+        let st = start(&guard.data_dir, &eng_dir, true, false).expect("SmartLag v3.0 start");
         println!(
             "[L6] Started: provider={} ep={} standby={:?} ingress={:?}ms smart_ping={:?}ms",
             st.active_provider, st.active_endpoint, st.standby_provider, st.pop_ingress_ms, st.smart_ping_ms
         );
         assert_eq!(st.mode, "smart-backbone");
 
-        // Send 10 real OS pings through tunnel so 100ms Blackbox buckets record live TX/RX packets
+        // Verify ALL 4 EU-0 game /24s (including 178.107.15.0/24!) are protected via tunnel
+        let tun_eu = st
+            .routes
+            .iter()
+            .filter(|r| r.role == "eu-game" && r.via == "tunnel")
+            .count();
+        println!("[L6] EU-game subnets on tunnel: {tun_eu}");
+        assert!(tun_eu >= 4, "All 4 EU-0 game /24 subnets must route via tunnel, got {tun_eu}");
+
+        // Verify ALL 4 ROB RUN config CDNs return HTTP 200 OK while Wintun (Metric 500) is active
+        // (regression test for E-0101 LoadingFailedConfigError Request timeout)
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("reqwest client");
+        for url in [
+            "https://edgecenter-cdn-game-public.rob-run.kefir.games/prod/config.json",
+            "https://rob-run-game-public.cachefly.net/prod/config.json",
+            "https://gcore-cdn-game-public.rob-run.kefir.games/prod/config.json",
+            "https://rob-run-game-public.ams3.cdn.digitaloceanspaces.com/prod/config.json",
+        ] {
+            let resp = http.head(url).send().expect("ROB RUN CDN must be reachable");
+            println!("[L6] CDN {url} -> {}", resp.status());
+            assert!(
+                resp.status().is_success(),
+                "ROB RUN CDN failed while Wintun active: {url} -> {}",
+                resp.status()
+            );
+        }
+
+        // Wait briefly for Kernel ETW first flush + 5-point probes + send 10 real OS pings through tunnel
         let target = Ipv4Addr::new(178, 107, 12, 77);
-        for _ in 0..10 {
+        for _ in 0..12 {
             let (s, _) = os_icmp_echo(target, 64, false, 1000);
             assert_eq!(s, 0);
-            thread::sleep(Duration::from_millis(110));
+            thread::sleep(Duration::from_millis(160));
         }
 
         let after_cap = capture_blackbox_now(
             &guard.data_dir,
-            Some("Canlı L6 doğrulama testi (100ms Kara Kutu + TR-VPS + Discord)".into()),
+            Some("Canlı L6 v3.0 doğrulama testi (6-Katmanlı Çekirdek ETW + Modem + İSS + TR-VPS Cross-Probe)".into()),
         )
         .expect("capture_blackbox_now must succeed");
 
@@ -2101,10 +2136,12 @@ mod tests {
         );
         assert!(after_cap.blackbox.incidents_captured >= 1);
         assert!(after_cap.blackbox.trvps_synced, "TR-VPS upload must succeed");
-        assert_eq!(
-            after_cap.blackbox.last_root_cause_code.as_deref(),
-            Some("NOMINAL_FLOW_SNAPSHOT")
-        );
-        assert!(guard.data_dir.join("blackbox").join("latest-incident.txt").exists());
+        let txt_path = guard.data_dir.join("blackbox").join("latest-incident.txt");
+        assert!(txt_path.exists());
+        let txt = std::fs::read_to_string(&txt_path).expect("read incident txt");
+        assert!(txt.contains("ETW=AKTIF"), "Kernel ETW must be active in Blackbox v3.0 report");
+        assert!(txt.contains("modem_gw"), "Modem gateway section must be present");
+        assert!(txt.contains("iss_ilk_hop"), "ISP first hop section must be present");
+        assert!(txt.contains("SLIPSTREAM DPI / DNS"), "Slipstream forensic section must be present");
     }
 }

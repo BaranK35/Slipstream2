@@ -124,7 +124,14 @@ pub fn generate_pac_script(hostlist: &[String], port: u16) -> String {
     let mut domains: Vec<String> = hostlist
         .iter()
         .map(|d| d.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase())
-        .filter(|d| !d.is_empty() && d.contains('.') && !d.contains('\'') && !d.contains('\\') && !d.contains('"'))
+        .filter(|d| {
+            !d.is_empty()
+                && d.contains('.')
+                && !d.contains('\'')
+                && !d.contains('\\')
+                && !d.contains('"')
+                && !is_protected_unblocked_domain(d)
+        })
         .collect();
     domains.sort();
     domains.dedup();

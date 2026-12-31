@@ -1030,6 +1030,7 @@ pub fn collect_active_custom_exes(cfg: &Config) -> Vec<String> {
                 let clean = n.trim().to_string();
                 if !clean.is_empty()
                     && !crate::apps::is_browser(&clean, &clean)
+                    && !crate::native_engine::is_protected_game_exe(&clean)
                     && !exes.iter().any(|x: &String| x.eq_ignore_ascii_case(&clean))
                 {
                     exes.push(clean);

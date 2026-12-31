@@ -4,6 +4,18 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.7.0": {
+    tr: [
+      "E-0101 / EOS Ses & Oyun CDN Koruması: SmartLag Wintun adaptör önceliği yüksek metrik (500) ve sıçramasız yapılandırmayla yenilendi; artık Windows, Unity HttpClient ve Epic Online Services (EOS ses odası) hiçbir zaman sanal arayüzü tercih etmiyor. Ayrıca ROB RUN, Kefir, CacheFly, GCore, DigitalOcean ve EOS alan adları ile çevrimiçi oyun süreçleri DPI desync'e karşı kesin korumaya alındı ve WinDivert yeniden enjeksiyon hata kurtarması eklendi.",
+      "Tüm EU Oyun Sunucularında Tam Takılma Kalkanı: Daha önce doğrudan hat ile 0-3ms fark olan aktif savaş sunucularını (ör. 178.107.15.0/24) dışarıda bırakan dar eşik düzeltildi; artık tüm sağlıklı EU-0 oyun alt ağları TR-VPS özel WireGuard + 16MB Mikro-Burst Emici koruması altına girer.",
+      "6 Katmanlı Çekirdek Kara Kutu v3.0 (Kernel ETW + Modem + İSS + TR-VPS Çapraz Doğrulama): Sürücüsüz ve %100 anti-cheat güvenli Microsoft-Windows-Kernel-Network ETW ile hem tünel hem doğrudan oyun paketleri izlenir; ev modemi (192.168.x.1), İSS ilk atlama (TTL 2-5), ağ kartı hız/kayıp sayaçları, arka plan bant genişliği/CPU tüketicileri, Slipstream DPI/DNS durumu ve TR-VPS sunucu tarafı çapraz ping doğrulaması tek raporda otomatik gönderilir."
+    ],
+    en: [
+      "E-0101 / EOS Voice & Game CDN Hardening: Reconfigured SmartLag Wintun adapter to high metric (500) with idempotent no-flap binding so Windows, Unity HttpClient, and EOS WebRTC voice never prefer the virtual adapter. Added hard DPI protection for ROB RUN, Kefir, game CDNs, EOS/EAC domains, and online game executables, plus WinDivert reinjection error recovery.",
+      "Full EU Battle-Subnet Protection: Fixed the overly strict tunnel ping threshold that left close-ping EU battle subnets (e.g. 178.107.15.0/24) unprotected on Direct ISP; all healthy EU-0 game subnets now benefit from TR-VPS WireGuard peering and the 16MB Micro-Burst Shock Absorber.",
+      "6-Layer Kernel Blackbox v3.0 (Kernel ETW + Modem + ISP + TR-VPS Cross-Probe): Zero-driver, anti-cheat-safe Windows Kernel Network ETW captures both tunnel and direct game flows alongside Modem Gateway RTT, First Public ISP Hop, NIC hardware counters, top CPU/bandwidth hogs, Slipstream DPI/DNS state, and automatic TR-VPS server-side cross-ping verification."
+    ]
+  },
   "0.6.0": {
     tr: [
       "Akıllı Oyun & Ping Kalkanı (SmartLag — Ayarlar > Gelişmiş & Performans): Varsayılan kapalı gelen, anti-cheat güvenli (EAC, Vanguard, BattlEye, VAC ile sıfır ban riski), çift omurgalı (TR-VPS Özel + Cloudflare İstanbul) ping düşürücü, 16MB mikro-burst takılma emici ve 'Sadece ROB RUN'da Çalış' / 'Sadece EU Sunucu' modları eklendi.",

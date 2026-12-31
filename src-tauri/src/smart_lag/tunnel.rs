@@ -38,7 +38,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     os::windows::ffi::OsStrExt,
     sync::{
-        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
         Arc, Condvar, Mutex, OnceLock, RwLock,
     },
     thread::{self, JoinHandle},
@@ -170,6 +170,8 @@ pub struct DataPlaneMicroTelemetry {
     pub last_tx_ms: u64,
     pub last_rx_ms: u64,
     pub peak_burst_queue_bytes: u64,
+    pub peak_rx_iat_ms: u32,
+    pub rx_jitter_ms: u16,
     pub auto_failovers: u64,
 }
 
@@ -582,6 +584,10 @@ pub struct TunnelDataPlane {
     rx_game_bytes: Arc<AtomicU64>,
     last_tx_elapsed_ms: Arc<AtomicU64>,
     last_rx_elapsed_ms: Arc<AtomicU64>,
+    prev_rx_us: Arc<AtomicU64>,
+    prev_rx_iat_us: Arc<AtomicU64>,
+    rx_jitter_us_x16: Arc<AtomicU64>,
+    peak_rx_iat_ms: Arc<AtomicU32>,
     peak_burst_queue_bytes: Arc<AtomicU64>,
     auto_failovers: Arc<AtomicU64>,
     tx_thread: Option<JoinHandle<()>>,
@@ -620,6 +626,10 @@ impl TunnelDataPlane {
         let rx_game_bytes = Arc::new(AtomicU64::new(0));
         let last_tx_elapsed_ms = Arc::new(AtomicU64::new(0));
         let last_rx_elapsed_ms = Arc::new(AtomicU64::new(0));
+        let prev_rx_us = Arc::new(AtomicU64::new(0));
+        let prev_rx_iat_us = Arc::new(AtomicU64::new(0));
+        let rx_jitter_us_x16 = Arc::new(AtomicU64::new(0));
+        let peak_rx_iat_ms = Arc::new(AtomicU32::new(0));
         let peak_burst_queue_bytes = Arc::new(AtomicU64::new(0));
         let auto_failovers = Arc::new(AtomicU64::new(0));
         let burst_absorber = Arc::new(InboundBurstAbsorber::new(
@@ -889,6 +899,10 @@ impl TunnelDataPlane {
             rx_game_bytes,
             last_tx_elapsed_ms,
             last_rx_elapsed_ms,
+            prev_rx_us,
+            prev_rx_iat_us,
+            rx_jitter_us_x16,
+            peak_rx_iat_ms,
             peak_burst_queue_bytes,
             auto_failovers,
             tx_thread: Some(tx_thread),
@@ -945,6 +959,10 @@ impl TunnelDataPlane {
         let rx_gp = Arc::clone(&self.rx_game_packets);
         let rx_gb = Arc::clone(&self.rx_game_bytes);
         let rx_last_el = Arc::clone(&self.last_rx_elapsed_ms);
+        let rx_prev_us = Arc::clone(&self.prev_rx_us);
+        let rx_prev_iat = Arc::clone(&self.prev_rx_iat_us);
+        let rx_jit16 = Arc::clone(&self.rx_jitter_us_x16);
+        let rx_peak_iat = Arc::clone(&self.peak_rx_iat_ms);
         let started_at = self.started_at;
 
         if let Ok(jh) = thread::Builder::new()
@@ -1025,6 +1043,24 @@ impl TunnelDataPlane {
                                     rx_gp.fetch_add(1, Ordering::Relaxed);
                                     rx_gb.fetch_add(rx_pkt.len() as u64, Ordering::Relaxed);
                                     rx_last_el.store(rx_now_ms, Ordering::Relaxed);
+                                    let rx_now_us = started_at.elapsed().as_micros() as u64;
+                                    let prev_u = rx_prev_us.swap(rx_now_us, Ordering::Relaxed);
+                                    if prev_u > 0 && rx_now_us > prev_u {
+                                        let iat_us = rx_now_us - prev_u;
+                                        if iat_us < 5_000_000 {
+                                            let iat_ms = (iat_us / 1_000).min(u32::MAX as u64) as u32;
+                                            rx_peak_iat.fetch_max(iat_ms, Ordering::Relaxed);
+                                            let pi = rx_prev_iat.swap(iat_us, Ordering::Relaxed);
+                                            if pi > 0 {
+                                                let diff = iat_us.abs_diff(pi);
+                                                let cur = rx_jit16.load(Ordering::Relaxed);
+                                                let next = cur.saturating_sub(cur / 16).saturating_add(diff);
+                                                rx_jit16.store(next, Ordering::Relaxed);
+                                            }
+                                        } else {
+                                            rx_prev_iat.store(0, Ordering::Relaxed);
+                                        }
+                                    }
                                     rx_absorber.deliver_or_absorb(&rx_pkt);
                                 }
                                 break;
@@ -1217,9 +1253,11 @@ impl TunnelDataPlane {
             .and_then(|g| g.as_ref().map(|s| (s.provider, s.endpoint)))
     }
 
-    /// Snapshots 100ms data-plane counters in O(1) with zero locks and resets peak burst bytes.
+    /// Snapshots 100ms data-plane counters in O(1) with zero locks and resets per-bucket peaks.
     pub fn take_micro_telemetry(&self) -> DataPlaneMicroTelemetry {
         let _ = self.tun_ip;
+        let jit_ms = ((self.rx_jitter_us_x16.load(Ordering::Relaxed) / 16) / 1_000)
+            .min(u16::MAX as u64) as u16;
         DataPlaneMicroTelemetry {
             elapsed_ms: self.elapsed_ms(),
             tx_packets: self.tx_game_packets.load(Ordering::Relaxed),
@@ -1229,6 +1267,8 @@ impl TunnelDataPlane {
             last_tx_ms: self.last_tx_elapsed_ms.load(Ordering::Relaxed),
             last_rx_ms: self.last_rx_elapsed_ms.load(Ordering::Relaxed),
             peak_burst_queue_bytes: self.peak_burst_queue_bytes.swap(0, Ordering::Relaxed),
+            peak_rx_iat_ms: self.peak_rx_iat_ms.swap(0, Ordering::Relaxed),
+            rx_jitter_ms: jit_ms,
             auto_failovers: self.auto_failovers.load(Ordering::Relaxed),
         }
     }

@@ -49,7 +49,7 @@ const MONITORED_GAME_EXES: &[(&str, &str)] = &[
 
 /// Fast passive read-only check for whether ROB RUN (or its EAC launcher) is currently running.
 pub fn is_robrun_process_running() -> bool {
-    let (_, is_robrun, _) = detect_running_games();
+    let (_, is_robrun, _, _) = detect_running_games();
     is_robrun
 }
 
@@ -72,6 +72,7 @@ pub struct GameLogAnomaly {
 pub struct GameWatchSnapshot {
     pub detected_game: Option<String>,
     pub is_robrun: bool,
+    pub active_game_pids: Vec<u32>,
     pub current_region: Option<String>,
     pub proxy_preferred_detected: bool,
     pub active_peers: Vec<ActivePeer>,
@@ -127,7 +128,7 @@ impl GameWatcher {
     /// Polls running game processes, Win32 `GetExtendedUdpTable` for `ROB RUN.exe`,
     /// and incrementally tails `Player.log` to produce the current snapshot.
     pub fn poll(&mut self) -> GameWatchSnapshot {
-        let (detected_game, is_robrun, robrun_pids) = detect_running_games();
+        let (detected_game, is_robrun, robrun_pids, all_game_pids) = detect_running_games();
         self.robrun_udp_sockets = if robrun_pids.is_empty() {
             0
         } else {
@@ -153,7 +154,7 @@ impl GameWatcher {
             self.tail_player_log();
         }
 
-        self.build_snapshot(detected_game, is_robrun)
+        self.build_snapshot(detected_game, is_robrun, all_game_pids)
     }
 
     /// Returns the last observed count of IPv4 UDP sockets owned by `ROB RUN.exe`.
@@ -176,14 +177,20 @@ impl GameWatcher {
         } else {
             None
         };
-        self.build_snapshot(detected_game, robrun_running)
+        self.build_snapshot(detected_game, robrun_running, Vec::new())
     }
 
-    fn build_snapshot(&mut self, detected_game: Option<String>, is_robrun: bool) -> GameWatchSnapshot {
+    fn build_snapshot(
+        &mut self,
+        detected_game: Option<String>,
+        is_robrun: bool,
+        active_game_pids: Vec<u32>,
+    ) -> GameWatchSnapshot {
         let anomalies = std::mem::take(&mut self.pending_anomalies);
         GameWatchSnapshot {
             detected_game,
             is_robrun,
+            active_game_pids,
             current_region: self.current_region.clone(),
             proxy_preferred_detected: self.proxy_preferred_detected,
             active_peers: self.active_peers.values().cloned().collect(),
@@ -286,8 +293,18 @@ impl GameWatcher {
         }
 
         // Real-time ROB RUN engine/network anomaly extraction for Blackbox Flight Recorder
-        if trimmed.contains("ErrorHostPacket") || trimmed.contains("errorCode=10055") || trimmed.contains("10055") && trimmed.contains("[Network]") {
+        if trimmed.contains("ErrorHostPacket")
+            || trimmed.contains("errorCode=10055")
+            || (trimmed.contains("10055") && trimmed.contains("[Network]"))
+        {
             self.record_anomaly("enet_buffer_overflow_10055", trimmed);
+        } else if trimmed.contains("LoadingFailedConfigError")
+            || trimmed.contains("ConfigLoadingFailed")
+            || trimmed.contains("E-0101")
+        {
+            self.record_anomaly("robrun_config_load_e0101", trimmed);
+        } else if trimmed.contains("Can't join voice room") || trimmed.contains("ProxyAddressesRefreshUpdater Refresh failed") {
+            self.record_anomaly("robrun_eos_or_proxy_refresh_fail", trimmed);
         } else if trimmed.contains("UserKicked")
             || (trimmed.contains("anti_cheat")
                 && (trimmed.contains("timeout")
@@ -429,8 +446,10 @@ impl GameWatcher {
     }
 }
 
-/// Reads and sanitizes the tail of `%USERPROFILE%\AppData\LocalLow\Kefir\ROB RUN\Player.log`
-/// (passive shared file read; never touches `ROB RUN.exe`).
+/// Reads a compact, high-signal digest of `%USERPROFILE%\AppData\LocalLow\Kefir\ROB RUN\Player.log`
+/// by reading the last ~96 KB and stripping repetitive Unity C# stack-trace boilerplate
+/// (`System.Threading.*`, `UnityEngine.DebugLogHandler`, `Utils.CustomLoggers`, obfuscated frames)
+/// so 12-16 KB holds 10x more real timestamped network/EOS/error events.
 pub fn read_robrun_player_log_tail(max_bytes: usize) -> String {
     let Some(profile) = std::env::var_os("USERPROFILE") else {
         return String::from("(USERPROFILE yok)");
@@ -439,19 +458,67 @@ pub fn read_robrun_player_log_tail(max_bytes: usize) -> String {
     if !path.exists() {
         return String::from("(ROB RUN Player.log bulunamadı)");
     }
-    crate::diag::redact(&crate::diag::read_tail(&path, max_bytes))
+    let raw = crate::diag::read_tail(&path, max_bytes.saturating_mul(6).max(65_536));
+    let filtered = compact_unity_player_log(&raw, max_bytes);
+    crate::diag::redact(&filtered)
 }
 
-fn detect_running_games() -> (Option<String>, bool, HashSet<u32>) {
+/// Strips noisy Unity C# stack-trace lines while keeping every timestamped event,
+/// `[Network]`, `[EOS]`, `[Loading]`, `[Info]`, `[Error]`, `[Warning]`, and exception header.
+pub fn compact_unity_player_log(raw: &str, max_bytes: usize) -> String {
+    let mut kept: Vec<&str> = Vec::with_capacity(256);
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        // Skip boilerplate C# async / Unity logger stack frames
+        if t.starts_with("System.")
+            || t.starts_with("UnityEngine.")
+            || t.starts_with("Utils.CustomLoggers.")
+            || t.starts_with("Framework.Async.")
+            || t.starts_with("Epic.OnlineServices.Bindings:")
+        {
+            continue;
+        }
+        // Skip short obfuscated Unity call frames like `yer:cfeu()`, `gwu:MoveNext()`, `oby:eext(...)`
+        if !t.starts_with('[') && t.contains(':') && t.ends_with(')') && !t.contains(' ') {
+            if let Some((lhs, _)) = t.split_once(':') {
+                if lhs.len() <= 8 {
+                    continue;
+                }
+            }
+        }
+        kept.push(t);
+    }
+    // Keep the tail fitting within `max_bytes`
+    let mut total = 0usize;
+    let mut start_idx = kept.len();
+    for (i, line) in kept.iter().enumerate().rev() {
+        let add = line.len() + 1;
+        if total + add > max_bytes && start_idx < kept.len() {
+            break;
+        }
+        total += add;
+        start_idx = i;
+    }
+    kept[start_idx..].join("\n")
+}
+
+fn detect_running_games() -> (Option<String>, bool, HashSet<u32>, Vec<u32>) {
     let procs = crate::get_running_processes();
     let mut detected: Option<String> = None;
     let mut is_robrun = false;
     let mut robrun_pids = HashSet::new();
+    let mut all_game_pids = Vec::new();
 
     for p in procs {
         let lower = p.name.to_ascii_lowercase();
         for &(exe, label) in MONITORED_GAME_EXES {
             if lower == exe {
+                if !all_game_pids.contains(&p.pid) {
+                    all_game_pids.push(p.pid);
+                }
                 if exe == "rob run.exe" {
                     robrun_pids.insert(p.pid);
                     is_robrun = true;
@@ -469,7 +536,7 @@ fn detect_running_games() -> (Option<String>, bool, HashSet<u32>) {
         }
     }
 
-    (detected, is_robrun, robrun_pids)
+    (detected, is_robrun, robrun_pids, all_game_pids)
 }
 
 fn extract_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {

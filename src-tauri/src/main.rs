@@ -2863,6 +2863,54 @@ fn main() {
                 engine: Mutex::new(engine),
             });
 
+            // Register lock-safe Slipstream forensic provider for Blackbox v3.0 reports
+            {
+                let diag_app = app.handle().clone();
+                let diag_dir = dir.clone();
+                smart_lag::sys_telemetry::register_slipstream_diag_provider(move || {
+                    let cfg = Config::load(&diag_dir);
+                    let hostlist_count = profiles::collect_domains(&cfg).len();
+                    let custom_exes = engine::collect_active_custom_exes(&cfg);
+                    let mut out = smart_lag::sys_telemetry::SlipstreamRuntimeDiag {
+                        dpi_enabled: false,
+                        dpi_mode: "Off".into(),
+                        manage_dns: cfg.manage_dns,
+                        doh_provider: cfg.doh_provider.clone(),
+                        gaming_mode: cfg.gaming_mode,
+                        smart_lag_enabled: cfg.smart_lag_enabled,
+                        smart_lag_robrun_only: cfg.smart_lag_robrun_only,
+                        smart_lag_eu_lock: cfg.smart_lag_eu_lock,
+                        hostlist_count,
+                        custom_exes,
+                        ..Default::default()
+                    };
+                    if let Some(st) = diag_app.try_state::<AppState>() {
+                        if let Ok(eng) = st.engine.try_lock() {
+                            if eng.native_worker.as_ref().is_some_and(|w| w.is_running()) {
+                                out.dpi_enabled = true;
+                                out.dpi_mode = "WinDivert".into();
+                            } else if eng.user_proxy.as_ref().is_some_and(|p| p.is_running()) {
+                                out.dpi_enabled = true;
+                                out.dpi_mode = "UserProxy".into();
+                            }
+                            if let Some(s) = eng.stats() {
+                                out.dpi_packets_intercepted = s.packets_intercepted;
+                                out.dpi_packets_desynced = s.packets_desynced;
+                                out.dpi_packets_bypassed = s.packets_bypassed;
+                                out.dpi_errors = s.errors;
+                                out.dpi_send_errors = s.send_errors;
+                            }
+                            if let Some(ref ds) = eng.dns_shield {
+                                out.dns_packets_seen = ds.stats.packets_seen.load(Ordering::Relaxed);
+                                out.dns_poisoned_intercepted =
+                                    ds.stats.poisoned_intercepted.load(Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    out
+                });
+            }
+
             // Auto-connect bypass on launch asynchronously so it doesn't block window creation or UI message loop
             if boot_cfg.auto_connect {
                 let app_handle = app.handle().clone();
