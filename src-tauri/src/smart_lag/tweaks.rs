@@ -49,6 +49,7 @@ struct LegacyV1Backup {
 pub fn apply_once(data_dir: &Path) {
     disable_own_process_power_throttling();
     set_kernel_timer_resolution(true);
+    apply_own_wireguard_policy_qos(true);
 
     let snap_path = data_dir.join(TWEAKS_SNAPSHOT_FILE);
     let current_uro = query_uro_enabled();
@@ -68,18 +69,20 @@ pub fn apply_once(data_dir: &Path) {
         set_uro_state(false);
     }
 
-    // Clean leftover v1 backup marker without performing any NIC/AFD/QoS/MMCSS churn.
+    // Clean leftover v1 backup marker without performing any NIC/AFD/MMCSS churn.
     let legacy_path = data_dir.join(LEGACY_V1_BACKUP_FILE);
     if legacy_path.exists() {
         let _ = fs::remove_file(&legacy_path);
     }
 }
 
-/// Releases the 0.5ms kernel timer, restores exact snapshotted UDP Receive Offload (`uro`)
-/// state from `data/smart_lag_tweaks.json`, and performs a one-time legacy v1 backup
+/// Releases the 0.5ms kernel timer, removes SmartLag's own-process Policy QoS rule,
+/// restores exact snapshotted UDP Receive Offload (`uro`) state from
+/// `data/smart_lag_tweaks.json`, and performs a one-time legacy v1 backup
 /// restoration if `data/smart_lag_backup.json` still exists from a pre-v2 crash.
 pub fn restore(data_dir: &Path) {
     set_kernel_timer_resolution(false);
+    apply_own_wireguard_policy_qos(false);
 
     let snap_path = data_dir.join(TWEAKS_SNAPSHOT_FILE);
     if snap_path.exists() {
@@ -250,6 +253,133 @@ fn set_kernel_timer_resolution(enable: bool) {
 
 #[cfg(not(target_os = "windows"))]
 fn set_kernel_timer_resolution(_enable: bool) {}
+
+/// Configures a strictly own-process Windows `pacer.sys` Policy QoS rule
+/// (`HKLM\SOFTWARE\Policies\Microsoft\Windows\QoS\SlipstreamSmartLagWG`, `DSCP Value = 32` / `CS4`)
+/// via direct Win32 Registry FFI (zero `reg.exe` child processes, zero game `.exe` modifications).
+///
+/// Ensures Windows kernel NDIS / `pacer.sys` & home router Wi-Fi WMM queues prioritize
+/// `slipstream.exe`'s WireGuard UDP tunnel packets ahead of heavy background uploads
+/// (such as 10-15 Mbps Discord screen sharing) without using `EF (46)` which some ISPs police.
+#[cfg(target_os = "windows")]
+fn apply_own_wireguard_policy_qos(enable: bool) {
+    use std::ptr;
+
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_SZ: u32 = 1;
+    const QOS_PARENT_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\QoS";
+    const QOS_POLICY_NAME: &str = "SlipstreamSmartLagWG";
+    const QOS_FULL_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\QoS\SlipstreamSmartLagWG";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            hKey: isize,
+            lpSubKey: *const u16,
+            Reserved: u32,
+            lpClass: *const u16,
+            dwOptions: u32,
+            samDesired: u32,
+            lpSecurityAttributes: *const std::ffi::c_void,
+            phkResult: *mut isize,
+            lpdwDisposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hKey: isize,
+            lpValueName: *const u16,
+            Reserved: u32,
+            dwType: u32,
+            lpData: *const u8,
+            cbData: u32,
+        ) -> i32;
+        fn RegOpenKeyExW(
+            hKey: isize,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut isize,
+        ) -> i32;
+        fn RegDeleteKeyW(hKey: isize, lpSubKey: *const u16) -> i32;
+        fn RegCloseKey(hKey: isize) -> i32;
+    }
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe {
+        if !enable {
+            let parent_w = wide_z(QOS_PARENT_SUBKEY);
+            let mut h_parent: isize = 0;
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, parent_w.as_ptr(), 0, KEY_WRITE, &mut h_parent)
+                == 0
+                && h_parent != 0
+            {
+                let child_w = wide_z(QOS_POLICY_NAME);
+                let _ = RegDeleteKeyW(h_parent, child_w.as_ptr());
+                let _ = RegCloseKey(h_parent);
+            }
+            return;
+        }
+
+        let Ok(exe_path) = std::env::current_exe() else {
+            return;
+        };
+        let exe_str = exe_path.to_string_lossy();
+        if exe_str.is_empty() {
+            return;
+        }
+
+        let sub_w = wide_z(QOS_FULL_SUBKEY);
+        let mut h_key: isize = 0;
+        let mut disp: u32 = 0;
+        let rc = RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            sub_w.as_ptr(),
+            0,
+            ptr::null(),
+            0,
+            KEY_WRITE,
+            ptr::null(),
+            &mut h_key,
+            &mut disp,
+        );
+        if rc != 0 || h_key == 0 {
+            return;
+        }
+
+        for (k, v) in [
+            ("Version", "1.0"),
+            ("Application Name", exe_str.as_ref()),
+            ("Protocol", "UDP"),
+            ("Local Port", "*"),
+            ("Local IP", "*"),
+            ("Local IP Prefix Length", "*"),
+            ("Remote Port", "*"),
+            ("Remote IP", "*"),
+            ("Remote IP Prefix Length", "*"),
+            ("DSCP Value", "32"),
+            ("Throttle Rate", "-1"),
+        ] {
+            let kw = wide_z(k);
+            let vw = wide_z(v);
+            let _ = RegSetValueExW(
+                h_key,
+                kw.as_ptr(),
+                0,
+                REG_SZ,
+                vw.as_ptr().cast::<u8>(),
+                (vw.len() * 2) as u32,
+            );
+        }
+
+        let _ = RegCloseKey(h_key);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_own_wireguard_policy_qos(_enable: bool) {}
 
 /// Prevents Windows 11 EcoQoS / background window occlusion from throttling Slipstream's
 /// WireGuard TX/RX/Pacer threads onto E-cores or revoking its 0.5ms kernel timer resolution

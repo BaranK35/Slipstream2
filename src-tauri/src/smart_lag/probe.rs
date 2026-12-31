@@ -1175,17 +1175,200 @@ pub fn select_istanbul_pops_multi_backbone(
         zero_b
             .cmp(&zero_a)
             .then_with(|| {
-                // Slight -0.6ms tie-breaker for dedicated single-tenant TR-VPS fq_codel backbone
-                let bonus_a = if a.provider == "TR-VPS Özel" { -0.6 } else { 0.0 };
-                let bonus_b = if b.provider == "TR-VPS Özel" { -0.6 } else { 0.0 };
-                let sa = (a.game_rtt_ms as f32) + 2.0 * a.jitter_ms + bonus_a;
-                let sb = (b.game_rtt_ms as f32) + 2.0 * b.jitter_ms + bonus_b;
+                let sa = backbone_sort_score(a.provider, *loss_a, a.game_rtt_ms, a.jitter_ms);
+                let sb = backbone_sort_score(b.provider, *loss_b, b.game_rtt_ms, b.jitter_ms);
                 sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
             })
             .then_with(|| loss_a.cmp(loss_b))
     });
 
     Ok(ranked.into_iter().take(2).map(|(_, slot)| slot).collect())
+}
+
+/// Priority bonus (ms) awarded to the dedicated single-tenant `TR-VPS Özel` kernel WireGuard
+/// (`fq_codel` + `16MB` socket buffers + `CS4` QoS) when loss is `0%`.
+/// Prevents free shared consumer Cloudflare WARP Anycast POPs (which answer idle ICMP fast
+/// but throttle/queue sustained 60-100 pkt/s UDP game streams up to 85ms) from beating TR-VPS
+/// on a 1-2ms idle ping tie, unless TR-VPS is genuinely >12ms slower or experiencing loss.
+pub(crate) const TRVPS_SINGLE_TENANT_BONUS_MS: f32 = 12.0;
+
+#[inline]
+pub(crate) fn backbone_sort_score(
+    provider: &str,
+    loss_pct: u8,
+    game_rtt_ms: u32,
+    jitter_ms: f32,
+) -> f32 {
+    let bonus = if provider == "TR-VPS Özel" && loss_pct == 0 {
+        -TRVPS_SINGLE_TENANT_BONUS_MS
+    } else {
+        0.0
+    };
+    (game_rtt_ms as f32) + 2.0 * jitter_ms + bonus
+}
+
+/// RAII handle for an optional Windows QWAVE (`qwave.dll`) non-adaptive Audio/Video (`CS4`/WMM)
+/// socket QoS flow attached to SmartLag's physical WireGuard UDP socket.
+pub struct QwaveFlowGuard {
+    #[cfg(target_os = "windows")]
+    handle: isize,
+}
+
+impl Drop for QwaveFlowGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        win_qwave::close_qwave_handle(self.handle);
+    }
+}
+
+/// Best-effort attachment of SmartLag's physical WireGuard UDP socket to Windows QWAVE
+/// (`QOSTrafficTypeAudioVideo` + `QOS_NON_ADAPTIVE_FLOW = 2`, zero extra wire probes) so local
+/// Windows Wi-Fi WMM / NDIS schedulers prioritize tunnel game packets ahead of bulk uploads
+/// (e.g. 15 Mbps Discord screen sharing). Gracefully returns `None` if QWAVE service is stopped.
+pub fn attach_qwave_realtime_flow(
+    sock: &UdpSocket,
+    remote_ep: SocketAddr,
+) -> Option<QwaveFlowGuard> {
+    #[cfg(target_os = "windows")]
+    {
+        let SocketAddr::V4(v4) = remote_ep else {
+            return None;
+        };
+        win_qwave::attach_socket_v4(sock.as_raw_socket() as usize, v4)
+            .map(|handle| QwaveFlowGuard { handle })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (sock, remote_ep);
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_qwave {
+    use std::{
+        ffi::{c_char, c_void, CString},
+        net::SocketAddrV4,
+        sync::OnceLock,
+    };
+
+    const AF_INET: u16 = 2;
+    const QOS_TRAFFIC_TYPE_AUDIO_VIDEO: u32 = 3; // DSCP CS4 / 802.1p Video-Voice queue (no ISP EF drop)
+    const QOS_NON_ADAPTIVE_FLOW: u32 = 0x0000_0002; // Zero QWAVE wire probe packets!
+
+    #[repr(C)]
+    struct QosVersion {
+        major: u16,
+        minor: u16,
+    }
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+
+    type FnQosCreateHandle = unsafe extern "system" fn(*const QosVersion, *mut isize) -> i32;
+    type FnQosAddSocketToFlow = unsafe extern "system" fn(
+        isize,
+        usize,
+        *const SockAddrIn,
+        u32,
+        u32,
+        *mut u32,
+    ) -> i32;
+    type FnQosCloseHandle = unsafe extern "system" fn(isize) -> i32;
+
+    struct QwaveApi {
+        create: FnQosCreateHandle,
+        add_socket: FnQosAddSocketToFlow,
+        close: FnQosCloseHandle,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lpLibFileName: *const u16) -> isize;
+        fn GetProcAddress(hModule: isize, lpProcName: *const c_char) -> *const c_void;
+    }
+
+    static QWAVE_API: OnceLock<Option<QwaveApi>> = OnceLock::new();
+
+    fn api() -> Option<&'static QwaveApi> {
+        QWAVE_API
+            .get_or_init(|| {
+                let dll: Vec<u16> = "qwave.dll\0".encode_utf16().collect();
+                let h = unsafe { LoadLibraryW(dll.as_ptr()) };
+                if h == 0 {
+                    return None;
+                }
+                let s_create = CString::new("QOSCreateHandle").ok()?;
+                let s_add = CString::new("QOSAddSocketToFlow").ok()?;
+                let s_close = CString::new("QOSCloseHandle").ok()?;
+                let p_create = unsafe { GetProcAddress(h, s_create.as_ptr()) };
+                let p_add = unsafe { GetProcAddress(h, s_add.as_ptr()) };
+                let p_close = unsafe { GetProcAddress(h, s_close.as_ptr()) };
+                if p_create.is_null() || p_add.is_null() || p_close.is_null() {
+                    return None;
+                }
+                unsafe {
+                    Some(QwaveApi {
+                        create: std::mem::transmute::<*const c_void, FnQosCreateHandle>(p_create),
+                        add_socket: std::mem::transmute::<*const c_void, FnQosAddSocketToFlow>(
+                            p_add,
+                        ),
+                        close: std::mem::transmute::<*const c_void, FnQosCloseHandle>(p_close),
+                    })
+                }
+            })
+            .as_ref()
+    }
+
+    pub(super) fn attach_socket_v4(raw_sock: usize, ep: SocketAddrV4) -> Option<isize> {
+        let q = api()?;
+        let ver = QosVersion { major: 1, minor: 0 };
+        let mut handle: isize = 0;
+        let ok = unsafe { (q.create)(&ver, &mut handle) };
+        if ok == 0 || handle == 0 {
+            return None;
+        }
+        let dst = SockAddrIn {
+            sin_family: AF_INET,
+            sin_port: ep.port().to_be(),
+            sin_addr: ep.ip().octets(),
+            sin_zero: [0; 8],
+        };
+        let mut flow_id: u32 = 0;
+        let added = unsafe {
+            (q.add_socket)(
+                handle,
+                raw_sock,
+                &dst,
+                QOS_TRAFFIC_TYPE_AUDIO_VIDEO,
+                QOS_NON_ADAPTIVE_FLOW,
+                &mut flow_id,
+            )
+        };
+        if added == 0 {
+            unsafe {
+                let _ = (q.close)(handle);
+            }
+            return None;
+        }
+        Some(handle)
+    }
+
+    pub(super) fn close_qwave_handle(handle: isize) {
+        if handle == 0 {
+            return;
+        }
+        if let Some(q) = api() {
+            unsafe {
+                let _ = (q.close)(handle);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1335,6 +1518,27 @@ mod tests {
         assert_eq!(st.loss_pct, 20);
         assert_eq!(st.samples, 4);
         assert!(compute_ping_stats(&[], 5).is_none());
+    }
+
+    #[test]
+    fn test_trvps_single_tenant_priority_beats_close_cloudflare_warp() {
+        // Exact v0.7.0 incident reproduction (#E60A6A5C):
+        // Cloudflare IST idle ICMP = 46ms (jitter 0.5ms), TR-VPS Özel = 48ms (jitter 0.5ms).
+        // Dedicated single-tenant TR-VPS MUST win over shared consumer Cloudflare WARP.
+        let trvps_score = backbone_sort_score("TR-VPS Özel", 0, 48, 0.5);
+        let cf_score = backbone_sort_score("Cloudflare IST", 0, 46, 0.5);
+        assert!(
+            trvps_score < cf_score,
+            "TR-VPS Özel ({trvps_score}) must beat close idle Cloudflare IST ({cf_score})"
+        );
+
+        // If TR-VPS is genuinely >12ms slower (e.g. degraded route 65ms vs 46ms), Cloudflare wins.
+        let degraded_trvps = backbone_sort_score("TR-VPS Özel", 0, 65, 1.0);
+        assert!(degraded_trvps > cf_score);
+
+        // Lossy TR-VPS gets zero bonus.
+        let lossy_trvps = backbone_sort_score("TR-VPS Özel", 20, 48, 0.5);
+        assert!((lossy_trvps - 49.0).abs() < 0.01);
     }
 
     #[test]

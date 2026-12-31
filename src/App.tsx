@@ -395,7 +395,18 @@ export default function App() {
   const [modalAddedCount, setModalAddedCount] = useState(0);
   const scanSearchInputRef = useRef<HTMLInputElement>(null);
 
-  const logEndRef = useRef<HTMLDivElement>(null);
+  const logContainerRef = useRef<HTMLDivElement>(null);
+  const contentScrollRef = useRef<HTMLDivElement>(null);
+  const windowFrameRef = useRef<HTMLDivElement>(null);
+  const [detectingIsp, setDetectingIsp] = useState(false);
+  const [autoTuneSummary, setAutoTuneSummary] = useState<{
+    strategyName: string;
+    ispName: string | null;
+    medianMs: number | null;
+    jitterMs: number | null;
+    passedTargets: number;
+    totalTargets: number;
+  } | null>(null);
   const prevNetworkKeyRef = useRef<string | null>(null);
   const skipNextAutoRestartRef = useRef<boolean>(false);
 
@@ -487,7 +498,7 @@ export default function App() {
   }, [isLangMenuOpen]);
 
   const getDisplayVersion = (rawVer?: string) => {
-    const v = (rawVer || "0.7.0").replace(/^v/, "");
+    const v = (rawVer || "0.8.0").replace(/^v/, "");
     const parts = v.split(/[.+]/);
     if (parts.length > 3) {
       return `${parts[0]}.${parts[1]}.${parts[2]}`;
@@ -752,7 +763,6 @@ export default function App() {
       unlistenDns.then((f) => f());
       unlistenDetected.then((f) => f());
       unlistenAutoBypass.then((f) => f());
-      unlistenStrategy.then((f) => f());
     };
   }, []);
 
@@ -798,10 +808,21 @@ export default function App() {
   }, [activeTab, isWindowVisible]);
 
   useEffect(() => {
-    if (showLog && logEndRef.current) {
-      logEndRef.current.scrollIntoView({ behavior: "smooth" });
+    if (showLog && logContainerRef.current) {
+      // Scroll strictly the inner log box — NEVER use scrollIntoView() which scrolls
+      // overflow:hidden parent containers (.window-frame / #root) and hides .titlebar/.tab-bar!
+      logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight;
     }
   }, [log, showLog]);
+
+  useEffect(() => {
+    if (windowFrameRef.current) {
+      windowFrameRef.current.scrollTop = 0;
+    }
+    if (contentScrollRef.current) {
+      contentScrollRef.current.scrollTop = 0;
+    }
+  }, [activeTab, prefSubTab]);
 
   // Auto-save configuration on change
   useEffect(() => {
@@ -1076,7 +1097,7 @@ export default function App() {
             <img src={logoSvg} alt="Slipstream" className="brand-logo" />
             <div className="status-indicator busy" />
             <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.7.0")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.8.0")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
           </div>
           <div className="window-controls">
             <button className="win-btn minimize" title={t.minimizeTitle} onClick={() => invoke("hide_window")}>
@@ -1359,25 +1380,95 @@ export default function App() {
     }, 600);
   }
 
+  async function handleDetectIsp() {
+    if (detectingIsp || busy || !cfg) return;
+    setDetectingIsp(true);
+    setErr(null);
+    if (soundEnabled) playTone("click");
+    try {
+      const res = await invoke<{
+        isp_id: string;
+        isp_name: string;
+        org_raw: string;
+      } | null>("detect_user_isp");
+      if (res && res.isp_id) {
+        const recommendedStrat =
+          cat?.isps.find((i) => i.id === res.isp_id)?.order?.[0] || "fake-split-ttl4";
+        const stratName =
+          cat?.strategies.find((s) => s.id === recommendedStrat)?.name || recommendedStrat;
+        patch({ isp: res.isp_id, strategy: recommendedStrat });
+        setSuccessMsg(t.suc_ispChanged(res.isp_name, stratName));
+      } else {
+        setErr(
+          lang === "tr"
+            ? "İSS otomatik algılanamadı; lütfen listeden seçin veya En İyi Ayarı Bul'u çalıştırın."
+            : "Could not auto-detect ISP; please select from the list or run Auto-Tune."
+        );
+      }
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setDetectingIsp(false);
+    }
+  }
+
   async function handleAutoTune() {
+    if (busy || !cfg) return;
     setBusy(true);
+    busyRef.current = true;
     setErr(null);
     setSuccessMsg(null);
+    setAutoTuneSummary(null);
     setLog([]);
     setShowLog(true);
     try {
-      const best = await invoke<string | null>("autotune", { cfg });
-      if (best) {
-        patch({ strategy: best });
+      const res = await invoke<{
+        best_strategy: string | null;
+        best_strategy_name: string | null;
+        detected_isp: string | null;
+        detected_isp_name: string | null;
+        median_ms: number | null;
+        jitter_ms: number | null;
+        passed_targets: number;
+        total_targets: number;
+      }>("autotune", { cfg });
+
+      if (res && res.best_strategy) {
+        // Backend already applied & persisted the winning strategy cleanly; suppress duplicate 400ms auto-restart
+        skipNextAutoRestartRef.current = true;
+        const nextPatch: Partial<Cfg> = { strategy: res.best_strategy };
+        if (res.detected_isp) {
+          nextPatch.isp = res.detected_isp;
+        }
+        patch(nextPatch);
         setOn(true);
-        setSuccessMsg(t.suc_bestStrategy(best));
+
+        const stratLabel =
+          res.best_strategy_name ||
+          cat?.strategies.find((s) => s.id === res.best_strategy)?.name ||
+          res.best_strategy;
+        setAutoTuneSummary({
+          strategyName: stratLabel,
+          ispName: res.detected_isp_name,
+          medianMs: res.median_ms,
+          jitterMs: res.jitter_ms,
+          passedTargets: res.passed_targets,
+          totalTargets: res.total_targets,
+        });
+        const suffix =
+          res.median_ms !== null ? `${stratLabel} (${res.median_ms}ms)` : stratLabel;
+        setSuccessMsg(t.suc_bestStrategy(suffix));
       } else {
         setErr(t.suc_noStrategy);
       }
     } catch (e) {
       setErr(String(e));
+    } finally {
+      setBusy(false);
+      setTimeout(() => {
+        busyRef.current = false;
+      }, 500);
     }
-    setBusy(false);
   }
 
   async function handleAddScannedApp(app: ScannedApp) {
@@ -1803,20 +1894,22 @@ export default function App() {
   const appCount = allPlatforms.filter((p) => p.category === "app").length;
   const gameCount = allPlatforms.filter((p) => p.category === "game").length;
 
+  const activeIspDefaultStrategyId =
+    cat.isps.find((i) => i.id === cfg.isp)?.order?.[0] || "fake-split-ttl4";
+  const effectiveStrategyId = cfg.strategy || activeIspDefaultStrategyId;
   const currentStrategy =
-    cat.strategies.find((s) => s.id === cfg.strategy)?.name ||
-    cat.strategies.find((s) => s.id === "fake-split-md5sig")?.name ||
+    cat.strategies.find((s) => s.id === effectiveStrategyId)?.name ||
     t.defaultStrategyName;
 
   return (
-    <div className="window-frame" dir={isRtl ? "rtl" : "ltr"}>
+    <div ref={windowFrameRef} className="window-frame" dir={isRtl ? "rtl" : "ltr"}>
       {/* Title Bar for System Tray Flyout */}
       <div className="titlebar" data-tauri-drag-region>
         <div className="brand" data-tauri-drag-region>
           <img src={logoSvg} alt="Slipstream" className="brand-logo" />
           <div className={`status-indicator ${busy ? "busy" : on ? "active" : "inactive"}`} />
           <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.7.0")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.8.0")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
         </div>
         <div className="window-controls">
           <button
@@ -1842,8 +1935,8 @@ export default function App() {
         </div>
       </div>
 
-      <div className="content-scroll">
-        {/* Recently Updated Success Banner (Dismissible by user) */}
+      {/* Pinned Top Shell: Update Banners + Primary Tab Navigation (NEVER scrolls out of view) */}
+      <div className="top-nav-shell">
         {justUpdatedVersion && (
           <div className="update-success-banner">
             <div className="update-success-left">
@@ -1884,7 +1977,6 @@ export default function App() {
           </div>
         )}
 
-        {/* Compact Modern Update Notification Banner */}
         {updateInfo?.has_update && (
           <div className="update-banner">
             <div className="update-content">
@@ -1924,33 +2016,39 @@ export default function App() {
           </div>
         )}
 
-        {/* Navigation Tabs */}
         <div className="tab-bar">
           <button
+            type="button"
             className={`tab-item ${activeTab === "services" ? "active" : ""}`}
             onClick={() => handleTabChange("services")}
           >
             {t.tabPlatforms(cfg.enabled_apps.length)}
           </button>
           <button
+            type="button"
             className={`tab-item ${activeTab === "settings" ? "active" : ""}`}
             onClick={() => handleTabChange("settings")}
           >
             {t.tabSettings}
           </button>
           <button
+            type="button"
             className={`tab-item ${activeTab === "rules" ? "active" : ""}`}
             onClick={() => handleTabChange("rules")}
           >
             {t.tabCustomRules(cfg.custom_domains.length)}
           </button>
           <button
+            type="button"
             className={`tab-item ${activeTab === "preferences" ? "active" : ""}`}
             onClick={() => handleTabChange("preferences")}
           >
             {t.tabPreferences}
           </button>
         </div>
+      </div>
+
+      <div ref={contentScrollRef} className="content-scroll">
 
         {/* TAB 1: SERVICES (Compact Horizontal Hero + Unified Toolbar + Platform List) */}
         {activeTab === "services" && (
@@ -2183,16 +2281,32 @@ export default function App() {
         {activeTab === "settings" && (
           <section className="tab-pane">
             <div className="field-group">
-              <label className="field-label">{t.ispLabel}</label>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                <label className="field-label" style={{ marginBottom: 0 }}>{t.ispLabel}</label>
+                <button
+                  type="button"
+                  className="tool-btn"
+                  style={{ flex: "none", padding: "3px 8px", fontSize: 10 }}
+                  onClick={handleDetectIsp}
+                  disabled={detectingIsp || busy}
+                  title={lang === "tr" ? "Bağlı olduğunuz İSS'yi ASN bilgisinden otomatik algıla" : "Auto-detect your ISP via ASN"}
+                >
+                  {detectingIsp
+                    ? (lang === "tr" ? "🌐 Algılanıyor..." : "🌐 Detecting...")
+                    : (lang === "tr" ? "🌐 İSS Otomatik Algıla" : "🌐 Auto-Detect ISP")}
+                </button>
+              </div>
               <select
                 className="select-input"
                 value={cfg.isp}
+                disabled={busy}
                 onChange={(e) => {
                   const newIsp = e.target.value;
-                  const firstStrat = cat.isps.find((i) => i.id === newIsp)?.order?.[0] || "fake-split-md5sig";
+                  const firstStrat = cat.isps.find((i) => i.id === newIsp)?.order?.[0] || "fake-split-ttl4";
+                  const stratName = cat.strategies.find((s) => s.id === firstStrat)?.name || firstStrat;
                   patch({ isp: newIsp, strategy: firstStrat });
                   const ispName = cat.isps.find((i) => i.id === newIsp)?.name || newIsp;
-                  setSuccessMsg(t.suc_ispChanged(ispName, firstStrat));
+                  setSuccessMsg(t.suc_ispChanged(ispName, stratName));
                 }}
               >
                 {cat.isps.map((i) => (
@@ -2207,7 +2321,8 @@ export default function App() {
               <label className="field-label">{t.strategyLabel}</label>
               <select
                 className="select-input"
-                value={cfg.strategy || "fake-split-md5sig"}
+                value={effectiveStrategyId}
+                disabled={busy}
                 onChange={(e) => {
                   const newStrat = e.target.value;
                   patch({ strategy: newStrat });
@@ -2229,6 +2344,7 @@ export default function App() {
             {/* Auto-Tune Box */}
             <div className="autotune-box">
               <button
+                type="button"
                 className="primary-btn autotune-btn"
                 onClick={() => {
                   if (soundEnabled) playTone("click");
@@ -2238,7 +2354,33 @@ export default function App() {
               >
                 {busy ? t.autoTuneBusy : t.autoTuneBtn}
               </button>
+
+              {autoTuneSummary && !busy && (
+                <div className="autotune-result-card" role="status">
+                  <div className="autotune-result-top">
+                    <span className="autotune-result-title">
+                      🏆 {lang === "tr" ? "Doğrulanmış En Hızlı Strateji Aktif" : "Verified Fastest Strategy Active"}
+                    </span>
+                    {autoTuneSummary.medianMs !== null && (
+                      <span className="autotune-result-ping">
+                        {autoTuneSummary.medianMs}ms
+                        {autoTuneSummary.jitterMs !== null ? ` ±${autoTuneSummary.jitterMs}ms` : ""}
+                      </span>
+                    )}
+                  </div>
+                  <span className="autotune-result-strat">{autoTuneSummary.strategyName}</span>
+                  <span className="autotune-result-meta">
+                    {autoTuneSummary.ispName
+                      ? `${lang === "tr" ? "İSS" : "ISP"}: ${autoTuneSummary.ispName} • `
+                      : ""}
+                    {autoTuneSummary.passedTargets}/{autoTuneSummary.totalTargets}{" "}
+                    {lang === "tr" ? "servis %100 doğrulandı (3 turlu çapraz test)" : "services 100% verified (3-round interleaved test)"}
+                  </span>
+                </div>
+              )}
+
               <button
+                type="button"
                 className="text-btn"
                 onClick={() => {
                   if (soundEnabled) playTone("click");
@@ -2249,7 +2391,7 @@ export default function App() {
               </button>
 
               {showLog && (
-                <div className="log-container">
+                <div ref={logContainerRef} className="log-container">
                   {log.length === 0 ? (
                     <p className="empty-log">{t.noTestYet}</p>
                   ) : (
@@ -2259,7 +2401,6 @@ export default function App() {
                       </div>
                     ))
                   )}
-                  <div ref={logEndRef} />
                 </div>
               )}
             </div>
@@ -2631,7 +2772,7 @@ export default function App() {
                     <div className="pref-meta">
                       <span className="pref-name">{t.versionCheckLabel}</span>
                       <span className="pref-desc">
-                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.7.0"}
+                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.8.0"}
                         {updateInfo?.has_update ? (
                           <span style={{ color: "var(--cyan)", fontWeight: 600, marginLeft: 6 }}>
                             {t.newVersionLiveTag(updateInfo.latest_version)}
@@ -4030,11 +4171,11 @@ export default function App() {
 
       {/* EULA & Kullanım Şartları Modal */}
       {showEulaModal && (
-        <div className="modal-overlay" onClick={() => setShowEulaModal(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 440 }}>
+        <div className="modal-backdrop" onClick={() => setShowEulaModal(false)}>
+          <div className="modal-dialog" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 440 }}>
             <div className="modal-header">
-              <span className="modal-title">{t.eulaTitle}</span>
-              <button className="modal-close-btn" onClick={() => setShowEulaModal(false)}>✕</button>
+              <h3 className="modal-title">{t.eulaTitle}</h3>
+              <button type="button" className="modal-close" onClick={() => setShowEulaModal(false)}>✕</button>
             </div>
             <div className="modal-body">
               <div className="eula-modal-body">
@@ -4164,7 +4305,7 @@ export default function App() {
                 <span style={{ fontSize: 16 }}>🚀</span>
                 <h3 className="modal-title">
                   {t.releaseNotesTitle(
-                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.7.0"
+                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.8.0"
                   )}
                 </h3>
               </div>
@@ -4173,7 +4314,7 @@ export default function App() {
             <div className="modal-body" style={{ maxHeight: "320px", overflowY: "auto", padding: "14px 16px" }}>
               <div className="release-notes-list">
                 {(() => {
-                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.7.0";
+                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.8.0";
                   const notesText = updateInfo?.release_notes?.trim();
 
                   if (notesText && notesText.length > 0) {

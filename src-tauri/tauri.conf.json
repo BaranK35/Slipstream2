@@ -1,6 +1,6 @@
 {
   "productName": "Slipstream",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "identifier": "app.slipstream.desktop",
   "build": {
     "frontendDist": "../dist",

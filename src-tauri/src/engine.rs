@@ -1062,6 +1062,21 @@ impl Engine {
         h.native_ok && h.shield_ok
     }
 
+    /// Hot-swaps `DesyncParams` in RAM on the live native WinDivert worker without
+    /// restarting the kernel driver. Returns `true` if updated in-place.
+    pub fn set_desync_params_live(
+        &self,
+        params: crate::native_engine::desync::DesyncParams,
+    ) -> bool {
+        if let Some(ref w) = self.native_worker {
+            if w.is_running() {
+                w.set_desync_params(params);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Detailed health snapshot used by the supervisor.
     pub fn health(&self) -> EngineHealth {
         let proxy_ok = self.user_proxy.as_ref().map(|p| p.is_running()).unwrap_or(false);

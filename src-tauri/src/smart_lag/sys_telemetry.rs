@@ -484,28 +484,12 @@ pub fn query_wifi_interface_details() -> Option<String> {
     }
 }
 
-/// Lists active Windows IPv4 interfaces (Idx, Metric, MTU, State, Name) for forensic reports.
+/// Lists active Windows interfaces (Idx, MTU, Speed, State, Alias) via zero-process `GetIfTable2` FFI
+/// so Blackbox forensic snapshots NEVER spawn `netsh.exe` during an active match.
 pub fn query_windows_interfaces_summary() -> Vec<String> {
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("netsh");
-        cmd.args(["interface", "ipv4", "show", "interfaces"]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let Ok(out) = cmd.output_t() else {
-            return Vec::new();
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        text.lines()
-            .map(str::trim)
-            .filter(|l| {
-                !l.is_empty()
-                    && !l.starts_with("---")
-                    && !l.starts_with("Idx")
-                    && (l.contains("connected") || l.contains("bağlı") || l.contains("Slipstream"))
-            })
-            .take(12)
-            .map(|s| s.to_string())
-            .collect()
+        win_sys::query_windows_interfaces_summary_win()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -789,9 +773,17 @@ mod win_sys {
         options: IpOptionInformation,
     }
 
+    #[repr(C)]
+    struct MibIfTable2 {
+        num_entries: u32,
+        _pad: u32,
+        table: [MibIfRow2; 1],
+    }
+
     #[link(name = "iphlpapi")]
     extern "system" {
         fn GetIfEntry2(row: *mut MibIfRow2) -> u32;
+        fn GetIfTable2(table: *mut *mut MibIfTable2) -> u32;
         fn GetTcpStatisticsEx(statistics: *mut MibTcpStats, family: u32) -> u32;
         fn GetUdpStatisticsEx(statistics: *mut MibUdpStats, family: u32) -> u32;
         fn GetIpForwardTable2(family: u16, table: *mut *mut MibIpForwardTable2) -> u32;
@@ -1087,6 +1079,48 @@ mod win_sys {
         let lim_mhz = infos.iter().map(|i| i.mhz_limit).min().unwrap_or(max_mhz);
         let throttled = max_mhz >= 1500 && (lim_mhz < (max_mhz * 75) / 100 || cur_mhz < (max_mhz * 45) / 100);
         (cur_mhz, max_mhz, throttled)
+    }
+
+    pub(super) fn query_windows_interfaces_summary_win() -> Vec<String> {
+        const IF_OPER_STATUS_UP: u32 = 1;
+        const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+        let mut table_ptr: *mut MibIfTable2 = ptr::null_mut();
+        let rc = unsafe { GetIfTable2(&mut table_ptr) };
+        if rc != 0 || table_ptr.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(8);
+        unsafe {
+            let count = (*table_ptr).num_entries as usize;
+            let rows = std::slice::from_raw_parts((*table_ptr).table.as_ptr(), count);
+            for r in rows {
+                if r.if_type == IF_TYPE_SOFTWARE_LOOPBACK {
+                    continue;
+                }
+                let alias = utf16z_to_string(&r.alias);
+                let is_slipstream = alias.contains("Slipstream");
+                if r.oper_status != IF_OPER_STATUS_UP && !is_slipstream {
+                    continue;
+                }
+                let desc = utf16z_to_string(&r.description);
+                let mbps = r.transmit_link_speed.max(r.receive_link_speed) / 1_000_000;
+                let state = if r.oper_status == IF_OPER_STATUS_UP {
+                    "connected"
+                } else {
+                    "down"
+                };
+                out.push(format!(
+                    "Idx={} MTU={} Speed={}Mbps State={} Name={} ({})",
+                    r.interface_index, r.mtu, mbps, state, alias, desc
+                ));
+                if out.len() >= 12 {
+                    break;
+                }
+            }
+            FreeMibTable(table_ptr as *mut c_void);
+        }
+        out
     }
 }
 

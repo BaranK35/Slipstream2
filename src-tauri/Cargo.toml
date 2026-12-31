@@ -1,6 +1,6 @@
 [package]
 name = "slipstream"
-version = "0.7.0"
+version = "0.8.0"
 description = "Slipstream - Native Windows DPI Bypass & SmartLag Game Optimizer"
 authors = ["Slipstream Network Labs"]
 edition = "2021"

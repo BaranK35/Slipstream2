@@ -156,10 +156,19 @@ pub struct NativeWorkerHandle {
     stop_signal: Arc<AtomicBool>,
     join_handle: Option<thread::JoinHandle<()>>,
     active_handle: Arc<Mutex<Option<Arc<WinDivertHandle>>>>,
+    desync_params: Arc<RwLock<DesyncParams>>,
     pub stats: Arc<EngineStats>,
 }
 
 impl NativeWorkerHandle {
+    /// Hot-swaps active TLS/HTTP desync parameters in <1 µs in RAM without closing
+    /// or reopening the WinDivert kernel driver handle.
+    pub fn set_desync_params(&self, params: DesyncParams) {
+        if let Ok(mut w) = self.desync_params.write() {
+            *w = params;
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         if self.stop_signal.load(Ordering::Relaxed) {
             return false;
@@ -239,11 +248,13 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
     let stop_signal = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(EngineStats::default());
     let active_handle = Arc::new(Mutex::new(Some(Arc::clone(&handle))));
+    let live_desync_params = Arc::new(RwLock::new(config.desync_params.clone()));
 
     let thread_stop = Arc::clone(&stop_signal);
     let thread_stats = Arc::clone(&stats);
     let thread_handle = Arc::clone(&handle);
     let thread_active_slot = Arc::clone(&active_handle);
+    let thread_desync_params = Arc::clone(&live_desync_params);
 
     let join_handle = thread::Builder::new()
         .name("slipstream-native-engine".into())
@@ -493,11 +504,15 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
 
                             if let Some(domain) = matched_domain {
                                 if let Some(parsed) = parse_packet(raw) {
+                                    let active_params = thread_desync_params
+                                        .read()
+                                        .map(|g| g.clone())
+                                        .unwrap_or_else(|_| config.desync_params.clone());
                                     let injected = apply_desync(
                                         &parsed,
                                         tls_info_holder.as_ref(),
                                         http_info_holder.as_ref(),
-                                        &config.desync_params,
+                                        &active_params,
                                     );
 
                                     if !injected.is_empty() {
@@ -590,6 +605,7 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
         stop_signal,
         join_handle: Some(join_handle),
         active_handle,
+        desync_params: live_desync_params,
         stats,
     })
 }

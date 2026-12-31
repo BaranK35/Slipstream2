@@ -28,19 +28,23 @@ const STATIC_EU_GAME_PREFIXES: &[([u8; 3], [u8; 4])] = &[
 ];
 
 /// Verified multi-game EU game-server-only `/24` prefixes (Valve SDR EU, Roblox EU).
-/// Strictly game relays only — NEVER includes Steam Auth, Riot Auth, EOS Auth, or web CDNs.
-/// Only probed when All-Games mode is active and the matching game is running; routed ONLY
-/// when the tunnel strictly improves ping by >=4ms with 0% loss and PMTU 1280.
+/// Strictly EU-located game relays only — NEVER includes US/Asia subnets (such as US-West
+/// `128.116.95.0/24`), Steam Auth, Riot Auth, EOS Auth, or web CDNs.
+/// Evaluated under `SubnetRole::MultiGameEu`: routed ONLY when direct RTT <= 115ms AND
+/// the tunnel strictly reduces ping by >= 4ms with 0% loss and PMTU 1280.
 pub fn verified_extra_game_prefixes(game_name: &str) -> Vec<(Prefix24, Ipv4Addr)> {
     match game_name {
         "Counter-Strike 2" | "Dota 2" => vec![
-            (Prefix24([155, 133, 226]), Ipv4Addr::new(155, 133, 226, 68)),
-            (Prefix24([155, 133, 227]), Ipv4Addr::new(155, 133, 227, 68)),
-            (Prefix24([146, 66, 155]), Ipv4Addr::new(146, 66, 155, 1)),
+            (Prefix24([155, 133, 226]), Ipv4Addr::new(155, 133, 226, 68)), // Frankfurt SDR
+            (Prefix24([155, 133, 227]), Ipv4Addr::new(155, 133, 227, 68)), // Frankfurt SDR-2
+            (Prefix24([146, 66, 155]), Ipv4Addr::new(146, 66, 155, 1)),    // Vienna SDR
+            (Prefix24([185, 25, 182]), Ipv4Addr::new(185, 25, 182, 1)),    // EU West SDR
         ],
         "Roblox" => vec![
-            (Prefix24([128, 116, 44]), Ipv4Addr::new(128, 116, 44, 3)),
-            (Prefix24([128, 116, 95]), Ipv4Addr::new(128, 116, 95, 3)),
+            (Prefix24([128, 116, 21]), Ipv4Addr::new(128, 116, 21, 33)),   // Frankfurt EU
+            (Prefix24([128, 116, 44]), Ipv4Addr::new(128, 116, 44, 3)),    // Amsterdam/Frankfurt EU
+            (Prefix24([128, 116, 5]), Ipv4Addr::new(128, 116, 5, 3)),      // Paris EU
+            (Prefix24([128, 116, 123]), Ipv4Addr::new(128, 116, 123, 3)),  // London EU
         ],
         _ => Vec::new(),
     }
@@ -96,6 +100,7 @@ const STATIC_RELAY_PREFIXES: &[([u8; 3], [u8; 4])] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubnetRole {
     EuGame,
+    MultiGameEu,
     NonEu,
     Center,
     Relay,
@@ -360,7 +365,7 @@ impl FleetCatalog {
                     self.relays.entry(p).or_insert(probe_ip);
                 }
             }
-            SubnetRole::Unknown => {}
+            SubnetRole::MultiGameEu | SubnetRole::Unknown => {}
         }
     }
 
@@ -566,5 +571,10 @@ mod tests {
 
         assert_eq!(Prefix24([178, 107, 12]).to_cidr_string(), "178.107.12.0/24");
         assert_eq!(Prefix24([178, 107, 12]).network_ip(), Ipv4Addr::new(178, 107, 12, 0));
+
+        // Verify Roblox extra prefixes strictly exclude US-West 128.116.95.0/24 and include EU 128.116.21.0/24
+        let rbx = verified_extra_game_prefixes("Roblox");
+        assert!(rbx.iter().all(|(p, _)| p.0 != [128, 116, 95]));
+        assert!(rbx.iter().any(|(p, _)| p.0 == [128, 116, 21]));
     }
 }

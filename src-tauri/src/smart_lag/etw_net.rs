@@ -32,6 +32,7 @@ const MAX_WATCHED_PIDS: usize = 8;
 
 /// Snapshot of 100ms-pollable kernel ETW network counters for Blackbox v3.0.
 #[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)]
 pub struct EtwNetSnapshot {
     pub active: bool,
     pub elapsed_ms: u64,
@@ -123,6 +124,7 @@ fn is_local_or_multicast(ip: Ipv4Addr) -> bool {
 
 struct EtwSharedState {
     started_at: Instant,
+    qpc_freq: u64,
     active: AtomicBool,
     stop_flag: AtomicBool,
     watched_pids: [AtomicU32; MAX_WATCHED_PIDS],
@@ -161,6 +163,7 @@ impl EtwSharedState {
     fn new() -> Self {
         Self {
             started_at: Instant::now(),
+            qpc_freq: query_qpc_frequency(),
             active: AtomicBool::new(false),
             stop_flag: AtomicBool::new(false),
             watched_pids: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -225,7 +228,15 @@ impl EtwSharedState {
         false
     }
 
-    fn ingest_event(&self, event_id: u16, header_pid: u32, user_data: &[u8]) {
+    #[inline]
+    fn qpc_to_us(&self, qpc_ts: i64) -> Option<u64> {
+        if qpc_ts <= 0 || self.qpc_freq == 0 {
+            return None;
+        }
+        Some(((qpc_ts as u128).saturating_mul(1_000_000) / (self.qpc_freq as u128)) as u64)
+    }
+
+    fn ingest_event(&self, event_id: u16, header_pid: u32, qpc_ts: i64, user_data: &[u8]) {
         self.events_processed.fetch_add(1, Ordering::Relaxed);
 
         // Event 17 (TcpFail) / 49 (UdpFail): 4 bytes (Proto: u16, FailureCode: u16)
@@ -253,8 +264,10 @@ impl EtwSharedState {
             // 42 = UdpSendIpv4
             42 => {
                 if is_game {
-                    // Skip local DNS/broadcast noise when counting game battle UDP
-                    if ev.dport != 53 && !is_local_or_multicast(ev.daddr) {
+                    // Skip DNS/NTP/QUIC-web/broadcast noise when counting & tracking game battle UDP
+                    if !matches!(ev.dport, 53 | 80 | 123 | 443 | 1900 | 5353)
+                        && !is_local_or_multicast(ev.daddr)
+                    {
                         let now_ms = self.started_at.elapsed().as_millis() as u64;
                         self.game_udp_tx_pkts.fetch_add(1, Ordering::Relaxed);
                         self.game_udp_tx_bytes.fetch_add(sz, Ordering::Relaxed);
@@ -281,16 +294,25 @@ impl EtwSharedState {
                     } else {
                         ev.sport
                     };
-                    if remote_port != 53 && !is_local_or_multicast(remote_ip) {
-                        let now_us = self.started_at.elapsed().as_micros() as u64;
-                        let now_ms = now_us / 1_000;
+                    if !matches!(remote_port, 53 | 80 | 123 | 443 | 1900 | 5353)
+                        && !is_local_or_multicast(remote_ip)
+                    {
+                        let wall_ms = self.started_at.elapsed().as_millis() as u64;
                         self.game_udp_rx_pkts.fetch_add(1, Ordering::Relaxed);
                         self.game_udp_rx_bytes.fetch_add(sz, Ordering::Relaxed);
-                        self.last_udp_rx_ms.store(now_ms, Ordering::Relaxed);
+                        self.last_udp_rx_ms.store(wall_ms, Ordering::Relaxed);
 
-                        let prev_us = self.prev_udp_rx_us.swap(now_us, Ordering::Relaxed);
-                        if prev_us > 0 && now_us > prev_us {
-                            let iat_us = now_us - prev_us;
+                        // CRITICAL: Use the kernel's exact hardware QPC packet arrival tick
+                        // (`EventHeader.TimeStamp`, `ClientContext = 1`) rather than user-mode
+                        // callback wall-clock time! ETW flushes 64KB kernel buffers once per
+                        // `flush_timer = 1s`, delivering ~30 packets in one burst; QPC preserves
+                        // true microsecond inter-packet spacing (zero fake 1000ms RX gap spikes!).
+                        let pkt_us = self
+                            .qpc_to_us(qpc_ts)
+                            .unwrap_or_else(|| self.started_at.elapsed().as_micros() as u64);
+                        let prev_us = self.prev_udp_rx_us.swap(pkt_us, Ordering::Relaxed);
+                        if prev_us > 0 && pkt_us > prev_us {
+                            let iat_us = pkt_us - prev_us;
                             // Only measure gaps within an active session (< 5 seconds)
                             if iat_us < 5_000_000 {
                                 let iat_ms = (iat_us / 1_000).min(u32::MAX as u64) as u32;
@@ -488,6 +510,26 @@ impl Drop for EtwNetMonitor {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+#[cfg(target_os = "windows")]
+fn query_qpc_frequency() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> i32;
+    }
+    let mut freq: i64 = 0;
+    let ok = unsafe { QueryPerformanceFrequency(&mut freq) };
+    if ok != 0 && freq > 0 {
+        freq as u64
+    } else {
+        10_000_000
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_qpc_frequency() -> u64 {
+    10_000_000
 }
 
 #[cfg(target_os = "windows")]
@@ -828,12 +870,13 @@ mod win_etw {
             return;
         };
         let header_pid = rec.event_header.process_id;
+        let qpc_ts = rec.event_header.timestamp;
         let data = if !rec.user_data.is_null() && rec.user_data_length > 0 {
             std::slice::from_raw_parts(rec.user_data as *const u8, rec.user_data_length as usize)
         } else {
             &[]
         };
-        state.ingest_event(normalized_id, header_pid, data);
+        state.ingest_event(normalized_id, header_pid, qpc_ts, data);
     }
 
     unsafe extern "system" fn on_buffer_callback(logfile: *mut EventTraceLogfileW) -> u32 {
@@ -972,7 +1015,7 @@ mod tests {
         tx[12..16].copy_from_slice(&[192, 168, 1, 10]);
         tx[16..18].copy_from_slice(&36501u16.to_be_bytes());
         tx[18..20].copy_from_slice(&51000u16.to_be_bytes());
-        st.ingest_event(42, 9999, &tx);
+        st.ingest_event(42, 9999, 100_000_000, &tx);
 
         // Background download PID 4444 pulling 65536 bytes from Steam CDN
         let mut bg = [0u8; 24];
@@ -982,8 +1025,8 @@ mod tests {
         bg[12..16].copy_from_slice(&[155, 133, 248, 50]);
         bg[16..18].copy_from_slice(&55000u16.to_be_bytes());
         bg[18..20].copy_from_slice(&443u16.to_be_bytes());
-        st.ingest_event(11, 4444, &bg);
-        st.ingest_event(14, 4444, &bg); // TCP retransmit
+        st.ingest_event(11, 4444, 100_100_000, &bg);
+        st.ingest_event(14, 4444, 100_200_000, &bg); // TCP retransmit
 
         assert_eq!(st.game_udp_tx_pkts.load(Ordering::Relaxed), 1);
         assert_eq!(st.game_udp_tx_bytes.load(Ordering::Relaxed), 140);
@@ -994,6 +1037,37 @@ mod tests {
         assert_eq!(st.active_remote_port.load(Ordering::Relaxed), 36501);
         assert_eq!(st.other_rx_bytes.load(Ordering::Relaxed), 65536);
         assert_eq!(st.sys_tcp_retrans.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn qpc_timestamps_prevent_fake_1000ms_etw_flush_gap() {
+        let mut st = EtwSharedState::new();
+        st.qpc_freq = 10_000_000; // 10 MHz (10,000 ticks = 1 ms)
+        st.watched_pids[0].store(7777, Ordering::Relaxed);
+
+        let mut rx = [0u8; 24];
+        rx[0..4].copy_from_slice(&7777u32.to_le_bytes());
+        rx[4..8].copy_from_slice(&220u32.to_le_bytes());
+        rx[8..12].copy_from_slice(&[192, 168, 1, 10]);
+        rx[12..16].copy_from_slice(&[178, 107, 11, 61]);
+        rx[16..18].copy_from_slice(&51000u16.to_be_bytes());
+        rx[18..20].copy_from_slice(&36501u16.to_be_bytes());
+
+        // Simulate 30 packets delivered all at once in a single 1-second ETW kernel buffer flush,
+        // whose hardware QPC timestamps were spaced 33ms (330,000 ticks) apart.
+        let base_qpc: i64 = 500_000_000;
+        for i in 0..30 {
+            st.ingest_event(43, 7777, base_qpc + i * 330_000, &rx);
+        }
+
+        assert_eq!(st.game_udp_rx_pkts.load(Ordering::Relaxed), 30);
+        assert_eq!(
+            st.peak_udp_rx_iat_ms.load(Ordering::Relaxed),
+            33,
+            "Hardware QPC timestamp must preserve exact 33ms packet IAT despite 1s ETW batch flush"
+        );
+        let jit_ms = (st.jitter_us_x16.load(Ordering::Relaxed) / 16) / 1_000;
+        assert_eq!(jit_ms, 0, "Uniform 33ms spacing must report 0ms jitter");
     }
 
     #[cfg(target_os = "windows")]

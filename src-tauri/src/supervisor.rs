@@ -233,7 +233,8 @@ pub async fn run(app: AppHandle) {
             let guard = OP_LOCK.lock().await;
             let app_cl = app.clone();
             let cfg_cl = cfg.clone();
-            let wfp = restarts.len() >= 2;
+            // Never reset WFP / stop WinDivert kernel driver while a multiplayer game is running
+            let wfp = restarts.len() >= 2 && !crate::smart_lag::gamewatch::is_any_monitored_game_running();
             let res = tokio::task::spawn_blocking(move || restart_blocking(&app_cl, &cfg_cl, wfp)).await;
             drop(guard);
             match res {
@@ -260,8 +261,19 @@ pub async fn run(app: AppHandle) {
         }
 
         // ---------- Active connectivity probe (no locks held while probing) ----------
+        // Defer background DPI probe-restart churn while any monitored multiplayer game is running
+        // (prevents mid-match WinDivert/PAC/netsh/INTERNET_OPTION_SETTINGS_CHANGED spikes!).
         let warmed_up = on_since.map(|t| t.elapsed() > WARMUP).unwrap_or(false);
         if cfg.auto_healing && warmed_up && Instant::now() >= next_probe {
+            let game_live = tokio::task::spawn_blocking(
+                crate::smart_lag::gamewatch::is_any_monitored_game_running,
+            )
+            .await
+            .unwrap_or(false);
+            if game_live {
+                next_probe = Instant::now() + Duration::from_secs(30);
+                continue;
+            }
             match probe_round(&cfg).await {
                 None => next_probe = Instant::now() + PROBE_INTERVAL_OK,
                 Some((true, _)) => {

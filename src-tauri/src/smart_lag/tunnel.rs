@@ -28,7 +28,7 @@ use crate::smart_lag::{
         ip_checksum, patch_wg_reserved, synthesize_icmp_frag_needed, Ipv4Reassembler, NatTable,
         ReasmKey, INNER_MTU, PROBE_ICMP_ID, TCP_MSS_CLAMP,
     },
-    probe::{compute_ping_stats, PingStats, SelectedPopSlot},
+    probe::{attach_qwave_realtime_flow, compute_ping_stats, PingStats, QwaveFlowGuard, SelectedPopSlot},
     wintun::WintunSession,
 };
 use boringtun::noise::{Tunn, TunnResult};
@@ -182,6 +182,7 @@ struct PeerSlot {
     ingress_rtt_ms: u32,
     tunn: Mutex<Tunn>,
     sock: Arc<UdpSocket>,
+    _qwave: Option<QwaveFlowGuard>,
     reserved: [u8; 3],
     last_rx_ms: AtomicU64,
     last_tx_ms: AtomicU64,
@@ -835,16 +836,20 @@ impl TunnelDataPlane {
             }
         };
 
-        // 3) Timer thread (100 ms): keeps BOTH active and standby PeerSlots warm
+        // 3) Timer thread (250 ms, elevated priority): keeps BOTH active and standby PeerSlots warm
+        //    with minimal `slot.tunn` mutex contention against realtime TX/RX packet threads.
         let timer_active = Arc::clone(&active_slot);
         let timer_standby = Arc::clone(&standby_slot);
         let timer_stop = Arc::clone(&stop_flag);
         let timer_thread = match thread::Builder::new()
             .name("smartlag-timer".into())
             .spawn(move || {
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), 2); // THREAD_PRIORITY_HIGHEST
+                }
                 let mut timer_buf = vec![0u8; 2048];
                 while !timer_stop.load(Ordering::Acquire) {
-                    let rc = unsafe { WaitForSingleObject(stop_event, 100) };
+                    let rc = unsafe { WaitForSingleObject(stop_event, 250) };
                     if rc == 0 || timer_stop.load(Ordering::Acquire) {
                         break;
                     }
@@ -935,6 +940,7 @@ impl TunnelDataPlane {
 
     fn spawn_peer_slot(&self, seed: SelectedPopSlot) -> Arc<PeerSlot> {
         let _ = seed.sock.set_read_timeout(Some(Duration::from_millis(25)));
+        let qwave = attach_qwave_realtime_flow(&seed.sock, seed.endpoint);
         let now_ms = self.elapsed_ms();
         let slot = Arc::new(PeerSlot {
             endpoint: seed.endpoint,
@@ -943,6 +949,7 @@ impl TunnelDataPlane {
             ingress_rtt_ms: seed.ingress_rtt_ms,
             tunn: Mutex::new(seed.tunn),
             sock: Arc::new(seed.sock),
+            _qwave: qwave,
             reserved: seed.reserved,
             last_rx_ms: AtomicU64::new(now_ms),
             last_tx_ms: AtomicU64::new(0),

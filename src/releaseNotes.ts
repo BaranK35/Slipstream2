@@ -4,6 +4,20 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.8.0": {
+    tr: [
+      "Özel TR-VPS Oyun Omurgası Önceliği & Sıfır Ping Artışı Garantisi: SmartLag artık paylaşımlı genel düğümler yerine özel tek-kullanıcılı TR-VPS çekirdek WireGuard (16MB tampon + fq_codel + DSCP CS4) omurgasına kesin öncelik verir ve tünelin doğrudan bağlantınızdan daha yavaş olduğu hiçbir alt ağı tünele sokmaz.",
+      "Arka Plan Yükleme (Ekran Paylaşımı) Kalkanı & Donanım QPC ETW Zamanlayıcı: Eşzamanlı yüksek upload (ör. Discord 15 Mbps yayın) sırasında oyun paketlerinin gecikmesini önleyen Windows Policy QoS (CS4) + QWAVE akış önceliği eklendi; çekirdek ETW izleyicisi 1sn tampon boşaltma sapmasını sıfırlayan donanım QPC zaman damgalarına geçirildi ve maç ortası arka plan ağ yoklamaları susturuldu.",
+      "Tüm Oyunlar İçin Akıllı Dinamik EU Hızlandırma: ABD/uzak bölge alt ağları katalogdan temizlendi; diğer çok oyunculu oyunlarda (Roblox, CS2, Dota 2, Valorant, Fortnite vb.) yalnızca gerçek ping düşüşü (>= 4ms) sağlayan EU sunucuları hızlandırılır ve aktif maç akışları %100 sabitlenir.",
+      "Yenilenen Deterministik İSS & Strateji Bulucu + Sabit Üst Arayüz: Otomatik ASN tabanlı İSS algılama, ön-çözümlenmiş sıfır-önyargılı DNS, RAM içi anlık strateji geçişi ve 3 turlu çapraz turnuva ölçümü ile her çalıştırmada kesin en hızlı strateji bulunur; test sırasında üst sekme ve başlık çubuğunun kaybolması sorunu kökten giderildi."
+    ],
+    en: [
+      "Dedicated TR-VPS Backbone Priority & Zero-Ping-Regression Guarantee: SmartLag now prioritizes the single-tenant TR-VPS kernel WireGuard backbone (16MB buffers + fq_codel + DSCP CS4) over shared consumer POPs and strictly stays Direct whenever direct ISP ping is already equal or faster.",
+      "Upload Bufferbloat Shield & Hardware QPC ETW Timestamps: Added own-process Windows Policy QoS (CS4) + QWAVE socket flow priority to protect game packets during heavy background uploads (e.g. 15 Mbps Discord screen share), switched Kernel ETW packet timing to hardware QPC ticks, and silenced mid-match background probes.",
+      "Smart Dynamic EU Multi-Game Routing: Removed non-EU subnets and enforced a strict >= 4ms real ping-gain threshold with live ETW UDP Flow Pinning across Roblox, CS2, Dota 2, and all multiplayer games.",
+      "Deterministic 3-Round ISP & Strategy Auto-Finder + Pinned Top UI: Added automatic ASN ISP detection, pre-resolved zero-bias DoH warmup, <1µs in-RAM strategy swapping, and 3-round interleaved TTFB benchmarking, while permanently pinning the top navigation bar so it never scrolls out of view."
+    ]
+  },
   "0.7.0": {
     tr: [
       "E-0101 / EOS Ses & Oyun CDN Koruması: SmartLag Wintun adaptör önceliği yüksek metrik (500) ve sıçramasız yapılandırmayla yenilendi; artık Windows, Unity HttpClient ve Epic Online Services (EOS ses odası) hiçbir zaman sanal arayüzü tercih etmiyor. Ayrıca ROB RUN, Kefir, CacheFly, GCore, DigitalOcean ve EOS alan adları ile çevrimiçi oyun süreçleri DPI desync'e karşı kesin korumaya alındı ve WinDivert yeniden enjeksiyon hata kurtarması eklendi.",

@@ -350,6 +350,168 @@ pub fn order_with_updates(isp: &str, dir: Option<&Path>) -> Vec<String> {
     v
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DetectedIspInfo {
+    pub isp_id: String,
+    pub isp_name: String,
+    pub org_raw: String,
+}
+
+/// Deterministically maps an ASN / ISP organization string (from `ipinfo.io` / `ipwho.is`)
+/// to Slipstream's canonical Turkish ISP preset (`isp_id`, `isp_name`).
+pub fn classify_isp_from_org(raw: &str) -> Option<(&'static str, &'static str)> {
+    let lower = raw
+        .trim()
+        .to_lowercase()
+        .replace('ü', "u")
+        .replace('ö', "o")
+        .replace('ş', "s")
+        .replace('ç', "c")
+        .replace('ğ', "g")
+        .replace('ı', "i");
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("as9121")
+        || lower.contains("turk telekom")
+        || lower.contains("turktelekom")
+        || lower.contains("ttnet")
+    {
+        return Some(("turk-telekom", "Türk Telekom"));
+    }
+    if lower.contains("as34984")
+        || lower.contains("as16135")
+        || lower.contains("superonline")
+        || lower.contains("turkcell")
+        || lower.contains("tellcom")
+    {
+        return Some(("turkcell", "Turkcell Superonline"));
+    }
+    if lower.contains("as15924")
+        || lower.contains("as15897")
+        || lower.contains("vodafone")
+        || lower.contains("borusan")
+    {
+        return Some(("vodafone-tr", "Vodafone Türkiye"));
+    }
+    if lower.contains("as12735") || lower.contains("turknet") {
+        return Some(("turknet", "TurkNet"));
+    }
+    if lower.contains("turksat")
+        || lower.contains("kablonet")
+        || lower.contains("uydunet")
+        || lower.contains("millenicom")
+        || lower.contains("netspeed")
+        || lower.contains("comnet")
+        || lower.contains("gibibir")
+    {
+        return Some(("other", "Diğer / Otomatik"));
+    }
+    None
+}
+
+/// Auto-detects the user's ISP via public ASN/Org JSON endpoints (`ipinfo.io` -> `ipwho.is`)
+/// with strict 2.2s timeouts and `.no_proxy()` so local proxies never interfere.
+pub async fn detect_isp_online() -> Option<DetectedIspInfo> {
+    let client = reqwest::Client::builder()
+        .user_agent("Slipstream-ISP-Detect/1.0")
+        .connect_timeout( std::time::Duration::from_millis(1500) )
+        .timeout( std::time::Duration::from_millis(2200) )
+        .no_proxy()
+        .build()
+        .ok()?;
+
+    // 1) Primary: ipinfo.io/json ("org": "AS9121 Turk Telekomunikasyon Anonim Sirketi")
+    if let Ok(resp) = client.get("https://ipinfo.io/json").send().await {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                let org = json
+                    .get("org")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if let Some((id, name)) = classify_isp_from_org(&org) {
+                    return Some(DetectedIspInfo {
+                        isp_id: id.to_string(),
+                        isp_name: name.to_string(),
+                        org_raw: org,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2) Fallback: ipwho.is ("connection": {"asn": 9121, "org": "...", "isp": "..."})
+    if let Ok(resp) = client.get("https://ipwho.is/").send().await {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(conn) = json.get("connection") {
+                    let asn = conn.get("asn").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let org = conn.get("org").and_then(|v| v.as_str()).unwrap_or("");
+                    let isp_str = conn.get("isp").and_then(|v| v.as_str()).unwrap_or("");
+                    let combined = if asn > 0 {
+                        format!("AS{asn} {isp_str} {org}").trim().to_string()
+                    } else {
+                        format!("{isp_str} {org}").trim().to_string()
+                    };
+                    if let Some((id, name)) = classify_isp_from_org(&combined) {
+                        return Some(DetectedIspInfo {
+                            isp_id: id.to_string(),
+                            isp_name: name.to_string(),
+                            org_raw: combined,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Deterministic complexity penalty (in ms) favoring clean, standards-compliant TTL/split
+/// evasion over packet-corrupting (`badsum`/`badseq`) or out-of-order (`disorder`) modes
+/// whenever two strategies perform within normal 1-3ms internet noise.
+pub fn strategy_complexity_penalty_ms(id: &str) -> u64 {
+    match id {
+        "fake-split-ttl4" => 0,
+        "fake-split-md5sig" | "fake-split-pos1" => 1,
+        "fake-multisplit" | "multisplit-pos2" | "fake-autottl" | "fake-ttl4" => 2,
+        "fake-split-seqovl" => 3,
+        "fake-split-badsum" | "fake-ttl3" => 4,
+        _ => 6,
+    }
+}
+
+/// Computes `(median_ms, trimmed_jitter_ms, composite_score)` from multi-round TTFB samples.
+/// Trims the single highest outlier when `samples.len() >= 4` so a one-off background
+/// internet spike cannot randomly flip the selected strategy across repeated runs.
+pub fn score_strategy_samples_ms(samples_ms: &[u64], isp_rank: usize, id: &str) -> (u64, u64, u64) {
+    if samples_ms.is_empty() {
+        return (9999, 9999, 99_999);
+    }
+    let mut sorted = samples_ms.to_vec();
+    sorted.sort_unstable();
+    let active: &[u64] = if sorted.len() >= 4 {
+        &sorted[..sorted.len() - 1]
+    } else {
+        &sorted[..]
+    };
+    let median_ms = active[active.len() / 2];
+    let jitter_ms = if active.len() >= 2 {
+        (active[active.len() - 1].saturating_sub(active[0])) / 2
+    } else {
+        0
+    };
+    let rank_tiebreak = (isp_rank.min(6)) as u64;
+    let composite = median_ms
+        .saturating_add(jitter_ms / 2)
+        .saturating_add(strategy_complexity_penalty_ms(id))
+        .saturating_add(rank_tiebreak);
+    (median_ms, jitter_ms, composite)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +593,42 @@ mod tests {
 
         // Clean up
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_classify_isp_from_org_and_deterministic_scoring() {
+        assert_eq!(
+            classify_isp_from_org("AS9121 Turk Telekomunikasyon Anonim Sirketi"),
+            Some(("turk-telekom", "Türk Telekom"))
+        );
+        assert_eq!(
+            classify_isp_from_org("AS34984 Tellcom Iletisim Hizmetleri A.S. / Superonline"),
+            Some(("turkcell", "Turkcell Superonline"))
+        );
+        assert_eq!(
+            classify_isp_from_org("AS15924 Vodafone Net Iletisim Hizmetleri A.S."),
+            Some(("vodafone-tr", "Vodafone Türkiye"))
+        );
+        assert_eq!(
+            classify_isp_from_org("AS12735 TurkNet Iletisim Hizmetleri A.S."),
+            Some(("turknet", "TurkNet"))
+        );
+
+        // Single outlier spike (480ms) is trimmed on >=4 samples so median & jitter stay rock-solid
+        let (med_a, jit_a, score_a) =
+            score_strategy_samples_ms(&[118, 120, 121, 119, 480], 0, "fake-split-ttl4");
+        assert_eq!(med_a, 120);
+        assert_eq!(jit_a, 1);
+
+        // Within 1ms noise, clean ISP-#1 `fake-split-ttl4` deterministically beats `fake-ttl3-badseq`
+        let (_, _, score_badseq) =
+            score_strategy_samples_ms(&[118, 119, 120, 119, 121], 7, "fake-ttl3-badseq");
+        assert!(score_a < score_badseq);
+
+        // Genuinely faster strategy (92ms vs 120ms) always wins decisively regardless of rank!
+        let (med_fast, _, score_fast) =
+            score_strategy_samples_ms(&[91, 92, 93, 92], 3, "fake-split-seqovl");
+        assert_eq!(med_fast, 92);
+        assert!(score_fast < score_a);
     }
 }

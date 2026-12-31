@@ -55,9 +55,9 @@ const MAX_AUTO_UPLOADS_PER_HOUR: usize = 16;
 const MANUAL_DEBOUNCE_SECS: u64 = 4;
 const ISTANBUL_REF_TARGET: Ipv4Addr = Ipv4Addr::new(162, 159, 193, 13);
 
-// Detection thresholds (tuned to eliminate login false positives while catching every real stutter)
-const RX_FREEZE_GAP_THRESHOLD_MS: u32 = 260;
-const RX_MICRO_STUTTER_GAP_MS: u32 = 160;
+// Detection thresholds (tuned to eliminate lobby-heartbeat/ETW-flush false positives while catching every real match stutter)
+const RX_FREEZE_GAP_THRESHOLD_MS: u32 = 320;
+const RX_MICRO_STUTTER_GAP_MS: u32 = 220;
 const RX_JITTER_HIGH_MS: u16 = 45;
 const BURST_FLOOD_THRESHOLD_KB: u32 = 32;
 const SCHED_HITCH_THRESHOLD_MS: u16 = 65;
@@ -439,6 +439,7 @@ struct LiveForensicExtras {
     etw_active: bool,
     etw_events_total: u64,
     etw_remote_endpoint: Option<String>,
+    etw_remote_ip_port: Option<(Ipv4Addr, u16)>,
     etw_game_tcp_kb: u64,
     etw_other_kb: u64,
     etw_game_tcp_retrans: u64,
@@ -849,28 +850,29 @@ impl BlackboxRecorder {
                         sm_last_tx.store(started_t0.elapsed().as_millis() as u64, Ordering::Relaxed);
                     }
 
-                    // Sustained battle-flow guard: eliminates login/loading-screen false positives
-                    // while staying ultra-sensitive during real gameplay!
-                    let sustained_battle_flow = active_tx_ticks_1s >= 4 && rx_pkts_last_2s >= 6;
+                    // Sustained battle-flow guard: requires active match tickrate (>= 12 TX/s & >= 16 RX/2s)
+                    // so 5-6 Hz lobby heartbeats or loading screens NEVER trigger false stutter uploads,
+                    // while staying ultra-sensitive during real 20-64Hz gameplay!
+                    let sustained_battle_flow =
+                        tx_pkts_last_1s >= 12 && active_tx_ticks_1s >= 5 && rx_pkts_last_2s >= 16;
 
+                    // NOTE: Only compute wall-clock unanswered gap from Wintun's unbuffered
+                    // realtime data-plane timestamps! Kernel ETW flushes 64KB buffers once per
+                    // `flush_timer = 1s`, so wall-clock `etw_snap.elapsed_ms - last_udp_rx_ms`
+                    // reaches ~1000ms before every normal flush; ETW contributes exact hardware
+                    // QPC inter-packet `peak_udp_rx_iat_ms` and `udp_rx_jitter_ms` instead!
                     let tun_unanswered = compute_unanswered_rx_gap_ms(
                         tx_pkts_last_1s,
                         micro.elapsed_ms,
                         micro.last_tx_ms,
                         micro.last_rx_ms,
                     );
-                    let etw_unanswered = compute_unanswered_rx_gap_ms(
-                        tx_pkts_last_1s,
-                        etw_snap.elapsed_ms,
-                        etw_snap.last_udp_tx_ms,
-                        etw_snap.last_udp_rx_ms,
-                    );
                     let peak_iat = if sustained_battle_flow {
                         micro.peak_rx_iat_ms.max(etw_snap.peak_udp_rx_iat_ms)
                     } else {
                         0
                     };
-                    let rx_gap_ms = tun_unanswered.max(etw_unanswered).max(peak_iat);
+                    let rx_gap_ms = tun_unanswered.max(peak_iat);
                     let rx_jitter_ms = if sustained_battle_flow {
                         micro.rx_jitter_ms.max(etw_snap.udp_rx_jitter_ms)
                     } else {
@@ -966,6 +968,10 @@ impl BlackboxRecorder {
                         ex.etw_remote_endpoint = etw_snap
                             .active_remote_ip
                             .map(|ip| format!("{ip}:{}", etw_snap.active_remote_port));
+                        ex.etw_remote_ip_port = etw_snap
+                            .active_remote_ip
+                            .filter(|_| etw_snap.active_remote_port > 0)
+                            .map(|ip| (ip, etw_snap.active_remote_port));
                         ex.etw_game_tcp_kb =
                             (etw_snap.game_tcp_tx_bytes + etw_snap.game_tcp_rx_bytes) / 1024;
                         ex.etw_other_kb =
@@ -1235,6 +1241,23 @@ impl BlackboxRecorder {
         self.standby_promote_requested.swap(false, Ordering::AcqRel)
     }
 
+    /// Returns the latest 1Hz `(direct_game_ms, tunnel_game_ms)` probe readings so
+    /// `smart_lag/mod.rs` can update live RTT display without sending duplicate probes.
+    pub fn latest_probe_snapshot(&self) -> (Option<u32>, Option<u32>) {
+        let p = self.probes.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            p.latest_game_direct_ms.map(|v| v as u32),
+            p.latest_game_tun_ms.map(|v| v as u32),
+        )
+    }
+
+    /// Returns the most recently observed remote game UDP `(IPv4, port)` from Kernel ETW,
+    /// enabling zero-config live game server discovery & Flow Pinning across ALL games.
+    pub fn latest_etw_remote_udp(&self) -> Option<(Ipv4Addr, u16)> {
+        let ex = self.extras.lock().unwrap_or_else(|e| e.into_inner());
+        ex.etw_remote_ip_port
+    }
+
     pub fn status_view(&self) -> BlackboxStatusView {
         self.status_view
             .lock()
@@ -1481,7 +1504,7 @@ fn execute_incident_capture_and_upload(
         robrun_anomalies: anomalies.clone(),
     };
 
-    let verdict = classify_incident(&diag_input);
+    let mut verdict = classify_incident(&diag_input);
     if verdict.should_promote_standby {
         standby_promote.store(true, Ordering::Release);
     }
@@ -1537,6 +1560,15 @@ fn execute_incident_capture_and_upload(
             ex.bandwidth_hogs.clone(),
         )
     };
+
+    let max_nic_tx_kbps = focus_slice.iter().map(|b| b.nic_tx_kbps).max().unwrap_or(0);
+    if let Some(up_hog) = bw_hogs.iter().find(|h| h.tx_kbps >= 5_000) {
+        verdict.summary_tr.push_str(&format!(
+            " [Arka Plan Upload: {} {:.1} Mbps TX]",
+            up_hog.name,
+            up_hog.tx_kbps as f32 / 1000.0
+        ));
+    }
 
     let identity = crate::get_system_identity();
     let ts_utc = crate::diag::timestamp();
@@ -1735,10 +1767,25 @@ fn execute_incident_capture_and_upload(
     txt.push_str("\n--- 8. ROB RUN Player.log (SIKIŞTIRILMIŞ ÖZET) ---\n");
     txt.push_str(&player_log_digest);
 
-    // 1) Save local offline copy
+    // 1) Save local offline copy immediately before any network upload
     let bb_dir = data_dir.join("blackbox");
     let _ = fs::create_dir_all(&bb_dir);
     let _ = fs::write(bb_dir.join("latest-incident.txt"), txt.as_bytes());
+
+    // If an automated capture fired while the user's uplink is saturated (>= 6 Mbps TX,
+    // e.g. 15 Mbps Discord screen share), wait 3.5s on this background thread before
+    // uploading our compact JSON report so we never add upload contention mid-fight!
+    if capture_post_context && max_nic_tx_kbps >= 6_000 {
+        thread::sleep(Duration::from_millis(3500));
+    }
+
+    // Cap uploaded JSON timeline to the most recent 10.0s (100 x 100ms buckets) to keep
+    // HTTP upload payloads ultra-light (~32 KB instead of 206 KB).
+    let compact_buckets: &[MicroBucket] = if buckets.len() > 100 {
+        &buckets[buckets.len() - 100..]
+    } else {
+        &buckets[..]
+    };
 
     // 2) Build Discord embed payload
     let cfg = crate::engine::Config::load(&data_dir.to_path_buf());
@@ -1808,7 +1855,7 @@ fn execute_incident_capture_and_upload(
         "metrics_summary": metrics_summary,
         "robrun_anomalies": anomalies,
         "routes_snapshot": routes,
-        "timeline_100ms": buckets,
+        "timeline_100ms": compact_buckets,
         "report_text": txt,
         "discord_webhook_url": if custom_wh.starts_with("https://") { Some(custom_wh.clone()) } else { None },
         "discord_payload": discord_payload,

@@ -53,6 +53,13 @@ pub fn is_robrun_process_running() -> bool {
     is_robrun
 }
 
+/// Fast passive read-only check for whether ANY monitored multiplayer game is currently running.
+/// Used by `supervisor.rs` to suppress mid-match background WinDivert/PAC/netsh churn.
+pub fn is_any_monitored_game_running() -> bool {
+    let (detected, _, _, _) = detect_running_games();
+    detected.is_some()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivePeer {
     pub slot_id: String,

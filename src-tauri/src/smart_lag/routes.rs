@@ -273,16 +273,19 @@ impl RouteManager {
 
 /// Computes the pure desired `RouteVia` for a prefix before Flow Pinning / hysteresis.
 ///
-/// Anti-stutter tunnel policy (`v0.7.0`):
-/// - For `SubnetRole::EuGame` (e.g. ROB RUN `178.107.10/11/12/15.0/24`):
-///   Whenever the WireGuard tunnel is healthy (`0%` loss, PMTU `1280` verified), prefer `Tunnel`
-///   whenever `tunnel <= direct + 3ms` (enter) or `tunnel <= direct + 8ms` (stay), OR when direct
-///   has `>= 5%` loss or high jitter (`>= 6ms`). Even when direct ping is within 0-3ms of tunnel
-///   (e.g. 53ms direct vs 50ms tunnel), routing EU battle servers through TR-VPS WireGuard
-///   eliminates consumer ISP NAT/QoS micro-stutter, activates the 16MB Micro-Burst Absorber +
-///   Priority De-Bloat, and enables full 100ms per-packet Blackbox telemetry.
-/// - For `SubnetRole::Relay` (`5.188.179.236`, etc.): stay conservative (`tunnel + 4 < direct` or
-///   direct loss >= 10%) since EU relays also carry HTTPS `sops` traffic.
+/// Hard Zero-Ping-Regression Policy (`v0.8.0`):
+/// - SmartLag NEVER routes any subnet with `direct.median_ms > 125` or `tunnel.median_ms > 110`
+///   (never touches US/Asia servers or distorts multi-region matchmaking ping checks).
+/// - For `SubnetRole::EuGame` (ROB RUN EU-0 `178.107.10/11/12/15.0/24`):
+///   Enters `Tunnel` ONLY when `0%` loss + PMTU `1280` verified AND:
+///   (a) `tunnel + 1 <= direct` (genuinely faster than direct ISP), OR
+///   (b) `direct.loss_pct >= 5` while `tunnel <= direct + 2`, OR
+///   (c) `direct.jitter_ms >= 6.0` with cleaner tunnel jitter while `tunnel <= direct`.
+///   Stays on `Tunnel` only while `tunnel <= direct + 1` (never permits +3..+8ms ping inflation!).
+/// - For `SubnetRole::MultiGameEu` (Roblox EU, Valve SDR EU, and live ETW-discovered EU game `/24`s):
+///   Requires at least `4ms` real ping improvement (`tunnel + 4 <= direct`, stay while `tunnel + 1 <= direct`)
+///   or `>= 8%` direct packet-loss rescue with `tunnel <= direct`.
+/// - For `SubnetRole::Relay` (`5.188.179.236`, etc.): conservative `tunnel + 4 < direct`.
 fn compute_desired(prefix: Prefix24, input: &PrefixEvalInput, current: RouteVia) -> RouteVia {
     if is_forbidden_prefix(prefix, input.role) {
         return RouteVia::Direct;
@@ -304,19 +307,42 @@ fn compute_desired(prefix: Prefix24, input: &PrefixEvalInput, current: RouteVia)
             let (Some(direct), Some(tunnel)) = (input.direct, input.tunnel) else {
                 return RouteVia::Direct;
             };
-            if tunnel.loss_pct != 0 {
+            if tunnel.loss_pct != 0 || direct.median_ms > 125 || tunnel.median_ms > 105 {
                 return RouteVia::Direct;
             }
-            // Asymmetric anti-flap hysteresis band: enter tunnel at <= direct+3ms, stay up to direct+8ms
-            let max_overhead_ms: u32 = if current == RouteVia::Tunnel { 8 } else { 3 };
-            let tunnel_clean_or_faster =
-                tunnel.median_ms <= direct.median_ms.saturating_add(max_overhead_ms);
+            let tunnel_faster = if current == RouteVia::Tunnel {
+                // Tiny 1ms anti-flap deadband when already on Tunnel; steps out immediately if >=2ms slower
+                tunnel.median_ms <= direct.median_ms.saturating_add(1)
+            } else {
+                // Must genuinely beat direct ping by >=1ms to enter Tunnel
+                tunnel.median_ms.saturating_add(1) <= direct.median_ms
+            };
             let direct_lossy_rescue =
-                direct.loss_pct >= 5 && tunnel.median_ms <= direct.median_ms.saturating_add(15);
+                direct.loss_pct >= 5 && tunnel.median_ms <= direct.median_ms.saturating_add(2);
             let direct_jittery_rescue = direct.jitter_ms >= 6.0
-                && tunnel.jitter_ms + 2.0 < direct.jitter_ms
-                && tunnel.median_ms <= direct.median_ms.saturating_add(8);
-            if tunnel_clean_or_faster || direct_lossy_rescue || direct_jittery_rescue {
+                && tunnel.jitter_ms + 2.5 < direct.jitter_ms
+                && tunnel.median_ms <= direct.median_ms;
+            if tunnel_faster || direct_lossy_rescue || direct_jittery_rescue {
+                RouteVia::Tunnel
+            } else {
+                RouteVia::Direct
+            }
+        }
+        SubnetRole::MultiGameEu => {
+            if !input.tunnel_healthy || !input.pmtu_ok {
+                return RouteVia::Direct;
+            }
+            let (Some(direct), Some(tunnel)) = (input.direct, input.tunnel) else {
+                return RouteVia::Direct;
+            };
+            // Never touch US/Asia servers (>115ms direct) in other games!
+            if tunnel.loss_pct != 0 || direct.median_ms > 115 || tunnel.median_ms > 100 {
+                return RouteVia::Direct;
+            }
+            let min_gain_ms: u32 = if current == RouteVia::Tunnel { 1 } else { 4 };
+            let clearly_faster = tunnel.median_ms.saturating_add(min_gain_ms) <= direct.median_ms;
+            let direct_lossy_rescue = direct.loss_pct >= 8 && tunnel.median_ms <= direct.median_ms;
+            if clearly_faster || direct_lossy_rescue {
                 RouteVia::Tunnel
             } else {
                 RouteVia::Direct
@@ -329,12 +355,12 @@ fn compute_desired(prefix: Prefix24, input: &PrefixEvalInput, current: RouteVia)
             let (Some(direct), Some(tunnel)) = (input.direct, input.tunnel) else {
                 return RouteVia::Direct;
             };
-            if tunnel.loss_pct != 0 {
+            if tunnel.loss_pct != 0 || direct.median_ms > 125 || tunnel.median_ms > 105 {
                 return RouteVia::Direct;
             }
             let clearly_faster = tunnel.median_ms.saturating_add(4) < direct.median_ms;
             let direct_lossy_rescue =
-                direct.loss_pct >= 10 && tunnel.median_ms <= direct.median_ms.saturating_add(3);
+                direct.loss_pct >= 10 && tunnel.median_ms <= direct.median_ms.saturating_add(2);
             if clearly_faster || direct_lossy_rescue {
                 RouteVia::Tunnel
             } else {
@@ -752,29 +778,72 @@ mod tests {
     }
 
     #[test]
-    fn eu_game_protects_close_ping_battle_subnet_via_tunnel() {
-        // Real incident scenario: 178.107.15.0/24 had direct=53ms, tunnel=50ms (3ms gain).
-        // Must route via Tunnel so battle traffic gets 16MB burst absorber + clean WG path.
+    fn eu_game_and_multigame_enforce_strict_zero_ping_regression() {
+        // 1) EU-0 ROB RUN battle subnet: direct=53ms, tunnel=48ms (5ms gain) -> enters Tunnel.
         let mut mgr = RouteManager::new_dry_run(Path::new("."));
         let p = Prefix24([178, 107, 15]);
-        let input = PrefixEvalInput {
+        let faster_in = PrefixEvalInput {
             role: SubnetRole::EuGame,
             direct: Some(stats(53, 0)),
-            tunnel: Some(stats(50, 0)),
+            tunnel: Some(stats(48, 0)),
             pmtu_ok: true,
             pinned: false,
             eu_lock: true,
             tunnel_healthy: true,
         };
-        assert_eq!(mgr.update_prefix(p, input), RouteVia::Tunnel);
+        assert_eq!(mgr.update_prefix(p, faster_in), RouteVia::Tunnel);
 
-        // Equal ping or +2ms tunnel overhead stays protected on Tunnel without flapping.
-        let near_equal = PrefixEvalInput {
+        // +1ms deadband while already on Tunnel avoids flapping (50ms direct vs 51ms tunnel).
+        let deadband = PrefixEvalInput {
+            direct: Some(stats(50, 0)),
+            tunnel: Some(stats(51, 0)),
+            ..faster_in
+        };
+        assert_eq!(mgr.update_prefix(p, deadband), RouteVia::Tunnel);
+
+        // Fresh unrouted subnet where tunnel is slower (e.g. 50ms direct vs 52ms tunnel) MUST stay Direct!
+        let p_slower = Prefix24([178, 107, 11]);
+        let slower_in = PrefixEvalInput {
             direct: Some(stats(50, 0)),
             tunnel: Some(stats(52, 0)),
-            ..input
+            ..faster_in
         };
-        assert_eq!(mgr.update_prefix(p, near_equal), RouteVia::Tunnel);
+        assert_eq!(mgr.update_prefix(p_slower, slower_in), RouteVia::Direct);
+
+        // 2) MultiGameEu: requires >=4ms real ping reduction and NEVER touches >115ms US/Asia servers!
+        let p_us_rbx = Prefix24([128, 116, 95]);
+        let us_rbx_in = PrefixEvalInput {
+            role: SubnetRole::MultiGameEu,
+            direct: Some(stats(180, 0)),
+            tunnel: Some(stats(165, 0)),
+            pmtu_ok: true,
+            pinned: false,
+            eu_lock: true,
+            tunnel_healthy: true,
+        };
+        assert_eq!(
+            mgr.update_prefix(p_us_rbx, us_rbx_in),
+            RouteVia::Direct,
+            "High-ping US game subnet (>115ms) must NEVER be routed through tunnel"
+        );
+
+        let p_eu_rbx = Prefix24([128, 116, 21]);
+        let marginal_gain = PrefixEvalInput {
+            role: SubnetRole::MultiGameEu,
+            direct: Some(stats(52, 0)),
+            tunnel: Some(stats(50, 0)), // Only 2ms gain (<4ms threshold) -> stays Direct
+            ..us_rbx_in
+        };
+        assert_eq!(mgr.update_prefix(p_eu_rbx, marginal_gain), RouteVia::Direct);
+
+        let p_eu_rbx2 = Prefix24([128, 116, 44]);
+        let clear_gain = PrefixEvalInput {
+            role: SubnetRole::MultiGameEu,
+            direct: Some(stats(64, 0)),
+            tunnel: Some(stats(51, 0)), // 13ms gain -> enters Tunnel!
+            ..us_rbx_in
+        };
+        assert_eq!(mgr.update_prefix(p_eu_rbx2, clear_gain), RouteVia::Tunnel);
     }
 
     #[test]
