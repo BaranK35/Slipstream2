@@ -49,7 +49,7 @@ const TX_BATCH_CAP: usize = 64;
 const SMALL_REALTIME_MAX_BYTES: usize = 320;
 const RETIRED_SLOT_DRAIN_MS: u64 = 3_000;
 const FAILOVER_TX_ACTIVE_WINDOW_MS: u64 = 2_000;
-const FAILOVER_RX_SILENCE_MS: u64 = 3_000;
+const FAILOVER_RX_SILENCE_MS: u64 = 5_000;
 const BURST_WINDOW_US: u64 = 1_000; // 1 ms slice
 const BURST_BYTES_PER_MS: usize = 32_768; // 32 KB / 1 ms (256 Mbps)
 const SHOCK_ABSORBER_CAP_BYTES: usize = 16 * 1024 * 1024; // 16 MB micro-burst shock absorber
@@ -1146,8 +1146,10 @@ impl TunnelDataPlane {
         Some(ep)
     }
 
-    /// Automatically promotes warm standby if the active slot sent TX packets within the last 2s
-    /// but received zero valid decrypted RX packets for `> 3.0s`.
+    /// Automatically promotes warm standby ONLY if the active slot sent TX packets within the
+    /// last 2s, received zero valid decrypted RX packets for `> 5.0s`, AND a direct live
+    /// in-tunnel liveness probe to `1.1.1.1` also fails (preventing false failovers when a game
+    /// server blocks ICMP or pauses during a loading screen!).
     pub fn check_and_auto_failover(&self) -> Option<SocketAddr> {
         let active = self.active_slot.read().ok()?.clone()?;
         let now = self.elapsed_ms();
@@ -1158,6 +1160,14 @@ impl TunnelDataPlane {
             && now.saturating_sub(last_tx) <= FAILOVER_TX_ACTIVE_WINDOW_MS
             && now.saturating_sub(last_rx) > FAILOVER_RX_SILENCE_MS
         {
+            // Confirm backbone is genuinely unreachable before retiring TR-VPS Özel!
+            if self
+                .probe_in_tunnel(Ipv4Addr::new(1, 1, 1, 1), 32, 2, 500)
+                .is_some_and(|st| st.samples > 0)
+            {
+                active.last_rx_ms.store(self.elapsed_ms(), Ordering::Release);
+                return None;
+            }
             if let Some(ep) = self.promote_standby_if_available() {
                 self.auto_failovers.fetch_add(1, Ordering::Relaxed);
                 return Some(ep);

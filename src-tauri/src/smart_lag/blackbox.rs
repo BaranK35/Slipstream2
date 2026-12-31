@@ -225,7 +225,10 @@ pub fn classify_incident(inp: &WindowDiagnosticsInput) -> ClassificationResult {
         .map(|m| m.saturating_sub(inp.baseline_game_direct_ms))
         .unwrap_or(0);
     if inp.trigger == "backbone_auto_failover"
-        || inp.game_probe_losses >= 2
+        || (inp.game_probe_losses >= 3
+            && inp.gw_probe_losses == 0
+            && inp.isp_probe_losses == 0
+            && inp.max_nic_kbps < LAN_FLOOD_KBPS)
         || (game_spike >= RTT_SPIKE_DELTA_MS
             && isp_spike < 15
             && gw_spike < 8
@@ -623,6 +626,18 @@ impl BlackboxRecorder {
                     };
                     // Probe direct physical game server every 2nd tick to triangulate Direct vs Tunnel
                     let probe_direct_game = loop_idx.is_multiple_of(2) && !target_ip.is_unspecified();
+                    // Only treat tunnel ICMP timeout as a backbone failure if `target_ip` is known to
+                    // answer ICMP (EU-0 ROB RUN servers or a target that replied directly). Servers
+                    // that block ICMP (e.g. Roblox `128.116.13.34`) must NEVER falsely accuse TR-VPS!
+                    let target_is_known_pingable = {
+                        let [a, b, c, _] = target_ip.octets();
+                        a == 178 && b == 107 && matches!(c, 10 | 11 | 12 | 15)
+                    };
+                    let tun_probe_ip = if target_is_known_pingable {
+                        target_ip
+                    } else {
+                        Ipv4Addr::new(178, 107, 12, 77)
+                    };
 
                     let (gw_res, isp_res, dir_game_res, tun_res) = thread::scope(|s| {
                         let h_gw = s.spawn(|| {
@@ -641,14 +656,14 @@ impl BlackboxRecorder {
                             if !probe_direct_game {
                                 return None;
                             }
-                            probe::ping_physical(physical_ip, target_ip, 1, 900)
+                            probe::ping_physical(physical_ip, tun_probe_ip, 1, 900)
                                 .filter(|st| st.samples > 0)
                                 .map(|st| st.median_ms.min(9999) as u16)
                         });
                         let h_tun = s.spawn(|| {
                             let dp_g = pr_dp.read().unwrap_or_else(|e| e.into_inner());
                             dp_g.as_ref()
-                                .and_then(|dp| dp.probe_in_tunnel(target_ip, 32, 1, 900))
+                                .and_then(|dp| dp.probe_in_tunnel(tun_probe_ip, 32, 1, 900))
                                 .filter(|st| st.samples > 0)
                                 .map(|st| st.median_ms.min(9999) as u16)
                         });

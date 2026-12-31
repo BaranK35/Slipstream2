@@ -754,7 +754,7 @@ fn evaluate_game_and_relay_prefixes(
                 tunnel_healthy,
             },
         );
-        if tunnel_healthy && !o.pmtu_ok {
+        if tunnel_healthy && o.tunnel.is_some() && !o.pmtu_ok {
             crate::diag::warn(
                 "smartlag",
                 &format!("PMTU 1280B testi başarısız ({}); doğrudan rota korunuyor", o.prefix),
@@ -1418,12 +1418,47 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
                         &format!("Aktif omurga yanıt vermedi; yedek İstanbul düğümüne geçildi: {new_ep}"),
                     );
                 } else if bb_wants_failover {
-                    if let Some(new_ep) = dp.promote_standby_if_available() {
-                        rt.swap_pending.store(false, Ordering::SeqCst);
-                        crate::diag::warn(
-                            "smartlag",
-                            &format!("Kara Kutu omurga dalgalanması saptadı; sıcak yedek düğüme geçildi: {new_ep}"),
-                        );
+                    // Verify active backbone is genuinely down via 1.1.1.1 before demoting TR-VPS Özel
+                    let active_really_dead = dp
+                        .probe_in_tunnel(Ipv4Addr::new(1, 1, 1, 1), 32, 2, 500)
+                        .map(|st| st.samples == 0)
+                        .unwrap_or(true);
+                    if active_really_dead {
+                        if let Some(new_ep) = dp.promote_standby_if_available() {
+                            rt.swap_pending.store(false, Ordering::SeqCst);
+                            crate::diag::warn(
+                                "smartlag",
+                                &format!("Kara Kutu omurga kopması doğruladı; sıcak yedek düğüme geçildi: {new_ep}"),
+                            );
+                        }
+                    }
+                }
+
+                // Self-healing TR-VPS recovery: if we ever fell back to shared Cloudflare IST,
+                // automatically probe TR-VPS Özel every ~60s while unpinned and restore it!
+                if tick.is_multiple_of(24)
+                    && dp.active_provider() != Some("TR-VPS Özel")
+                    && !any_game_flow_currently_pinned(&rt, &gw_snap, Some(dp))
+                {
+                    let targets = [PRIMARY_EU_PROBE, Ipv4Addr::new(178, 107, 10, 199)];
+                    if let Some((loss, trvps_slot)) = probe::probe_private_trvps_slot(
+                        &rt.data_dir,
+                        "primary",
+                        rt.physical_ip,
+                        rt.physical_if_index,
+                        &targets,
+                    ) {
+                        if loss == 0 {
+                            let ep_log = trvps_slot.endpoint;
+                            let rtt = trvps_slot.game_rtt_ms;
+                            dp.swap_or_set_standby(trvps_slot, true);
+                            rt.mode_is_backbone.store(true, Ordering::SeqCst);
+                            rt.swap_pending.store(false, Ordering::SeqCst);
+                            crate::diag::info(
+                                "smartlag",
+                                &format!("Özel TR-VPS omurgası tekrar sağlıklı; kesintisiz geri geçildi: {ep_log} ({rtt} ms)"),
+                            );
+                        }
                     }
                 }
 

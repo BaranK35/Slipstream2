@@ -4,6 +4,16 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.8.1": {
+    tr: [
+      "TR-VPS Özel Sahte Failover Düzeltmesi: Ping yanıtını engelleyen oyun sunucularında (ör. Roblox) Kara Kutu'nun yanlışlıkla TR-VPS Özel omurgasını düşürüp Cloudflare IST'ye atması kökten giderildi; artık her failover öncesi 1.1.1.1 üzerinden gerçek omurga canlılığı doğrulanır.",
+      "Otomatik TR-VPS Geri Dönüşü: Geçici bir kopmada yedek düğüme geçilse bile, maç bittiğinde TR-VPS Özel omurgası otomatik olarak geri yüklenir."
+    ],
+    en: [
+      "Fixed False TR-VPS Failover on ICMP-Blocked Game Servers: Prevented ICMP-blocking game servers (e.g. Roblox) from triggering false failovers from dedicated TR-VPS Özel onto shared Cloudflare IST by verifying real tunnel liveness against 1.1.1.1 before any failover.",
+      "Automatic TR-VPS Self-Recovery: If a temporary outage ever promotes standby, SmartLag automatically restores TR-VPS Özel once idle."
+    ]
+  },
   "0.8.0": {
     tr: [
       "Özel TR-VPS Oyun Omurgası Önceliği & Sıfır Ping Artışı Garantisi: SmartLag artık paylaşımlı genel düğümler yerine özel tek-kullanıcılı TR-VPS çekirdek WireGuard (16MB tampon + fq_codel + DSCP CS4) omurgasına kesin öncelik verir ve tünelin doğrudan bağlantınızdan daha yavaş olduğu hiçbir alt ağı tünele sokmaz.",
