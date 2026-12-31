@@ -498,7 +498,7 @@ export default function App() {
   }, [isLangMenuOpen]);
 
   const getDisplayVersion = (rawVer?: string) => {
-    const v = (rawVer || "0.8.1").replace(/^v/, "");
+    const v = (rawVer || "0.8.2").replace(/^v/, "");
     const parts = v.split(/[.+]/);
     if (parts.length > 3) {
       return `${parts[0]}.${parts[1]}.${parts[2]}`;
@@ -1097,7 +1097,7 @@ export default function App() {
             <img src={logoSvg} alt="Slipstream" className="brand-logo" />
             <div className="status-indicator busy" />
             <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.8.1")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.8.2")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
           </div>
           <div className="window-controls">
             <button className="win-btn minimize" title={t.minimizeTitle} onClick={() => invoke("hide_window")}>
@@ -1909,7 +1909,7 @@ export default function App() {
           <img src={logoSvg} alt="Slipstream" className="brand-logo" />
           <div className={`status-indicator ${busy ? "busy" : on ? "active" : "inactive"}`} />
           <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.8.1")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.8.2")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
         </div>
         <div className="window-controls">
           <button
@@ -2772,7 +2772,7 @@ export default function App() {
                     <div className="pref-meta">
                       <span className="pref-name">{t.versionCheckLabel}</span>
                       <span className="pref-desc">
-                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.8.1"}
+                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.8.2"}
                         {updateInfo?.has_update ? (
                           <span style={{ color: "var(--cyan)", fontWeight: 600, marginLeft: 6 }}>
                             {t.newVersionLiveTag(updateInfo.latest_version)}
@@ -3239,7 +3239,15 @@ export default function App() {
                             title={smartLag.blackbox.last_summary_tr || undefined}
                           >
                             {smartLag.blackbox.last_root_cause_tr
-                              ? `${smartLag.blackbox.last_incident_time ? `[${smartLag.blackbox.last_incident_time}] ` : ""}${smartLag.blackbox.last_root_cause_tr}`
+                              ? (() => {
+                                  const prefix = smartLag.blackbox.last_incident_time
+                                    ? `[${smartLag.blackbox.last_incident_time}] `
+                                    : "";
+                                  const uploadTag = smartLag.blackbox.last_summary_tr?.match(
+                                    /\[Arka Plan Upload:[^\]]+\]/
+                                  )?.[0];
+                                  return `${prefix}${smartLag.blackbox.last_root_cause_tr}${uploadTag ? ` • ${uploadTag}` : ""}`;
+                                })()
                               : lang === "tr"
                               ? "En ufak takılmada kök nedeni bulup otomatik VPS'e yollar (Oyun içi: Ctrl+F9)"
                               : "Auto-detects micro-stutters & sends forensic log to VPS (In-game: Ctrl+F9)"}
@@ -4305,7 +4313,7 @@ export default function App() {
                 <span style={{ fontSize: 16 }}>🚀</span>
                 <h3 className="modal-title">
                   {t.releaseNotesTitle(
-                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.8.1"
+                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.8.2"
                   )}
                 </h3>
               </div>
@@ -4314,7 +4322,7 @@ export default function App() {
             <div className="modal-body" style={{ maxHeight: "320px", overflowY: "auto", padding: "14px 16px" }}>
               <div className="release-notes-list">
                 {(() => {
-                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.8.1";
+                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.8.2";
                   const notesText = updateInfo?.release_notes?.trim();
 
                   if (notesText && notesText.length > 0) {

@@ -19,7 +19,7 @@
 
 use std::{
     collections::HashMap,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, Ipv6Addr},
     sync::{
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
@@ -29,6 +29,7 @@ use std::{
 };
 
 const MAX_WATCHED_PIDS: usize = 8;
+const PID_BW_BUCKET_SECS: f32 = 5.0;
 
 /// Snapshot of 100ms-pollable kernel ETW network counters for Blackbox v3.0.
 #[derive(Clone, Copy, Debug, Default)]
@@ -103,6 +104,45 @@ pub fn parse_kernel_net_ipv4_event(event_id: u16, data: &[u8]) -> Option<ParsedK
     })
 }
 
+/// Parsed IPv6 header prefix shared by `TcpIp` / `UdpIp` IPv6 kernel ETW events
+/// (opcodes 26 = SendIPV6, 27 = RecvIPV6, 30 = TcpRetransmitIPV6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedKernelNetEventV6 {
+    pub event_id: u16,
+    pub pid: u32,
+    pub size: u32,
+    pub daddr: Ipv6Addr,
+    pub saddr: Ipv6Addr,
+    pub dport: u16,
+    pub sport: u16,
+}
+
+/// Parses the 44-byte binary prefix of `TcpIp_TypeGroup2` / `UdpIp_TypeGroup2` IPv6 events:
+/// `pid: u32 (LE), size: u32 (LE), daddr: [u8; 16], saddr: [u8; 16], dport: u16 (BE), sport: u16 (BE)`.
+#[inline]
+pub fn parse_kernel_net_ipv6_event(event_id: u16, data: &[u8]) -> Option<ParsedKernelNetEventV6> {
+    if data.len() < 44 {
+        return None;
+    }
+    let pid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let mut d_bytes = [0u8; 16];
+    let mut s_bytes = [0u8; 16];
+    d_bytes.copy_from_slice(&data[8..24]);
+    s_bytes.copy_from_slice(&data[24..40]);
+    let dport = u16::from_be_bytes([data[40], data[41]]);
+    let sport = u16::from_be_bytes([data[42], data[43]]);
+    Some(ParsedKernelNetEventV6 {
+        event_id,
+        pid,
+        size,
+        daddr: Ipv6Addr::from(d_bytes),
+        saddr: Ipv6Addr::from(s_bytes),
+        dport,
+        sport,
+    })
+}
+
 /// Returns true if `ip` belongs to the authoritative ROB RUN GCore EU/US supernet (`178.107.8.0/21`).
 #[inline]
 fn is_robrun_supernet(ip: Ipv4Addr) -> bool {
@@ -120,6 +160,121 @@ fn is_local_or_multicast(ip: Ipv4Addr) -> bool {
         || (a == 172 && (16..=31).contains(&b))
         || (a == 169 && b == 254)
         || a >= 224
+}
+
+#[inline]
+fn pick_remote_ipv4(daddr: Ipv4Addr, saddr: Ipv4Addr) -> Ipv4Addr {
+    if !is_local_or_multicast(daddr) {
+        daddr
+    } else {
+        saddr
+    }
+}
+
+#[inline]
+fn is_local_or_multicast_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_local_or_multicast(v4);
+    }
+    let seg0 = ip.segments()[0];
+    // fe80::/10 link-local or fc00::/7 unique-local (ULA)
+    (seg0 & 0xFFC0) == 0xFE80 || (seg0 & 0xFE00) == 0xFC00
+}
+
+#[inline]
+fn pick_remote_ipv6(daddr: Ipv6Addr, saddr: Ipv6Addr) -> Ipv6Addr {
+    if !is_local_or_multicast_v6(daddr) {
+        daddr
+    } else {
+        saddr
+    }
+}
+
+/// Double-buffered (current + previous 5s bucket) sliding per-PID bandwidth estimator.
+/// Eliminates the 4x fake Mbps spikes caused by abrupt bucket resets when a 1.0s ETW kernel
+/// buffer flush lands right after rotation.
+struct PidBwWindow {
+    bucket_start: Instant,
+    prev_duration_secs: f32,
+    prev: HashMap<u32, (u64, u64)>,
+    curr: HashMap<u32, (u64, u64)>,
+}
+
+impl PidBwWindow {
+    fn new(now: Instant) -> Self {
+        Self {
+            bucket_start: now,
+            prev_duration_secs: 0.0,
+            prev: HashMap::with_capacity(64),
+            curr: HashMap::with_capacity(64),
+        }
+    }
+
+    fn rotate_if_due(&mut self, now: Instant) {
+        let elapsed = now.duration_since(self.bucket_start).as_secs_f32();
+        if elapsed >= PID_BW_BUCKET_SECS * 2.0 {
+            self.prev.clear();
+            self.curr.clear();
+            self.prev_duration_secs = 0.0;
+            self.bucket_start = now;
+        } else if elapsed >= PID_BW_BUCKET_SECS {
+            std::mem::swap(&mut self.prev, &mut self.curr);
+            self.curr.clear();
+            self.prev_duration_secs = elapsed;
+            self.bucket_start = now;
+        }
+    }
+
+    fn record_at(&mut self, now: Instant, pid: u32, tx: u64, rx: u64) {
+        self.rotate_if_due(now);
+        if self.curr.len() < 128 || self.curr.contains_key(&pid) {
+            let entry = self.curr.entry(pid).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(tx);
+            entry.1 = entry.1.saturating_add(rx);
+        }
+    }
+
+    fn top_pids_at(&mut self, now: Instant, limit: usize) -> Vec<PidBandwidthEntry> {
+        self.rotate_if_due(now);
+        let curr_secs = now.duration_since(self.bucket_start).as_secs_f32();
+        // Because ETW flushes kernel buffers on a 1.0s timer, any non-empty current bucket
+        // may already hold up to 1.0s of bytes even at curr_secs == 0.05s. Flooring the
+        // non-empty current bucket's effective duration at 1.0s prevents 4x post-rotation spikes.
+        let effective_curr = if self.curr.is_empty() {
+            curr_secs
+        } else {
+            curr_secs.max(1.0)
+        };
+        let window_secs = (self.prev_duration_secs + effective_curr).max(1.0);
+
+        let mut merged: HashMap<u32, (u64, u64)> =
+            HashMap::with_capacity(self.prev.len() + self.curr.len());
+        for (&pid, &(tx, rx)) in &self.prev {
+            merged.insert(pid, (tx, rx));
+        }
+        for (&pid, &(tx, rx)) in &self.curr {
+            let e = merged.entry(pid).or_insert((0, 0));
+            e.0 = e.0.saturating_add(tx);
+            e.1 = e.1.saturating_add(rx);
+        }
+
+        let mut entries: Vec<PidBandwidthEntry> = merged
+            .into_iter()
+            .filter(|(_, (tx, rx))| *tx + *rx >= 4096)
+            .map(|(pid, (tx_bytes, rx_bytes))| PidBandwidthEntry {
+                pid,
+                tx_bytes,
+                rx_bytes,
+                window_secs,
+            })
+            .collect();
+        entries.sort_by(|a, b| (b.tx_bytes + b.rx_bytes).cmp(&(a.tx_bytes + a.rx_bytes)));
+        entries.truncate(limit);
+        entries
+    }
 }
 
 struct EtwSharedState {
@@ -155,8 +310,8 @@ struct EtwSharedState {
     active_remote_port: AtomicU16,
     events_processed: AtomicU64,
 
-    /// Periodic per-PID bandwidth window for non-game traffic (rotated every 5s).
-    pid_bw: Mutex<(Instant, HashMap<u32, (u64, u64)>)>,
+    /// Double-buffered (current + previous 5s) sliding per-PID bandwidth window for non-game traffic.
+    pid_bw: Mutex<PidBwWindow>,
 }
 
 impl EtwSharedState {
@@ -189,7 +344,7 @@ impl EtwSharedState {
             active_remote_ip: AtomicU32::new(0),
             active_remote_port: AtomicU16::new(0),
             events_processed: AtomicU64::new(0),
-            pid_bw: Mutex::new((Instant::now(), HashMap::with_capacity(64))),
+            pid_bw: Mutex::new(PidBwWindow::new(Instant::now())),
         }
     }
 
@@ -247,18 +402,89 @@ impl EtwSharedState {
             return;
         }
 
+        // IPv6 TCP/UDP events: 26 (TcpSendIPV6), 27 (TcpRecvIPV6), 30 (TcpRetransmitIPV6),
+        // 58 (UdpSendIPV6), 59 (UdpRecvIPV6)
+        if matches!(event_id, 26 | 27 | 30 | 58 | 59) {
+            let Some(ev6) = parse_kernel_net_ipv6_event(event_id, user_data) else {
+                return;
+            };
+            let pid = if ev6.pid != 0 { ev6.pid } else { header_pid };
+            let sz = ev6.size as u64;
+            // Ignore loopback, multicast (mDNS/NDP/SSDP), or unspecified on either endpoint so
+            // local global-IPv6 -> multicast packets never leak into external bandwidth_hogs.
+            if ev6.daddr.is_loopback()
+                || ev6.saddr.is_loopback()
+                || ev6.daddr.is_multicast()
+                || ev6.saddr.is_multicast()
+                || ev6.daddr.is_unspecified()
+                || ev6.saddr.is_unspecified()
+            {
+                return;
+            }
+            let is_game = pid != self.own_pid && self.is_watched_pid(pid);
+            let remote_v6 = pick_remote_ipv6(ev6.daddr, ev6.saddr);
+
+            match event_id {
+                26 => {
+                    if is_game {
+                        self.game_tcp_tx_bytes.fetch_add(sz, Ordering::Relaxed);
+                    } else if pid != self.own_pid && !is_local_or_multicast_v6(remote_v6) {
+                        self.other_tx_bytes.fetch_add(sz, Ordering::Relaxed);
+                        self.record_pid_bw(pid, sz, 0);
+                    }
+                }
+                27 => {
+                    if is_game {
+                        self.game_tcp_rx_bytes.fetch_add(sz, Ordering::Relaxed);
+                    } else if pid != self.own_pid && !is_local_or_multicast_v6(remote_v6) {
+                        self.other_rx_bytes.fetch_add(sz, Ordering::Relaxed);
+                        self.record_pid_bw(pid, 0, sz);
+                    }
+                }
+                30 => {
+                    self.sys_tcp_retrans.fetch_add(1, Ordering::Relaxed);
+                    if is_game {
+                        self.game_tcp_retrans.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                58 => {
+                    if !is_game && pid != self.own_pid && !is_local_or_multicast_v6(remote_v6) {
+                        self.other_tx_bytes.fetch_add(sz, Ordering::Relaxed);
+                        self.record_pid_bw(pid, sz, 0);
+                    }
+                }
+                59 => {
+                    if !is_game && pid != self.own_pid && !is_local_or_multicast_v6(remote_v6) {
+                        self.other_rx_bytes.fetch_add(sz, Ordering::Relaxed);
+                        self.record_pid_bw(pid, 0, sz);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         let Some(ev) = parse_kernel_net_ipv4_event(event_id, user_data) else {
             return;
         };
         let pid = if ev.pid != 0 { ev.pid } else { header_pid };
         let sz = ev.size as u64;
 
-        // Ignore loopback & our own WireGuard/probe process from bandwidth-hog stats
-        if ev.daddr.is_loopback() && ev.saddr.is_loopback() {
+        // Ignore loopback, multicast, broadcast, or unspecified on either endpoint
+        if ev.daddr.is_loopback()
+            || ev.saddr.is_loopback()
+            || ev.daddr.is_multicast()
+            || ev.saddr.is_multicast()
+            || ev.daddr.is_broadcast()
+            || ev.saddr.is_broadcast()
+            || ev.daddr.is_unspecified()
+            || ev.saddr.is_unspecified()
+        {
             return;
         }
 
         let is_game = pid != self.own_pid && self.is_game_event(pid, ev.daddr, ev.saddr);
+        let remote_ip = pick_remote_ipv4(ev.daddr, ev.saddr);
 
         match event_id {
             // 42 = UdpSendIpv4
@@ -276,7 +502,7 @@ impl EtwSharedState {
                             .store(u32::from(ev.daddr), Ordering::Relaxed);
                         self.active_remote_port.store(ev.dport, Ordering::Relaxed);
                     }
-                } else if pid != self.own_pid && !is_local_or_multicast(ev.daddr) {
+                } else if pid != self.own_pid && !is_local_or_multicast(remote_ip) {
                     self.other_tx_bytes.fetch_add(sz, Ordering::Relaxed);
                     self.record_pid_bw(pid, sz, 0);
                 }
@@ -284,11 +510,6 @@ impl EtwSharedState {
             // 43 = UdpRecvIpv4
             43 => {
                 if is_game {
-                    let remote_ip = if !is_local_or_multicast(ev.daddr) {
-                        ev.daddr
-                    } else {
-                        ev.saddr
-                    };
                     let remote_port = if !is_local_or_multicast(ev.daddr) {
                         ev.dport
                     } else {
@@ -302,36 +523,46 @@ impl EtwSharedState {
                         self.game_udp_rx_bytes.fetch_add(sz, Ordering::Relaxed);
                         self.last_udp_rx_ms.store(wall_ms, Ordering::Relaxed);
 
-                        // CRITICAL: Use the kernel's exact hardware QPC packet arrival tick
-                        // (`EventHeader.TimeStamp`, `ClientContext = 1`) rather than user-mode
-                        // callback wall-clock time! ETW flushes 64KB kernel buffers once per
-                        // `flush_timer = 1s`, delivering ~30 packets in one burst; QPC preserves
-                        // true microsecond inter-packet spacing (zero fake 1000ms RX gap spikes!).
-                        let pkt_us = self
-                            .qpc_to_us(qpc_ts)
-                            .unwrap_or_else(|| self.started_at.elapsed().as_micros() as u64);
-                        let prev_us = self.prev_udp_rx_us.swap(pkt_us, Ordering::Relaxed);
-                        if prev_us > 0 && pkt_us > prev_us {
-                            let iat_us = pkt_us - prev_us;
-                            // Only measure gaps within an active session (< 5 seconds)
-                            if iat_us < 5_000_000 {
-                                let iat_ms = (iat_us / 1_000).min(u32::MAX as u64) as u32;
-                                self.peak_udp_rx_iat_ms.fetch_max(iat_ms, Ordering::Relaxed);
+                        // Filter IAT & jitter strictly to primary game server IP when known
+                        // so region_user / user / EOS Voice UDP sockets never pollute battle jitter.
+                        let target_raw = self.target_server_ip.load(Ordering::Relaxed);
+                        let matches_primary =
+                            target_raw == 0 || remote_ip == Ipv4Addr::from(target_raw);
 
-                                let prev_iat = self.prev_udp_iat_us.swap(iat_us, Ordering::Relaxed);
-                                if prev_iat > 0 {
-                                    let diff = iat_us.abs_diff(prev_iat);
-                                    // RFC 3550 exponential jitter: J += (|D| - J) / 16
-                                    let cur_j16 = self.jitter_us_x16.load(Ordering::Relaxed);
-                                    let next_j16 = cur_j16.saturating_sub(cur_j16 / 16).saturating_add(diff);
-                                    self.jitter_us_x16.store(next_j16, Ordering::Relaxed);
+                        if matches_primary {
+                            // CRITICAL: Use the kernel's exact hardware QPC packet arrival tick
+                            // (`EventHeader.TimeStamp`, `ClientContext = 1`) rather than user-mode
+                            // callback wall-clock time! ETW flushes 64KB kernel buffers once per
+                            // `flush_timer = 1s`, delivering ~30 packets in one burst; QPC preserves
+                            // true microsecond inter-packet spacing (zero fake 1000ms RX gap spikes!).
+                            let pkt_us = self
+                                .qpc_to_us(qpc_ts)
+                                .unwrap_or_else(|| self.started_at.elapsed().as_micros() as u64);
+                            let prev_us = self.prev_udp_rx_us.swap(pkt_us, Ordering::Relaxed);
+                            if prev_us > 0 && pkt_us > prev_us {
+                                let iat_us = pkt_us - prev_us;
+                                // Only measure gaps within an active session (< 5 seconds)
+                                if iat_us < 5_000_000 {
+                                    let iat_ms = (iat_us / 1_000).min(u32::MAX as u64) as u32;
+                                    self.peak_udp_rx_iat_ms.fetch_max(iat_ms, Ordering::Relaxed);
+
+                                    let prev_iat =
+                                        self.prev_udp_iat_us.swap(iat_us, Ordering::Relaxed);
+                                    if prev_iat > 0 {
+                                        let diff = iat_us.abs_diff(prev_iat);
+                                        // RFC 3550 exponential jitter: J += (|D| - J) / 16
+                                        let cur_j16 = self.jitter_us_x16.load(Ordering::Relaxed);
+                                        let next_j16 =
+                                            cur_j16.saturating_sub(cur_j16 / 16).saturating_add(diff);
+                                        self.jitter_us_x16.store(next_j16, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    self.prev_udp_iat_us.store(0, Ordering::Relaxed);
                                 }
-                            } else {
-                                self.prev_udp_iat_us.store(0, Ordering::Relaxed);
                             }
                         }
                     }
-                } else if pid != self.own_pid && !is_local_or_multicast(ev.saddr) {
+                } else if pid != self.own_pid && !is_local_or_multicast(remote_ip) {
                     self.other_rx_bytes.fetch_add(sz, Ordering::Relaxed);
                     self.record_pid_bw(pid, 0, sz);
                 }
@@ -340,16 +571,16 @@ impl EtwSharedState {
             10 => {
                 if is_game {
                     self.game_tcp_tx_bytes.fetch_add(sz, Ordering::Relaxed);
-                } else if pid != self.own_pid && !is_local_or_multicast(ev.daddr) {
+                } else if pid != self.own_pid && !is_local_or_multicast(remote_ip) {
                     self.other_tx_bytes.fetch_add(sz, Ordering::Relaxed);
                     self.record_pid_bw(pid, sz, 0);
                 }
             }
-            // 11 = TcpRecvIpv4
+            // 11 = TcpRecvIpv4 (Win11 stores REMOTE IP in `daddr` and LOCAL IP in `saddr`)
             11 => {
                 if is_game {
                     self.game_tcp_rx_bytes.fetch_add(sz, Ordering::Relaxed);
-                } else if pid != self.own_pid && !is_local_or_multicast(ev.saddr) {
+                } else if pid != self.own_pid && !is_local_or_multicast(remote_ip) {
                     self.other_rx_bytes.fetch_add(sz, Ordering::Relaxed);
                     self.record_pid_bw(pid, 0, sz);
                 }
@@ -372,15 +603,7 @@ impl EtwSharedState {
         }
         // Try-lock only so the ETW callback NEVER stalls on mutex contention
         if let Ok(mut guard) = self.pid_bw.try_lock() {
-            if guard.0.elapsed() >= Duration::from_secs(6) {
-                guard.0 = Instant::now();
-                guard.1.clear();
-            }
-            if guard.1.len() < 128 || guard.1.contains_key(&pid) {
-                let entry = guard.1.entry(pid).or_insert((0, 0));
-                entry.0 = entry.0.saturating_add(tx);
-                entry.1 = entry.1.saturating_add(rx);
-            }
+            guard.record_at(Instant::now(), pid, tx, rx);
         }
     }
 }
@@ -429,9 +652,13 @@ impl EtwNetMonitor {
             let v = game_pids.get(i).copied().unwrap_or(0);
             slot.store(v, Ordering::Relaxed);
         }
-        self.shared
-            .target_server_ip
-            .store(u32::from(server_ip), Ordering::Relaxed);
+        let next_raw = u32::from(server_ip);
+        let prev_raw = self.shared.target_server_ip.swap(next_raw, Ordering::Relaxed);
+        if prev_raw != next_raw {
+            self.shared.prev_udp_rx_us.store(0, Ordering::Relaxed);
+            self.shared.prev_udp_iat_us.store(0, Ordering::Relaxed);
+            self.shared.jitter_us_x16.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Takes a 100ms telemetry snapshot and resets the per-bucket peak RX IAT counter.
@@ -468,26 +695,12 @@ impl EtwNetMonitor {
         }
     }
 
-    /// Returns the top non-game bandwidth-consuming PIDs over the recent ~6s window.
+    /// Returns the top non-game bandwidth-consuming PIDs over the double-buffered sliding window.
     pub fn top_bandwidth_pids(&self, limit: usize) -> Vec<PidBandwidthEntry> {
-        let Ok(guard) = self.shared.pid_bw.lock() else {
+        let Ok(mut guard) = self.shared.pid_bw.lock() else {
             return Vec::new();
         };
-        let window_secs = guard.0.elapsed().as_secs_f32().max(0.25);
-        let mut entries: Vec<PidBandwidthEntry> = guard
-            .1
-            .iter()
-            .filter(|(_, (tx, rx))| *tx + *rx >= 4096)
-            .map(|(&pid, &(tx_bytes, rx_bytes))| PidBandwidthEntry {
-                pid,
-                tx_bytes,
-                rx_bytes,
-                window_secs,
-            })
-            .collect();
-        entries.sort_by(|a, b| (b.tx_bytes + b.rx_bytes).cmp(&(a.tx_bytes + a.rx_bytes)));
-        entries.truncate(limit);
-        entries
+        guard.top_pids_at(Instant::now(), limit)
     }
 
     pub fn stop(&mut self) {
@@ -859,11 +1072,13 @@ mod win_etw {
                 10 => 42, // UdpIp_SendIPV4
                 11 => 43, // UdpIp_RecvIPV4
                 17 => 49, // UdpIp_Fail
+                26 => 58, // UdpIp_SendIPV6 (UdpIp_TypeGroup2)
+                27 => 59, // UdpIp_RecvIPV6 (UdpIp_TypeGroup2)
                 _ => return,
             }
         } else if prov == TCPIP_EVENT_GUID {
             match opcode {
-                10 | 11 | 14 | 17 => opcode as u16,
+                10 | 11 | 14 | 17 | 26 | 27 | 30 => opcode as u16,
                 _ => return,
             }
         } else {
@@ -1068,6 +1283,143 @@ mod tests {
         );
         let jit_ms = (st.jitter_us_x16.load(Ordering::Relaxed) / 16) / 1_000;
         assert_eq!(jit_ms, 0, "Uniform 33ms spacing must report 0ms jitter");
+    }
+
+    #[test]
+    fn win11_tcp_recv_ipv4_daddr_remote_is_attributed_to_bandwidth_hogs() {
+        let st = EtwSharedState::new();
+        // Win11 TcpIp_RecvIPV4 (opcode 11): daddr (off 8) = REMOTE CDN IP, saddr (off 12) = LOCAL LAN IP
+        let mut win11_tcp_rx = [0u8; 24];
+        win11_tcp_rx[0..4].copy_from_slice(&5555u32.to_le_bytes());
+        win11_tcp_rx[4..8].copy_from_slice(&131_072u32.to_le_bytes());
+        win11_tcp_rx[8..12].copy_from_slice(&[151, 101, 2, 132]); // Remote CDN in daddr!
+        win11_tcp_rx[12..16].copy_from_slice(&[192, 168, 1, 107]); // Local LAN in saddr!
+        win11_tcp_rx[16..18].copy_from_slice(&443u16.to_be_bytes());
+        win11_tcp_rx[18..20].copy_from_slice(&58123u16.to_be_bytes());
+
+        st.ingest_event(11, 5555, 100_000_000, &win11_tcp_rx);
+
+        assert_eq!(st.other_rx_bytes.load(Ordering::Relaxed), 131_072);
+        let hogs = st.pid_bw.lock().unwrap().top_pids_at(Instant::now(), 5);
+        assert_eq!(hogs.len(), 1);
+        assert_eq!(hogs[0].pid, 5555);
+        assert_eq!(hogs[0].rx_bytes, 131_072);
+
+        // Local-to-local LAN traffic (both daddr and saddr private) must still be ignored
+        let mut lan_only = win11_tcp_rx;
+        lan_only[8..12].copy_from_slice(&[192, 168, 1, 1]);
+        st.ingest_event(11, 6666, 100_100_000, &lan_only);
+        assert_eq!(st.other_rx_bytes.load(Ordering::Relaxed), 131_072);
+    }
+
+    #[test]
+    fn parses_and_attributes_ipv6_tcp_and_udp_events() {
+        let mut buf = [0u8; 44];
+        let remote_v6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let local_v6: Ipv6Addr = "fe80::1234:5678".parse().unwrap();
+        buf[0..4].copy_from_slice(&8888u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&65_536u32.to_le_bytes());
+        buf[8..24].copy_from_slice(&remote_v6.octets());
+        buf[24..40].copy_from_slice(&local_v6.octets());
+        buf[40..42].copy_from_slice(&443u16.to_be_bytes());
+        buf[42..44].copy_from_slice(&54321u16.to_be_bytes());
+
+        let parsed = parse_kernel_net_ipv6_event(27, &buf).expect("valid 44-byte IPv6 payload");
+        assert_eq!(parsed.pid, 8888);
+        assert_eq!(parsed.size, 65_536);
+        assert_eq!(parsed.daddr, remote_v6);
+        assert_eq!(parsed.saddr, local_v6);
+        assert_eq!(parsed.dport, 443);
+        assert_eq!(parsed.sport, 54321);
+        assert!(parse_kernel_net_ipv6_event(27, &buf[..43]).is_none());
+
+        let st = EtwSharedState::new();
+        st.ingest_event(27, 8888, 100_000_000, &buf); // TcpRecvIPV6
+        st.ingest_event(58, 8888, 100_100_000, &buf); // UdpSendIPV6
+        st.ingest_event(30, 8888, 100_200_000, &buf); // TcpRetransmitIPV6
+
+        assert_eq!(st.other_rx_bytes.load(Ordering::Relaxed), 65_536);
+        assert_eq!(st.other_tx_bytes.load(Ordering::Relaxed), 65_536);
+        assert_eq!(st.sys_tcp_retrans.load(Ordering::Relaxed), 1);
+
+        // Link-local to link-local IPv6 must be ignored
+        let mut ll = buf;
+        ll[8..24].copy_from_slice(&local_v6.octets());
+        st.ingest_event(27, 9000, 100_300_000, &ll);
+        assert_eq!(st.other_rx_bytes.load(Ordering::Relaxed), 65_536);
+
+        // Global IPv6 -> IPv6 multicast (e.g. mDNS ff02::fb) must NEVER leak into internet hogs
+        let mut mcast = buf;
+        let mcast_v6: Ipv6Addr = "ff02::fb".parse().unwrap();
+        let host_global_v6: Ipv6Addr = "2a02:4e0:1234::10".parse().unwrap();
+        mcast[8..24].copy_from_slice(&mcast_v6.octets());
+        mcast[24..40].copy_from_slice(&host_global_v6.octets());
+        st.ingest_event(58, 9001, 100_400_000, &mcast);
+        assert_eq!(
+            st.other_tx_bytes.load(Ordering::Relaxed),
+            65_536,
+            "Global IPv6 -> multicast must not be counted as external internet TX"
+        );
+    }
+
+    #[test]
+    fn double_buffered_sliding_bandwidth_window_prevents_4x_rotation_spike() {
+        let t0 = Instant::now();
+        let mut win = PidBwWindow::new(t0);
+        // Simulate steady 10 Mbps (1,250,000 B/s) stream delivered in 1.0s ETW flushes
+        let bytes_per_sec: u64 = 1_250_000;
+        for sec in 1..=5 {
+            win.record_at(t0 + Duration::from_secs(sec), 4242, bytes_per_sec, 0);
+        }
+        // Immediately after rotation at t = 5.05s, a 1.0s ETW flush lands in fresh `curr`
+        let t_post_rot = t0 + Duration::from_millis(5_050);
+        win.record_at(t_post_rot, 4242, bytes_per_sec, 0);
+        let top = win.top_pids_at(t_post_rot, 3);
+        assert_eq!(top.len(), 1);
+        let mbps = (top[0].tx_bytes as f32 * 8.0) / (top[0].window_secs * 1_000_000.0);
+        assert!(
+            (8.5..=11.5).contains(&mbps),
+            "Sliding double-buffer must stay near 10 Mbps (no 4x 40 Mbps spike!), got {mbps:.2} Mbps"
+        );
+    }
+
+    #[test]
+    fn primary_server_filter_prevents_secondary_sockets_polluting_jitter() {
+        let mut st = EtwSharedState::new();
+        st.qpc_freq = 10_000_000;
+        st.watched_pids[0].store(7777, Ordering::Relaxed);
+        let battle_ip = Ipv4Addr::new(178, 107, 12, 219);
+        let eos_voice_ip = Ipv4Addr::new(54, 180, 10, 20);
+        st.target_server_ip
+            .store(u32::from(battle_ip), Ordering::Relaxed);
+
+        let make_rx = |remote: Ipv4Addr, port: u16| -> [u8; 24] {
+            let mut rx = [0u8; 24];
+            rx[0..4].copy_from_slice(&7777u32.to_le_bytes());
+            rx[4..8].copy_from_slice(&180u32.to_le_bytes());
+            rx[8..12].copy_from_slice(&[192, 168, 1, 10]);
+            rx[12..16].copy_from_slice(&remote.octets());
+            rx[16..18].copy_from_slice(&51000u16.to_be_bytes());
+            rx[18..20].copy_from_slice(&port.to_be_bytes());
+            rx
+        };
+        let battle_pkt = make_rx(battle_ip, 38201);
+        let voice_pkt = make_rx(eos_voice_ip, 44444);
+
+        // Interleave steady 33ms battle packets with erratic EOS voice packets 2ms later
+        let base_qpc: i64 = 1_000_000_000;
+        for i in 0..20 {
+            let t = base_qpc + i * 330_000;
+            st.ingest_event(43, 7777, t, &battle_pkt);
+            st.ingest_event(43, 7777, t + 20_000, &voice_pkt);
+        }
+
+        assert_eq!(st.peak_udp_rx_iat_ms.load(Ordering::Relaxed), 33);
+        let jit_ms = (st.jitter_us_x16.load(Ordering::Relaxed) / 16) / 1_000;
+        assert_eq!(
+            jit_ms, 0,
+            "Secondary EOS voice packets must not pollute primary battle-flow jitter"
+        );
     }
 
     #[cfg(target_os = "windows")]

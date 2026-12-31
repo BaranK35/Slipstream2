@@ -729,6 +729,13 @@ fn handshake_pop_slot(
         return None;
     }
 
+    // Initialize boringtun internal timer state (`TimeCurrent > 0`) immediately after handshake
+    // before Stage C probes so warm standby slots never start with uninitialized timer epochs.
+    if let TunnResult::WriteToNetwork(b) = tunn.update_timers(&mut out) {
+        patch_wg_reserved(b, keys.reserved);
+        let _ = sock.send_to(b, ep);
+    }
+
     Some((ep, ingress_stats.median_ms.max(1), tunn, sock))
 }
 
@@ -1291,6 +1298,7 @@ mod win_qwave {
     extern "system" {
         fn LoadLibraryW(lpLibFileName: *const u16) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const c_char) -> *const c_void;
+        fn GetLastError() -> u32;
     }
 
     static QWAVE_API: OnceLock<Option<QwaveApi>> = OnceLock::new();
@@ -1331,6 +1339,11 @@ mod win_qwave {
         let mut handle: isize = 0;
         let ok = unsafe { (q.create)(&ver, &mut handle) };
         if ok == 0 || handle == 0 {
+            let err = unsafe { GetLastError() };
+            crate::diag::warn(
+                "smartlag",
+                &format!("QWAVE QOSCreateHandle başarısız ({ep}, Win32={err})"),
+            );
             return None;
         }
         let dst = SockAddrIn {
@@ -1351,11 +1364,20 @@ mod win_qwave {
             )
         };
         if added == 0 {
+            let err = unsafe { GetLastError() };
+            crate::diag::warn(
+                "smartlag",
+                &format!("QWAVE QOSAddSocketToFlow başarısız ({ep}, Win32={err})"),
+            );
             unsafe {
                 let _ = (q.close)(handle);
             }
             return None;
         }
+        crate::diag::info(
+            "smartlag",
+            &format!("QWAVE AudioVideo/CS4 akışı eklendi ({ep}, flow_id={flow_id})"),
+        );
         Some(handle)
     }
 

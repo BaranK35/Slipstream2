@@ -431,6 +431,7 @@ struct NatEntry {
     orig_local_ip: Ipv4Addr,
     last_seen: Instant,
     seq: u64,
+    touched_without_lru: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -482,17 +483,31 @@ impl NatTable {
     fn sweep_idle_if_due(&mut self, now: Instant) {
         if now.duration_since(self.last_sweep) >= NAT_SWEEP_INTERVAL {
             self.last_sweep = now;
+            // Re-stamp any head entries that were touched via the fast path without LRU moves
+            // so genuinely expired entries behind them can be swept cleanly.
+            let max_restamps = self.lru.len();
+            let mut restamped = 0usize;
             while let Some((&seq, &key)) = self.lru.first_key_value() {
-                let expired = self
-                    .flows
-                    .get(&key)
-                    .map(|e| now.duration_since(e.last_seen) > NAT_IDLE_TTL)
-                    .unwrap_or(true);
-                if !expired {
-                    break;
+                match self.flows.get_mut(&key) {
+                    None => {
+                        self.lru.remove(&seq);
+                    }
+                    Some(entry) if now.duration_since(entry.last_seen) > NAT_IDLE_TTL => {
+                        self.lru.remove(&seq);
+                        self.flows.remove(&key);
+                    }
+                    Some(entry) if entry.touched_without_lru && restamped < max_restamps => {
+                        self.lru.remove(&seq);
+                        self.next_seq = self.next_seq.wrapping_add(1);
+                        entry.seq = self.next_seq;
+                        entry.touched_without_lru = false;
+                        self.lru.insert(entry.seq, key);
+                        restamped += 1;
+                    }
+                    Some(_) => {
+                        break;
+                    }
                 }
-                self.lru.remove(&seq);
-                self.flows.remove(&key);
             }
         }
         if now.duration_since(self.last_frag_sweep) >= FRAG_CACHE_TTL {
@@ -504,23 +519,43 @@ impl NatTable {
 
     fn upsert_flow(&mut self, key: NatFlowKey, orig_local_ip: Ipv4Addr, now: Instant) {
         self.sweep_idle_if_due(now);
+        let below_half = self.flows.len() < NAT_MAX_ENTRIES / 2;
         if let Some(entry) = self.flows.get_mut(&key) {
-            self.lru.remove(&entry.seq);
-            self.next_seq = self.next_seq.wrapping_add(1);
             entry.orig_local_ip = orig_local_ip;
             entry.last_seen = now;
-            entry.seq = self.next_seq;
-            self.lru.insert(entry.seq, key);
+            if below_half {
+                // Fast path: skip BTreeMap remove+insert churn when table is <50% full
+                entry.touched_without_lru = true;
+            } else {
+                self.lru.remove(&entry.seq);
+                self.next_seq = self.next_seq.wrapping_add(1);
+                entry.seq = self.next_seq;
+                entry.touched_without_lru = false;
+                self.lru.insert(entry.seq, key);
+            }
             return;
         }
 
         // Evict strictly oldest entry if at capacity — NEVER clear the table
+        let mut second_chances = 0usize;
         while self.flows.len() >= NAT_MAX_ENTRIES {
-            if let Some((_, oldest_key)) = self.lru.pop_first() {
-                self.flows.remove(&oldest_key);
-            } else {
+            let Some((_, oldest_key)) = self.lru.pop_first() else {
                 break;
+            };
+            if let Some(entry) = self.flows.get_mut(&oldest_key) {
+                if entry.touched_without_lru
+                    && now.duration_since(entry.last_seen) <= NAT_IDLE_TTL
+                    && second_chances < 64
+                {
+                    self.next_seq = self.next_seq.wrapping_add(1);
+                    entry.seq = self.next_seq;
+                    entry.touched_without_lru = false;
+                    self.lru.insert(entry.seq, oldest_key);
+                    second_chances += 1;
+                    continue;
+                }
             }
+            self.flows.remove(&oldest_key);
         }
 
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -531,12 +566,14 @@ impl NatTable {
                 orig_local_ip,
                 last_seen: now,
                 seq,
+                touched_without_lru: false,
             },
         );
         self.lru.insert(seq, key);
     }
 
     fn lookup_and_touch_flow(&mut self, key: NatFlowKey, now: Instant) -> Option<Ipv4Addr> {
+        let below_half = self.flows.len() < NAT_MAX_ENTRIES / 2;
         let entry = self.flows.get_mut(&key)?;
         if now.duration_since(entry.last_seen) > NAT_IDLE_TTL {
             let old_seq = entry.seq;
@@ -545,11 +582,17 @@ impl NatTable {
             return None;
         }
         let ip = entry.orig_local_ip;
-        self.lru.remove(&entry.seq);
-        self.next_seq = self.next_seq.wrapping_add(1);
         entry.last_seen = now;
-        entry.seq = self.next_seq;
-        self.lru.insert(entry.seq, key);
+        if below_half {
+            // Fast path: skip BTreeMap remove+insert churn when table is <50% full
+            entry.touched_without_lru = true;
+        } else {
+            self.lru.remove(&entry.seq);
+            self.next_seq = self.next_seq.wrapping_add(1);
+            entry.seq = self.next_seq;
+            entry.touched_without_lru = false;
+            self.lru.insert(entry.seq, key);
+        }
         Some(ip)
     }
 
@@ -1198,5 +1241,36 @@ mod tests {
                 "Active flow port {port} was wrongly evicted!"
             );
         }
+    }
+
+    #[test]
+    fn test_nat_fast_path_skips_btree_churn_below_half_capacity() {
+        let tun_ip = Ipv4Addr::new(172, 16, 0, 2);
+        let local_ip = Ipv4Addr::new(192, 168, 1, 107);
+        let peer_ip = Ipv4Addr::new(178, 107, 12, 77);
+        let mut nat = NatTable::new();
+
+        // First outbound packet inserts flow (seq = 1)
+        let mut pkt = build_ipv4_udp(local_ip, peer_ip, 51234, 36501, 1, b"tick0");
+        nat.rewrite_outbound(&mut pkt, tun_ip);
+        let seq_after_insert = nat.next_seq;
+        assert_eq!(seq_after_insert, 1);
+
+        // Repeated outbound + inbound traffic on existing flow while < NAT_MAX_ENTRIES / 2
+        // must NOT advance next_seq (zero BTreeMap remove+insert churn!)
+        for i in 0..500u16 {
+            let mut out = build_ipv4_udp(local_ip, peer_ip, 51234, 36501, i, b"tick");
+            nat.rewrite_outbound(&mut out, tun_ip);
+            assert_eq!(&out[12..16], &tun_ip.octets());
+
+            let mut inc = build_ipv4_udp(peer_ip, tun_ip, 36501, 51234, i, b"resp");
+            nat.rewrite_inbound(&mut inc);
+            assert_eq!(&inc[16..20], &local_ip.octets());
+        }
+        assert_eq!(
+            nat.next_seq, seq_after_insert,
+            "Fast path below half capacity must skip BTreeMap LRU sequence churn"
+        );
+        assert_eq!(nat.len(), 1);
     }
 }

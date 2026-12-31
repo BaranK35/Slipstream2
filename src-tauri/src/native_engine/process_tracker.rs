@@ -1,6 +1,7 @@
-//! Ultra-high performance process and port tracking for Custom EXE DPI bypass.
-//! Maps TCP local ports to process executable names using atomic bitsets and
-//! Windows Extended TCP Table (IPv4 + IPv6) with sub-nanosecond lookups.
+//! Ultra-high performance, 100% anti-cheat-safe process and port tracking for Custom EXE DPI bypass.
+//! Maps TCP local ports to process executable names using atomic bitsets, read-only
+//! `NtQuerySystemInformation(SystemProcessInformation = 5)` (ZERO `OpenProcess` calls on games!),
+//! and background Windows Extended TCP Table (IPv4 + IPv6) polling with pure lock-free hot lookups.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -8,7 +9,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -53,7 +54,8 @@ struct MIB_TCP6TABLE_OWNER_PID {
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 23;
 const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
-const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const BG_POLL_INTERVAL_MS: u64 = 300;
+const ASYNC_WAKE_MIN_GAP_MS: u64 = 50;
 
 #[link(name = "iphlpapi")]
 extern "system" {
@@ -67,29 +69,19 @@ extern "system" {
     ) -> u32;
 }
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
-    fn QueryFullProcessImageNameW(
-        hProcess: isize,
-        dwFlags: u32,
-        lpExeName: *mut u16,
-        lpdwSize: *mut u32,
-    ) -> i32;
-    fn CloseHandle(hObject: isize) -> i32;
-}
-
 /// Tracks target custom executables and checks if a local TCP port belongs to one of them.
-/// Uses an atomic bitset for 65536 ports to achieve sub-nanosecond check times.
+/// Uses an atomic bitset for 65536 ports for pure lock-free sub-nanosecond lookups on the
+/// WinDivert hot packet thread, refreshed asynchronously via read-only `NtQuerySystemInformation`.
 pub struct ProcessTracker {
     target_exes: Vec<String>,
     // 65536 ports mapped to 1024 * 64 bits. If bit `port` is 1, it belongs to a target custom exe.
     port_bits: Arc<[AtomicU64; 1024]>,
-    // Cache for pid -> (exe_name, expiry)
+    // Cache for pid -> (exe_name, expiry) populated purely via NtQuerySystemInformation(5)
     pid_cache: Arc<Mutex<HashMap<u32, (String, Instant)>>>,
-    // Known target PIDs cache
-    target_pids: Arc<Mutex<HashSet<u32>>>,
-    last_scan: Arc<Mutex<Instant>>,
+    started_at: Instant,
+    last_wake_ms: AtomicU64,
+    wake_requested: Arc<AtomicBool>,
+    wake_gate: Arc<(Mutex<()>, Condvar)>,
     stop_signal: Arc<AtomicBool>,
     _worker_thread: Option<thread::JoinHandle<()>>,
 }
@@ -113,47 +105,55 @@ impl ProcessTracker {
         let port_bits: Arc<[AtomicU64; 1024]> = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
 
         let pid_cache = Arc::new(Mutex::new(HashMap::new()));
-        let target_pids = Arc::new(Mutex::new(HashSet::new()));
-        let last_scan = Arc::new(Mutex::new(Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now)));
+        let wake_requested = Arc::new(AtomicBool::new(false));
+        let wake_gate = Arc::new((Mutex::new(()), Condvar::new()));
         let stop_signal = Arc::new(AtomicBool::new(false));
 
         let mut tracker = Self {
             target_exes: targets,
             port_bits,
             pid_cache,
-            target_pids,
-            last_scan,
+            started_at: Instant::now(),
+            last_wake_ms: AtomicU64::new(0),
+            wake_requested,
+            wake_gate,
             stop_signal,
             _worker_thread: None,
         };
 
         if !tracker.is_empty() {
-            // Initial synchronous scan
-            tracker.refresh_ports_internal();
+            // Initial synchronous scan (once on startup, outside hot packet loop)
+            Self::scan_and_update(&tracker.target_exes, &tracker.port_bits, &tracker.pid_cache);
 
-            // Background updater thread every 75ms
+            // Background updater thread every 300ms (or sooner when woken asynchronously)
             let bg_targets = tracker.target_exes.clone();
             let bg_bits = Arc::clone(&tracker.port_bits);
             let bg_pids = Arc::clone(&tracker.pid_cache);
-            let bg_target_pids = Arc::clone(&tracker.target_pids);
-            let bg_last_scan = Arc::clone(&tracker.last_scan);
+            let bg_wake_req = Arc::clone(&tracker.wake_requested);
+            let bg_wake_gate = Arc::clone(&tracker.wake_gate);
             let bg_stop = Arc::clone(&tracker.stop_signal);
 
             let handle = thread::Builder::new()
                 .name("slipstream-proc-tracker".into())
                 .spawn(move || {
-                    while !bg_stop.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(75));
-                        if bg_stop.load(Ordering::Relaxed) {
+                    while !bg_stop.load(Ordering::Acquire) {
+                        if !bg_wake_req.swap(false, Ordering::AcqRel) {
+                            let (mu, cv) = &*bg_wake_gate;
+                            let guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                            if !bg_wake_req.load(Ordering::Acquire)
+                                && !bg_stop.load(Ordering::Acquire)
+                            {
+                                let _ = cv.wait_timeout(
+                                    guard,
+                                    Duration::from_millis(BG_POLL_INTERVAL_MS),
+                                );
+                            }
+                            bg_wake_req.store(false, Ordering::Release);
+                        }
+                        if bg_stop.load(Ordering::Acquire) {
                             break;
                         }
-                        Self::scan_and_update(
-                            &bg_targets,
-                            &bg_bits,
-                            &bg_pids,
-                            &bg_target_pids,
-                            &bg_last_scan,
-                        );
+                        Self::scan_and_update(&bg_targets, &bg_bits, &bg_pids);
                     }
                 })
                 .ok();
@@ -168,7 +168,9 @@ impl ProcessTracker {
         self.target_exes.is_empty()
     }
 
-    /// Sub-nanosecond check if the local TCP port belongs to an executable in `custom_exes`.
+    /// Pure lock-free atomic bitset check for whether `local_port` belongs to a `custom_exes` app.
+    /// NEVER calls `GetExtendedTcpTable` or `OpenProcess` on the hot WinDivert packet thread;
+    /// on a miss, signals the background thread asynchronously (rate-limited to 50ms).
     #[inline]
     pub fn is_custom_exe_port(&self, local_port: u16) -> bool {
         if self.target_exes.is_empty() {
@@ -178,118 +180,77 @@ impl ProcessTracker {
         let idx = (local_port as usize) / 64;
         let bit = 1u64 << ((local_port as usize) % 64);
 
-        // 1. Ultra-fast sub-nanosecond atomic bitset check (covers 99.9% of recurring packets)
         let word = self.port_bits[idx].load(Ordering::Relaxed);
         if (word & bit) != 0 {
             return true;
         }
 
-        // 2. Port not yet in bitset (newly opened socket or parallel burst from browser).
-        // Check TCP table directly without dropping parallel bursts, register port and sibling ports.
-        self.check_and_register_port(local_port, idx, bit)
+        self.request_async_refresh();
+        false
     }
 
-    fn check_and_register_port(&self, local_port: u16, idx: usize, bit: u64) -> bool {
-        let owning_pid = match self.lookup_pid_for_port(local_port) {
-            Some(pid) => pid,
-            None => return false,
-        };
-
-        let is_target = {
-            if let Ok(guard) = self.target_pids.lock() {
-                guard.contains(&owning_pid)
-            } else {
-                false
+    #[inline]
+    fn request_async_refresh(&self) {
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let prev = self.last_wake_ms.load(Ordering::Relaxed);
+        if now_ms == 0 || now_ms.saturating_sub(prev) >= ASYNC_WAKE_MIN_GAP_MS {
+            if self
+                .last_wake_ms
+                .compare_exchange(prev, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.wake_requested.store(true, Ordering::Release);
+                self.wake_gate.1.notify_one();
             }
-        };
-
-        let matches = if is_target {
-            true
-        } else {
-            let m = Self::resolve_pid_match(owning_pid, &self.target_exes, &self.pid_cache);
-            if m {
-                if let Ok(mut guard) = self.target_pids.lock() {
-                    guard.insert(owning_pid);
-                }
-            }
-            m
-        };
-
-        if matches {
-            // Set bit immediately for this newly confirmed custom exe port
-            self.port_bits[idx].fetch_or(bit, Ordering::Relaxed);
-
-            // Opportunistically trigger refresh of other sibling ports if last full scan was > 15ms ago
-            let now = Instant::now();
-            if let Ok(mut last_scan) = self.last_scan.try_lock() {
-                if now.duration_since(*last_scan) > Duration::from_millis(15) {
-                    *last_scan = now;
-                    self.refresh_ports_internal();
-                }
-            }
-
-            true
-        } else {
-            false
         }
     }
 
-    fn refresh_ports_internal(&self) {
-        Self::scan_and_update(
-            &self.target_exes,
-            &self.port_bits,
-            &self.pid_cache,
-            &self.target_pids,
-            &self.last_scan,
-        );
+    fn matches_target_name(exe_name: &str, targets: &[String]) -> bool {
+        let lower = exe_name.to_ascii_lowercase();
+        targets.iter().any(|target| {
+            lower == *target
+                || lower == format!("{target}.exe")
+                || target == &format!("{lower}.exe")
+        })
     }
 
     fn scan_and_update(
         targets: &[String],
         bits: &[AtomicU64; 1024],
         pid_cache: &Mutex<HashMap<u32, (String, Instant)>>,
-        target_pids: &Mutex<HashSet<u32>>,
-        last_scan: &Mutex<Instant>,
     ) {
         if targets.is_empty() {
             return;
         }
 
-        if let Ok(mut ls) = last_scan.lock() {
-            *ls = Instant::now();
+        // Single read-only NtQuerySystemInformation(5) snapshot: zero OpenProcess handles!
+        let pid_map = crate::smart_lag::sys_telemetry::query_pid_exe_map();
+        let now = Instant::now();
+        let expiry = now + Duration::from_secs(15);
+
+        let mut target_pids: HashSet<u32> = HashSet::new();
+        for (&pid, name) in &pid_map {
+            if pid != 0 && pid != 4 && Self::matches_target_name(name, targets) {
+                target_pids.insert(pid);
+            }
         }
 
-        let mut local_target_pids: HashSet<u32> = {
-            if let Ok(guard) = target_pids.lock() {
-                guard.clone()
-            } else {
-                HashSet::new()
+        if let Ok(mut cache) = pid_cache.lock() {
+            cache.clear();
+            for (pid, name) in pid_map {
+                cache.insert(pid, (name, expiry));
             }
-        };
-
-        // Prune dead target PIDs to prevent PID recycling false-positives
-        local_target_pids.retain(|&pid| {
-            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-            if h != 0 && h != -1 {
-                unsafe { CloseHandle(h) };
-                true
-            } else {
-                false
-            }
-        });
+        }
 
         // Temporary bitset array for new scan state
         let mut new_bits = [0u64; 1024];
 
-        // 1. Scan IPv4 Extended TCP Table
-        Self::scan_table_v4(targets, &mut local_target_pids, pid_cache, &mut new_bits);
+        if !target_pids.is_empty() {
+            // 1. Scan IPv4 Extended TCP Table
+            Self::scan_table_v4(&target_pids, &mut new_bits);
 
-        // 2. Scan IPv6 Extended TCP Table
-        Self::scan_table_v6(targets, &mut local_target_pids, pid_cache, &mut new_bits);
-
-        // Update target PIDs cache
-        if let Ok(mut guard) = target_pids.lock() {
-            *guard = local_target_pids;
+            // 2. Scan IPv6 Extended TCP Table
+            Self::scan_table_v6(&target_pids, &mut new_bits);
         }
 
         // Atomically update bits (only modify changed words for cache coherence)
@@ -302,12 +263,7 @@ impl ProcessTracker {
         }
     }
 
-    fn scan_table_v4(
-        targets: &[String],
-        target_pids: &mut HashSet<u32>,
-        pid_cache: &Mutex<HashMap<u32, (String, Instant)>>,
-        new_bits: &mut [u64; 1024],
-    ) {
+    fn scan_table_v4(target_pids: &HashSet<u32>, new_bits: &mut [u64; 1024]) {
         let mut size = 0u32;
         unsafe {
             GetExtendedTcpTable(
@@ -352,17 +308,7 @@ impl ProcessTracker {
                 continue;
             }
 
-            let is_match = if target_pids.contains(&pid) {
-                true
-            } else {
-                let is_m = Self::resolve_pid_match(pid, targets, pid_cache);
-                if is_m {
-                    target_pids.insert(pid);
-                }
-                is_m
-            };
-
-            if is_match {
+            if target_pids.contains(&pid) {
                 let port = u16::from_be((entry.dw_local_port & 0xFFFF) as u16);
                 let idx = (port as usize) / 64;
                 let bit = 1u64 << ((port as usize) % 64);
@@ -371,12 +317,7 @@ impl ProcessTracker {
         }
     }
 
-    fn scan_table_v6(
-        targets: &[String],
-        target_pids: &mut HashSet<u32>,
-        pid_cache: &Mutex<HashMap<u32, (String, Instant)>>,
-        new_bits: &mut [u64; 1024],
-    ) {
+    fn scan_table_v6(target_pids: &HashSet<u32>, new_bits: &mut [u64; 1024]) {
         let mut size = 0u32;
         unsafe {
             GetExtendedTcpTable(
@@ -421,17 +362,7 @@ impl ProcessTracker {
                 continue;
             }
 
-            let is_match = if target_pids.contains(&pid) {
-                true
-            } else {
-                let is_m = Self::resolve_pid_match(pid, targets, pid_cache);
-                if is_m {
-                    target_pids.insert(pid);
-                }
-                is_m
-            };
-
-            if is_match {
+            if target_pids.contains(&pid) {
                 let port = u16::from_be((entry.dw_local_port & 0xFFFF) as u16);
                 let idx = (port as usize) / 64;
                 let bit = 1u64 << ((port as usize) % 64);
@@ -440,35 +371,9 @@ impl ProcessTracker {
         }
     }
 
-    fn resolve_pid_match(
-        pid: u32,
-        targets: &[String],
-        pid_cache: &Mutex<HashMap<u32, (String, Instant)>>,
-    ) -> bool {
-        let exe_name = Self::query_exe_name_for_pid(pid, pid_cache);
-        if let Some(ref name) = exe_name {
-            let lower = name.to_lowercase();
-            targets.iter().any(|target| {
-                lower == *target
-                    || lower == format!("{target}.exe")
-                    || target == &format!("{lower}.exe")
-            })
-        } else {
-            false
-        }
-    }
-
     pub fn get_exe_name_for_pid(&self, pid: u32) -> Option<String> {
-        Self::query_exe_name_for_pid(pid, &self.pid_cache)
-    }
-
-    fn query_exe_name_for_pid(
-        pid: u32,
-        pid_cache: &Mutex<HashMap<u32, (String, Instant)>>,
-    ) -> Option<String> {
         let now = Instant::now();
-
-        if let Ok(guard) = pid_cache.lock() {
+        if let Ok(guard) = self.pid_cache.lock() {
             if let Some((name, expiry)) = guard.get(&pid) {
                 if now < *expiry {
                     return Some(name.clone());
@@ -476,35 +381,16 @@ impl ProcessTracker {
             }
         }
 
-        let h_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if h_proc == 0 || h_proc == -1 {
-            return None;
-        }
-
-        let mut buf = [0u16; 1024];
-        let mut size = buf.len() as u32;
-        let success = unsafe { QueryFullProcessImageNameW(h_proc, 0, buf.as_mut_ptr(), &mut size) };
-        unsafe { CloseHandle(h_proc) };
-
-        if success == 0 || size == 0 {
-            return None;
-        }
-
-        let full_path = String::from_utf16_lossy(&buf[..size as usize]);
-        let exe_name = Path::new(&full_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&full_path)
-            .to_string();
-
-        if let Ok(mut guard) = pid_cache.lock() {
-            if guard.len() > 1024 {
-                guard.clear();
+        let pid_map = crate::smart_lag::sys_telemetry::query_pid_exe_map();
+        let found = pid_map.get(&pid).cloned();
+        if let Ok(mut guard) = self.pid_cache.lock() {
+            let expiry = now + Duration::from_secs(15);
+            guard.clear();
+            for (p, n) in pid_map {
+                guard.insert(p, (n, expiry));
             }
-            guard.insert(pid, (exe_name.clone(), now + Duration::from_secs(15)));
         }
-
-        Some(exe_name)
+        found
     }
 
     pub fn lookup_pid_for_port(&self, local_port: u16) -> Option<u32> {
@@ -617,7 +503,9 @@ impl ProcessTracker {
 
 impl Drop for ProcessTracker {
     fn drop(&mut self) {
-        self.stop_signal.store(true, Ordering::Relaxed);
+        self.stop_signal.store(true, Ordering::SeqCst);
+        let _g = self.wake_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake_gate.1.notify_all();
     }
 }
 
@@ -693,9 +581,18 @@ mod tests {
         let new_listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind new socket");
         let new_port = new_listener.local_addr().unwrap().port();
 
-        // Must dynamically detect and register the new socket
-        assert!(tracker.is_custom_exe_port(new_port), "Newly bound socket must be dynamically matched");
-        // Second call should hit the atomic bitset cache in sub-nanoseconds
+        // First call is pure lock-free atomic lookup + triggers async background refresh
+        let mut matched = tracker.is_custom_exe_port(new_port);
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while !matched && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            matched = tracker.is_custom_exe_port(new_port);
+        }
+        assert!(
+            matched,
+            "Newly bound socket must be matched asynchronously by background NtQuerySystemInformation scanner"
+        );
+        // Subsequent call hits the atomic bitset cache in sub-nanoseconds
         assert!(tracker.is_custom_exe_port(new_port), "Cached bit must remain true");
     }
 }

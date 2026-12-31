@@ -1,9 +1,10 @@
 //! Safe, zero-churn reversible kernel anti-stutter tweaks.
 //!
 //! SmartLag v2 executes `apply_once` ONCE on enable and `restore` ONCE on disable
-//! (NEVER on Rescan!). Unlike v1, v2 performs ZERO NIC advanced-property writes,
-//! ZERO `AFD` registry writes, ZERO QoS policy writes, and ZERO `MMCSS` registry
-//! writes (avoiding Realtek/Intel NIC drops and `engine.rs` MMCSS conflicts).
+//! (NEVER on Rescan!). Performs ZERO NIC advanced-property writes, ZERO `AFD` registry
+//! writes, and ZERO `MMCSS` registry writes (avoiding Realtek/Intel NIC drops and
+//! `engine.rs` MMCSS conflicts). Own-process QoS uses `Tcpip\QoS\Do not use NLA = 1`
+//! (snapshotted/restored) + `New-NetQosPolicy -PolicyStore ActiveStore` (`DSCP 32 / CS4`).
 
 use crate::diag::CmdTimeout;
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,10 @@ const LEGACY_V1_BACKUP_FILE: &str = "smart_lag_backup.json";
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct TweaksSnapshot {
     uro_was_enabled: Option<bool>,
+    #[serde(default)]
+    do_not_use_nla_snapshotted: bool,
+    #[serde(default)]
+    do_not_use_nla_prev: Option<String>,
 }
 
 /// Legacy v1 backup schema, read ONLY during one-time migration cleanup in `restore()`
@@ -42,56 +47,60 @@ struct LegacyV1Backup {
 }
 
 /// Applies safe, reversible kernel anti-stutter tweaks ONCE on SmartLag enable:
-/// 1. 0.5ms Windows kernel timer resolution (`NtSetTimerResolution(5000, 1, ...)`).
-/// 2. Snapshots current UDP Receive Offload (`uro`) state to `data/smart_lag_tweaks.json`
-///    (only if not already snapshotted) and sets `netsh int udp set global uro=disabled`.
-/// 3. Cleans any stale legacy v1 `smart_lag_backup.json` marker without touching NIC/AFD/QoS/MMCSS.
+/// 1. Restores any leftover legacy v1 `smart_lag_backup.json` before removing it.
+/// 2. Disables Windows 11 EcoQoS power throttling & elevates own process class to `ABOVE_NORMAL`.
+/// 3. 0.5ms Windows kernel timer resolution (`NtSetTimerResolution(5000, 1, ...)`).
+/// 4. Snapshots current URO + `Tcpip\QoS` `"Do not use NLA"` into `data/smart_lag_tweaks.json`,
+///    enables `"Do not use NLA" = "1"`, applies own-process `New-NetQosPolicy` (`DSCP 32 / CS4`)
+///    in `ActiveStore`, and disables UDP Receive Offload (`uro`) only if currently enabled.
 pub fn apply_once(data_dir: &Path) {
+    // Restore any leftover v1 backup cleanly BEFORE deleting the marker so prior NIC/AFD/QoS
+    // settings from an older crashed session are never stranded.
+    let legacy_path = data_dir.join(LEGACY_V1_BACKUP_FILE);
+    if legacy_path.exists() {
+        restore_legacy_v1_backup_once(&legacy_path);
+    }
+
     disable_own_process_power_throttling();
+    set_own_process_priority_class(true);
     set_kernel_timer_resolution(true);
-    apply_own_wireguard_policy_qos(true);
 
     let snap_path = data_dir.join(TWEAKS_SNAPSHOT_FILE);
     let current_uro = query_uro_enabled();
-    if !snap_path.exists() {
-        let snap = TweaksSnapshot {
-            uro_was_enabled: current_uro,
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&snap) {
-            let _ = fs::create_dir_all(data_dir);
-            let _ = fs::write(&snap_path, json);
-        }
-    }
+    let current_nla = query_tcpip_qos_do_not_use_nla();
+    upsert_tweaks_snapshot(&snap_path, current_uro, current_nla);
+
+    set_tcpip_qos_do_not_use_nla(Some("1"));
+    apply_own_wireguard_policy_qos(true);
 
     // Only invoke netsh UDP URO write if URO is actually enabled; avoids redundant
     // Windows UDP stack resets when activating on game launch (`robrun_only` mode).
     if current_uro == Some(true) {
         set_uro_state(false);
     }
-
-    // Clean leftover v1 backup marker without performing any NIC/AFD/MMCSS churn.
-    let legacy_path = data_dir.join(LEGACY_V1_BACKUP_FILE);
-    if legacy_path.exists() {
-        let _ = fs::remove_file(&legacy_path);
-    }
 }
 
-/// Releases the 0.5ms kernel timer, removes SmartLag's own-process Policy QoS rule,
-/// restores exact snapshotted UDP Receive Offload (`uro`) state from
-/// `data/smart_lag_tweaks.json`, and performs a one-time legacy v1 backup
-/// restoration if `data/smart_lag_backup.json` still exists from a pre-v2 crash.
+/// Releases the 0.5ms kernel timer, restores `NORMAL_PRIORITY_CLASS`, removes SmartLag's
+/// own-process `ActiveStore` NetQosPolicy, restores exact snapshotted `Tcpip\QoS` `"Do not use NLA"`
+/// and UDP Receive Offload (`uro`) states from `data/smart_lag_tweaks.json`, and performs a
+/// one-time legacy v1 backup restoration if `data/smart_lag_backup.json` still exists.
 pub fn restore(data_dir: &Path) {
     set_kernel_timer_resolution(false);
+    set_own_process_priority_class(false);
     apply_own_wireguard_policy_qos(false);
 
     let snap_path = data_dir.join(TWEAKS_SNAPSHOT_FILE);
     if snap_path.exists() {
-        if let Some(was_enabled) = fs::read_to_string(&snap_path)
+        if let Some(snap) = fs::read_to_string(&snap_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<TweaksSnapshot>(&raw).ok())
-            .and_then(|snap| snap.uro_was_enabled)
         {
-            set_uro_state(was_enabled);
+            if let Some(was_enabled) = snap.uro_was_enabled {
+                set_uro_state(was_enabled);
+            }
+            if snap.do_not_use_nla_snapshotted {
+                set_tcpip_qos_do_not_use_nla(snap.do_not_use_nla_prev.as_deref());
+            }
         }
         let _ = fs::remove_file(&snap_path);
     }
@@ -100,15 +109,6 @@ pub fn restore(data_dir: &Path) {
     if legacy_path.exists() {
         restore_legacy_v1_backup_once(&legacy_path);
     }
-}
-
-/// Elevates the calling data-plane thread with MMCSS `"Games"` scheduling via
-/// dynamically loaded `avrt.dll` (`AvSetMmThreadCharacteristicsW`) and Win32
-/// `THREAD_PRIORITY_TIME_CRITICAL` (`15`).
-#[allow(dead_code)]
-pub fn elevate_thread_for_realtime_packets() {
-    #[cfg(target_os = "windows")]
-    win_rt_ffi::elevate_current_thread();
 }
 
 fn query_uro_enabled() -> Option<bool> {
@@ -161,8 +161,39 @@ fn set_uro_state(enabled: bool) {
     let _ = cmd.output_t();
 }
 
+/// Writes `smart_lag_tweaks.json` if missing, or upgrades a pre-0.8.2 snapshot that did not yet
+/// capture `Tcpip\QoS\Do not use NLA` (preserving its original `uro_was_enabled` value).
+fn upsert_tweaks_snapshot(
+    snap_path: &Path,
+    current_uro: Option<bool>,
+    current_nla: Option<String>,
+) {
+    let existing = fs::read_to_string(snap_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<TweaksSnapshot>(&raw).ok());
+    let updated = match existing {
+        Some(snap) if snap.do_not_use_nla_snapshotted => return,
+        Some(mut snap) => {
+            snap.do_not_use_nla_snapshotted = true;
+            snap.do_not_use_nla_prev = current_nla;
+            snap
+        }
+        None => TweaksSnapshot {
+            uro_was_enabled: current_uro,
+            do_not_use_nla_snapshotted: true,
+            do_not_use_nla_prev: current_nla,
+        },
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&updated) {
+        if let Some(parent) = snap_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(snap_path, json);
+    }
+}
+
 /// One-time migration cleanup ONLY when a leftover legacy v1 `smart_lag_backup.json`
-/// exists on disk during `restore()`. Never invoked by `apply_once()` or during rescan.
+/// exists on disk (invoked before deletion in `apply_once()` and `restore()`, never on rescan).
 fn restore_legacy_v1_backup_once(legacy_path: &Path) {
     const AFD_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\AFD\Parameters";
 
@@ -254,23 +285,107 @@ fn set_kernel_timer_resolution(enable: bool) {
 #[cfg(not(target_os = "windows"))]
 fn set_kernel_timer_resolution(_enable: bool) {}
 
-/// Configures a strictly own-process Windows `pacer.sys` Policy QoS rule
-/// (`HKLM\SOFTWARE\Policies\Microsoft\Windows\QoS\SlipstreamSmartLagWG`, `DSCP Value = 32` / `CS4`)
-/// via direct Win32 Registry FFI (zero `reg.exe` child processes, zero game `.exe` modifications).
-///
-/// Ensures Windows kernel NDIS / `pacer.sys` & home router Wi-Fi WMM queues prioritize
-/// `slipstream.exe`'s WireGuard UDP tunnel packets ahead of heavy background uploads
-/// (such as 10-15 Mbps Discord screen sharing) without using `EF (46)` which some ISPs police.
+/// Sets `GetCurrentProcess()` priority class to `ABOVE_NORMAL_PRIORITY_CLASS` while SmartLag
+/// is active so realtime WireGuard TX/RX/Pacer threads are never starved by background apps,
+/// restoring `NORMAL_PRIORITY_CLASS` cleanly on disable. Operates strictly on own process.
 #[cfg(target_os = "windows")]
-fn apply_own_wireguard_policy_qos(enable: bool) {
+fn set_own_process_priority_class(above_normal: bool) {
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetPriorityClass(hProcess: isize, dwPriorityClass: u32) -> i32;
+    }
+    let class = if above_normal {
+        ABOVE_NORMAL_PRIORITY_CLASS
+    } else {
+        NORMAL_PRIORITY_CLASS
+    };
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), class);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_own_process_priority_class(_above_normal: bool) {}
+
+#[cfg(target_os = "windows")]
+fn query_tcpip_qos_do_not_use_nla() -> Option<String> {
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\QoS";
+    const VAL_NAME: &str = "Do not use NLA";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hKey: isize,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hKey: isize,
+            lpValueName: *const u16,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hKey: isize) -> i32;
+    }
+
+    let sub_w: Vec<u16> = SUBKEY.encode_utf16().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = VAL_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut h_key: isize = 0;
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_READ, &mut h_key) } != 0
+        || h_key == 0
+    {
+        return None;
+    }
+    let mut reg_type: u32 = 0;
+    let mut buf = [0u16; 128];
+    let mut cb_data = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            h_key,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut cb_data,
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(h_key);
+    }
+    if rc != 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+        return None;
+    }
+    let words = (cb_data as usize) / 2;
+    let slice = &buf[..words.min(buf.len())];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    Some(String::from_utf16_lossy(&slice[..end]))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_tcpip_qos_do_not_use_nla() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn set_tcpip_qos_do_not_use_nla(value: Option<&str>) {
     use std::ptr;
 
     const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
     const KEY_WRITE: u32 = 0x20006;
     const REG_SZ: u32 = 1;
-    const QOS_PARENT_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\QoS";
-    const QOS_POLICY_NAME: &str = "SlipstreamSmartLagWG";
-    const QOS_FULL_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\QoS\SlipstreamSmartLagWG";
+    const SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\QoS";
+    const VAL_NAME: &str = "Do not use NLA";
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -300,81 +415,149 @@ fn apply_own_wireguard_policy_qos(enable: bool) {
             samDesired: u32,
             phkResult: *mut isize,
         ) -> i32;
+        fn RegDeleteValueW(hKey: isize, lpValueName: *const u16) -> i32;
+        fn RegCloseKey(hKey: isize) -> i32;
+    }
+
+    let sub_w: Vec<u16> = SUBKEY.encode_utf16().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = VAL_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+
+    unsafe {
+        match value {
+            Some(v) => {
+                let mut h_key: isize = 0;
+                let mut disp: u32 = 0;
+                if RegCreateKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    sub_w.as_ptr(),
+                    0,
+                    ptr::null(),
+                    0,
+                    KEY_WRITE,
+                    ptr::null(),
+                    &mut h_key,
+                    &mut disp,
+                ) == 0
+                    && h_key != 0
+                {
+                    let vw: Vec<u16> = v.encode_utf16().chain(std::iter::once(0)).collect();
+                    let _ = RegSetValueExW(
+                        h_key,
+                        val_w.as_ptr(),
+                        0,
+                        REG_SZ,
+                        vw.as_ptr().cast::<u8>(),
+                        (vw.len() * 2) as u32,
+                    );
+                    let _ = RegCloseKey(h_key);
+                }
+            }
+            None => {
+                let mut h_key: isize = 0;
+                if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_WRITE, &mut h_key) == 0
+                    && h_key != 0
+                {
+                    let _ = RegDeleteValueW(h_key, val_w.as_ptr());
+                    let _ = RegCloseKey(h_key);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_tcpip_qos_do_not_use_nla(_value: Option<&str>) {}
+
+/// Configures a strictly own-process Windows `pacer.sys` QoS policy (`SlipstreamSmartLagWG`,
+/// `DSCPAction = 32` / `CS4`) via PowerShell `New-NetQosPolicy -PolicyStore ActiveStore` ONCE
+/// on enable and removes it via `Remove-NetQosPolicy` on restore.
+///
+/// Using `ActiveStore` activates DSCP CS4 immediately in `pacer.sys` without requiring a reboot
+/// or risking `gpsvc` policy overwrite, while also cleaning any legacy registry-only key.
+#[cfg(target_os = "windows")]
+fn apply_own_wireguard_policy_qos(enable: bool) {
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const KEY_WRITE: u32 = 0x20006;
+    const QOS_PARENT_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\QoS";
+    const QOS_POLICY_NAME: &str = "SlipstreamSmartLagWG";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hKey: isize,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut isize,
+        ) -> i32;
         fn RegDeleteKeyW(hKey: isize, lpSubKey: *const u16) -> i32;
         fn RegCloseKey(hKey: isize) -> i32;
     }
 
-    fn wide_z(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
+    // Always clean any stale registry-only QoS key left by older versions
+    unsafe {
+        let parent_w: Vec<u16> = QOS_PARENT_SUBKEY
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut h_parent: isize = 0;
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, parent_w.as_ptr(), 0, KEY_WRITE, &mut h_parent) == 0
+            && h_parent != 0
+        {
+            let child_w: Vec<u16> = QOS_POLICY_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let _ = RegDeleteKeyW(h_parent, child_w.as_ptr());
+            let _ = RegCloseKey(h_parent);
+        }
     }
 
-    unsafe {
-        if !enable {
-            let parent_w = wide_z(QOS_PARENT_SUBKEY);
-            let mut h_parent: isize = 0;
-            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, parent_w.as_ptr(), 0, KEY_WRITE, &mut h_parent)
-                == 0
-                && h_parent != 0
-            {
-                let child_w = wide_z(QOS_POLICY_NAME);
-                let _ = RegDeleteKeyW(h_parent, child_w.as_ptr());
-                let _ = RegCloseKey(h_parent);
-            }
-            return;
-        }
-
-        let Ok(exe_path) = std::env::current_exe() else {
-            return;
-        };
-        let exe_str = exe_path.to_string_lossy();
-        if exe_str.is_empty() {
-            return;
-        }
-
-        let sub_w = wide_z(QOS_FULL_SUBKEY);
-        let mut h_key: isize = 0;
-        let mut disp: u32 = 0;
-        let rc = RegCreateKeyExW(
-            HKEY_LOCAL_MACHINE,
-            sub_w.as_ptr(),
-            0,
-            ptr::null(),
-            0,
-            KEY_WRITE,
-            ptr::null(),
-            &mut h_key,
-            &mut disp,
+    if !enable {
+        let script = format!(
+            "Remove-NetQosPolicy -Name '{QOS_POLICY_NAME}' -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue; \
+             Remove-NetQosPolicy -Name '{QOS_POLICY_NAME}' -Confirm:$false -ErrorAction SilentlyContinue"
         );
-        if rc != 0 || h_key == 0 {
-            return;
-        }
+        run_hidden(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", &script],
+        );
+        return;
+    }
 
-        for (k, v) in [
-            ("Version", "1.0"),
-            ("Application Name", exe_str.as_ref()),
-            ("Protocol", "UDP"),
-            ("Local Port", "*"),
-            ("Local IP", "*"),
-            ("Local IP Prefix Length", "*"),
-            ("Remote Port", "*"),
-            ("Remote IP", "*"),
-            ("Remote IP Prefix Length", "*"),
-            ("DSCP Value", "32"),
-            ("Throttle Rate", "-1"),
-        ] {
-            let kw = wide_z(k);
-            let vw = wide_z(v);
-            let _ = RegSetValueExW(
-                h_key,
-                kw.as_ptr(),
-                0,
-                REG_SZ,
-                vw.as_ptr().cast::<u8>(),
-                (vw.len() * 2) as u32,
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe_path.to_string_lossy();
+    if exe_str.is_empty() {
+        return;
+    }
+    let escaped_exe = exe_str.replace('\'', "''");
+    let script = format!(
+        "Remove-NetQosPolicy -Name '{QOS_POLICY_NAME}' -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue; \
+         Remove-NetQosPolicy -Name '{QOS_POLICY_NAME}' -Confirm:$false -ErrorAction SilentlyContinue; \
+         New-NetQosPolicy -Name '{QOS_POLICY_NAME}' -AppPathNameMatchCondition '{escaped_exe}' -IPProtocolMatchCondition UDP -DSCPAction 32 -NetworkProfile All -PolicyStore ActiveStore -ErrorAction Stop | Out-Null"
+    );
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    match cmd.output_t() {
+        Ok(o) if o.status.success() => {
+            crate::diag::info(
+                "smartlag",
+                "pacer.sys ActiveStore NetQosPolicy (DSCP CS4=32, UDP) aktif",
             );
         }
-
-        let _ = RegCloseKey(h_key);
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            crate::diag::warn(
+                "smartlag",
+                &format!("New-NetQosPolicy ActiveStore uygulanamadı: {}", err.trim()),
+            );
+        }
+        Err(e) => {
+            crate::diag::warn("smartlag", &format!("New-NetQosPolicy hatası: {e}"));
+        }
     }
 }
 
@@ -457,58 +640,6 @@ pub fn disable_own_process_power_throttling() {
 #[cfg(not(target_os = "windows"))]
 pub fn disable_own_process_power_throttling() {}
 
-#[cfg(target_os = "windows")]
-mod win_rt_ffi {
-    use std::{
-        ffi::{c_char, c_void, CString},
-        sync::OnceLock,
-    };
-
-    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
-
-    type FnAvSetMmThreadCharacteristicsW =
-        unsafe extern "system" fn(*const u16, *mut u32) -> isize;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LoadLibraryW(lpLibFileName: *const u16) -> isize;
-        fn GetProcAddress(hModule: isize, lpProcName: *const c_char) -> *const c_void;
-        fn GetCurrentThread() -> isize;
-        fn SetThreadPriority(hThread: isize, nPriority: i32) -> i32;
-    }
-
-    static AVRT_FN: OnceLock<Option<FnAvSetMmThreadCharacteristicsW>> = OnceLock::new();
-
-    fn load_avrt_fn() -> Option<FnAvSetMmThreadCharacteristicsW> {
-        *AVRT_FN.get_or_init(|| {
-            let dll: Vec<u16> = "avrt.dll\0".encode_utf16().collect();
-            let h_mod = unsafe { LoadLibraryW(dll.as_ptr()) };
-            if h_mod == 0 {
-                return None;
-            }
-            let sym = CString::new("AvSetMmThreadCharacteristicsW").ok()?;
-            let ptr = unsafe { GetProcAddress(h_mod, sym.as_ptr()) };
-            if ptr.is_null() {
-                return None;
-            }
-            Some(unsafe { std::mem::transmute::<*const c_void, FnAvSetMmThreadCharacteristicsW>(ptr) })
-        })
-    }
-
-    pub(super) fn elevate_current_thread() {
-        if let Some(av_set) = load_avrt_fn() {
-            let task: Vec<u16> = "Games\0".encode_utf16().collect();
-            let mut task_index: u32 = 0;
-            unsafe {
-                let _ = av_set(task.as_ptr(), &mut task_index);
-            }
-        }
-        unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,9 +679,37 @@ Gönderme Yükünü Boşaltma Durumu     : etkin
     fn tweaks_snapshot_round_trips() {
         let snap = TweaksSnapshot {
             uro_was_enabled: Some(true),
+            do_not_use_nla_snapshotted: true,
+            do_not_use_nla_prev: Some("0".into()),
         };
         let json = serde_json::to_string(&snap).unwrap();
         let decoded: TweaksSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, snap);
+
+        // Backward-compat deserialization of pre-0.8.2 snapshot without NLA fields
+        let legacy: TweaksSnapshot =
+            serde_json::from_str(r#"{"uro_was_enabled":false}"#).unwrap();
+        assert_eq!(legacy.uro_was_enabled, Some(false));
+        assert!(!legacy.do_not_use_nla_snapshotted);
+        assert_eq!(legacy.do_not_use_nla_prev, None);
+
+        // Upgrading an existing pre-0.8.2 snapshot preserves original URO while capturing NLA
+        let tmp_dir = std::env::temp_dir().join(format!("slipstream_tweaks_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let snap_path = tmp_dir.join(TWEAKS_SNAPSHOT_FILE);
+        fs::write(&snap_path, r#"{"uro_was_enabled":true}"#).unwrap();
+        upsert_tweaks_snapshot(&snap_path, Some(false), None);
+        let upgraded: TweaksSnapshot =
+            serde_json::from_str(&fs::read_to_string(&snap_path).unwrap()).unwrap();
+        assert_eq!(upgraded.uro_was_enabled, Some(true), "Original URO must be preserved");
+        assert!(upgraded.do_not_use_nla_snapshotted);
+        assert_eq!(upgraded.do_not_use_nla_prev, None);
+
+        // Second apply_once must NOT overwrite already-snapshotted NLA baseline with "1"
+        upsert_tweaks_snapshot(&snap_path, Some(false), Some("1".into()));
+        let unchanged: TweaksSnapshot =
+            serde_json::from_str(&fs::read_to_string(&snap_path).unwrap()).unwrap();
+        assert_eq!(unchanged.do_not_use_nla_prev, None);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

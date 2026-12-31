@@ -660,17 +660,47 @@ pub fn is_windows_autostart() -> bool {
     }
 }
 
+/// Removes any stale global `TcpAckFrequency` registry override from Windows NIC interface
+/// subkeys so TCP Delayed ACK remains enabled (preventing 20-29 Mbps TCP ACK upload storms
+/// during background downloads alongside Discord screen sharing).
+pub fn cleanup_stale_tcp_ack_frequency() {
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let interfaces_key = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
+        if let Ok(out) = Command::new("reg.exe")
+            .args(["query", interfaces_key])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output_t()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("HKEY_LOCAL_MACHINE\\") {
+                    let subkey = trimmed.trim_start_matches("HKEY_LOCAL_MACHINE\\");
+                    let full_sub = format!("HKLM\\{}", subkey);
+                    let _ = Command::new("reg.exe")
+                        .args(["delete", &full_sub, "/v", "TcpAckFrequency", "/f"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output_t();
+                }
+            }
+        }
+    }
+}
+
 /// Applies or reverts Windows TCP/IP registry and network stack tweaks for low latency gaming.
 ///
 /// When enabled:
-/// - Disables Nagle's algorithm (TcpAckFrequency = 1, TCPNoDelay = 1 on network interfaces)
-/// - Disables Windows Multimedia Network Throttling (NetworkThrottlingIndex = 0xFFFFFFFF)
-/// - Sets SystemResponsiveness = 0 (100% responsiveness for gaming and foreground processes)
-/// - Configures TCP auto-tuning and Receive Side Scaling (RSS) for multi-core packet processing
+/// - Disables Nagle's algorithm (`TCPNoDelay = 1` on network interfaces) while preserving
+///   Windows Delayed ACK (deletes any stale `TcpAckFrequency` override to prevent ACK upload storms!)
+/// - Disables Windows Multimedia Network Throttling (`NetworkThrottlingIndex = 0xFFFFFFFF`)
+/// - Sets `SystemResponsiveness = 0` (100% responsiveness for gaming and foreground processes)
+/// - Configures TCP auto-tuning (`normal`) and Receive Side Scaling (`rss=enabled`)
 ///
 /// When disabled:
-/// - Restores Windows defaults cleanly: NetworkThrottlingIndex = 10, SystemResponsiveness = 20,
-///   removes interface registry overrides.
+/// - Restores Windows defaults cleanly: `NetworkThrottlingIndex = 10`, `SystemResponsiveness = 20`,
+///   and removes interface registry overrides.
 pub fn apply_gaming_network_tweaks(enable: bool) {
     #[cfg(target_os = "windows")]
     {
@@ -691,7 +721,8 @@ pub fn apply_gaming_network_tweaks(enable: bool) {
                 .creation_flags(CREATE_NO_WINDOW)
                 .output_t();
 
-            // 2) Query network interface subkeys and apply TcpAckFrequency = 1 and TCPNoDelay = 1
+            // 2) Apply TCPNoDelay = 1 ONLY; delete any legacy TcpAckFrequency override so
+            //    background TCP downloads NEVER generate 20-29 Mbps ACK upload storms on the NIC.
             if let Ok(out) = Command::new("reg.exe")
                 .args(["query", interfaces_key])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -704,7 +735,7 @@ pub fn apply_gaming_network_tweaks(enable: bool) {
                         let subkey = trimmed.trim_start_matches("HKEY_LOCAL_MACHINE\\");
                         let full_sub = format!("HKLM\\{}", subkey);
                         let _ = Command::new("reg.exe")
-                            .args(["add", &full_sub, "/v", "TcpAckFrequency", "/t", "REG_DWORD", "/d", "1", "/f"])
+                            .args(["delete", &full_sub, "/v", "TcpAckFrequency", "/f"])
                             .creation_flags(CREATE_NO_WINDOW)
                             .output_t();
                         let _ = Command::new("reg.exe")
@@ -1096,10 +1127,9 @@ impl Engine {
         self.child.as_ref().map(|c| c.id())
     }
 
-    /// Returns current packet and desync statistics from the engine.
-    #[allow(dead_code)]
+    /// Returns current packet and desync statistics from the active native DPI worker.
     pub fn stats(&self) -> Option<crate::native_engine::EngineStatsSnapshot> {
-        None
+        self.native_worker.as_ref().map(|w| w.stats_snapshot())
     }
 
     /// Ensures the Discord updater relay is running if enabled, or stopped if not.
@@ -1687,6 +1717,31 @@ mod tests {
         assert!(!lower.contains(r"\target\debug"), "Canonical exe must not point to debug build folder: {}", exe);
         assert!(!lower.contains(r"\target\release\deps"), "Canonical exe must not point to test runner deps: {}", exe);
         assert!(!lower.contains(r"\deps\"), "Canonical exe must not point to deps folder: {}", exe);
+    }
+
+    #[test]
+    fn test_engine_stats_returns_native_worker_snapshot() {
+        let mut eng = Engine::new(PathBuf::from("."), PathBuf::from("WinDivert.dll"));
+        assert!(eng.stats().is_none(), "Idle engine with no native worker must return None");
+
+        let raw_stats = Arc::new(crate::native_engine::EngineStats::default());
+        raw_stats.packets_intercepted.store(1234, Ordering::Relaxed);
+        raw_stats.packets_desynced.store(56, Ordering::Relaxed);
+        raw_stats.packets_bypassed.store(1178, Ordering::Relaxed);
+        raw_stats.bytes_processed.store(987_654, Ordering::Relaxed);
+        raw_stats.errors.store(2, Ordering::Relaxed);
+        raw_stats.send_errors.store(1, Ordering::Relaxed);
+
+        eng.native_worker = Some(crate::native_engine::NativeWorkerHandle::mock_with_stats(
+            raw_stats,
+        ));
+        let snap = eng.stats().expect("Active native worker must expose stats snapshot");
+        assert_eq!(snap.packets_intercepted, 1234);
+        assert_eq!(snap.packets_desynced, 56);
+        assert_eq!(snap.packets_bypassed, 1178);
+        assert_eq!(snap.bytes_processed, 987_654);
+        assert_eq!(snap.errors, 2);
+        assert_eq!(snap.send_errors, 1);
     }
 
     #[test]

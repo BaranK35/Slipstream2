@@ -1293,43 +1293,57 @@ pub fn get_running_process_names() -> Vec<String> {
     get_running_processes().into_iter().map(|p| p.name).collect()
 }
 
-/// Trims memory working set of Slipstream and all child WebView2 processes down to minimal RAM.
+/// Collects strictly descendant `msedgewebview2.exe` child PIDs of `my_pid`.
+/// NEVER includes `my_pid` (`slipstream.exe`) itself or non-WebView2 children so Wintun 4 MiB
+/// rings, `boringtun` ChaCha20 keys, `NatTable`, and WinDivert buffers stay resident in RAM.
+fn collect_webview2_child_pids(my_pid: u32, procs: &[ProcessItem]) -> Vec<u32> {
+    let mut tree_pids = std::collections::HashSet::new();
+    tree_pids.insert(my_pid);
+
+    for _ in 0..4 {
+        let mut added = false;
+        for p in procs {
+            if tree_pids.contains(&p.parent_pid) && tree_pids.insert(p.pid) {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    procs
+        .iter()
+        .filter(|p| {
+            p.pid != my_pid
+                && tree_pids.contains(&p.pid)
+                && p.name.eq_ignore_ascii_case("msedgewebview2.exe")
+        })
+        .map(|p| p.pid)
+        .collect()
+}
+
+/// Trims memory working set of child `msedgewebview2.exe` UI renderer processes ONLY.
+/// NEVER calls `SetProcessWorkingSetSize` on `GetCurrentProcess()` (`slipstream.exe`) so
+/// realtime WireGuard/Wintun/WinDivert buffers never suffer page-fault hitches mid-match.
 #[cfg(target_os = "windows")]
 pub fn trim_all_slipstream_memory() {
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetCurrentProcess() -> isize;
         fn GetCurrentProcessId() -> u32;
         fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
         fn SetProcessWorkingSetSize(hProcess: isize, dwMinimumWorkingSetSize: usize, dwMaximumWorkingSetSize: usize) -> i32;
         fn CloseHandle(hObject: isize) -> i32;
     }
-    unsafe {
-        let h_proc = GetCurrentProcess();
-        SetProcessWorkingSetSize(h_proc, usize::MAX, usize::MAX);
-    }
 
     let my_pid = unsafe { GetCurrentProcessId() };
     let procs = get_running_processes();
-
-    let mut child_pids = std::collections::HashSet::new();
-    child_pids.insert(my_pid);
-
-    for _ in 0..3 {
-        for p in &procs {
-            if child_pids.contains(&p.parent_pid) {
-                child_pids.insert(p.pid);
-            }
-        }
-    }
+    let webview_pids = collect_webview2_child_pids(my_pid, &procs);
 
     const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
-    for pid in child_pids {
-        if pid == my_pid {
-            continue;
-        }
+    for pid in webview_pids {
         let h = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if h != 0 {
             unsafe {
@@ -3093,6 +3107,14 @@ fn main() {
             // Ensure Windows startup registry is repaired, healed and synchronized with current/canonical executable
             engine::repair_and_sync_autostart(boot_cfg.auto_start_pc, boot_cfg.start_minimized);
 
+            // One-time migration cleanup for existing `gaming_mode: true` users: delete any
+            // legacy `TcpAckFrequency = 1` registry override that caused TCP ACK upload storms.
+            if boot_cfg.gaming_mode {
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(engine::cleanup_stale_tcp_ack_frequency).await;
+                });
+            }
+
             // Ensure system proxy is completely clean on startup
             proxy::clean_stale_proxy();
 
@@ -3385,14 +3407,24 @@ fn main() {
             }
 
             // Real-time live process and game detection watchdog (emits detected_processes_changed)
+            // Runs `Config::load` + `CreateToolhelp32Snapshot` strictly on `spawn_blocking` so
+            // Tokio async worker threads never stall.
             let app_handle_for_proc = app.handle().clone();
             let dir_for_proc = dir.clone();
             tauri::async_runtime::spawn(async move {
                 let mut last_detected: Option<Vec<String>> = None;
                 loop {
                     tokio::time::sleep(Duration::from_millis(2500)).await;
-                    let cfg = engine::Config::load(&dir_for_proc);
-                    let current = get_detected_active_apps_sync(&cfg);
+                    let dir_cl = dir_for_proc.clone();
+                    let current = match tokio::task::spawn_blocking(move || {
+                        let cfg = engine::Config::load(&dir_cl);
+                        get_detected_active_apps_sync(&cfg)
+                    })
+                    .await
+                    {
+                        Ok(list) => list,
+                        Err(_) => continue,
+                    };
                     let has_changed = match &last_detected {
                         Some(prev) => prev != &current,
                         None => true,
@@ -3714,6 +3746,24 @@ mod tests {
         assert!(installed_setup_path.starts_with(&dir1));
         assert!(!portable_name.starts_with(&dir1));
         assert!(!portable_name.starts_with(&dir2));
+    }
+
+    #[test]
+    fn test_collect_webview2_child_pids_excludes_self_and_non_webview() {
+        let procs = vec![
+            ProcessItem { pid: 100, name: "slipstream.exe".into(), parent_pid: 1 },
+            ProcessItem { pid: 200, name: "msedgewebview2.exe".into(), parent_pid: 100 },
+            ProcessItem { pid: 201, name: "msedgewebview2.exe".into(), parent_pid: 200 },
+            ProcessItem { pid: 202, name: "conhost.exe".into(), parent_pid: 100 },
+            ProcessItem { pid: 300, name: "msedgewebview2.exe".into(), parent_pid: 999 },
+            ProcessItem { pid: 400, name: "ROB RUN.exe".into(), parent_pid: 1 },
+        ];
+        let trimmed = super::collect_webview2_child_pids(100, &procs);
+        assert_eq!(trimmed, vec![200, 201]);
+        assert!(!trimmed.contains(&100), "slipstream.exe own PID must NEVER be trimmed");
+        assert!(!trimmed.contains(&202), "Non-WebView2 child must not be trimmed");
+        assert!(!trimmed.contains(&300), "Unrelated WebView2 process must not be trimmed");
+        assert!(!trimmed.contains(&400), "Game process must never be trimmed");
     }
 
     #[tokio::test]

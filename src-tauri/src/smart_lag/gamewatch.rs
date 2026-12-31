@@ -86,6 +86,9 @@ pub struct GameWatchSnapshot {
     pub observed_hosts: Vec<(String, Vec<Ipv4Addr>)>,
     pub anomalies: Vec<GameLogAnomaly>,
     pub recent_network_lines: Vec<String>,
+    /// True when ROB RUN transitioned between lobby/loading/match (`StartGameProcessor`,
+    /// `LoadingScreenUpdater`, `DisconnectedNetworkPeerPacket`, or new `battle` server IP).
+    pub match_transition_detected: bool,
 }
 
 pub struct GameWatcher {
@@ -102,6 +105,8 @@ pub struct GameWatcher {
     pending_anomalies: Vec<GameLogAnomaly>,
     recent_network_lines: VecDeque<String>,
     suppress_anomalies: bool,
+    pending_match_transition: bool,
+    last_battle_ip: Option<Ipv4Addr>,
 }
 
 impl Default for GameWatcher {
@@ -129,6 +134,8 @@ impl GameWatcher {
             pending_anomalies: Vec::new(),
             recent_network_lines: VecDeque::with_capacity(24),
             suppress_anomalies: false,
+            pending_match_transition: false,
+            last_battle_ip: None,
         }
     }
 
@@ -194,6 +201,7 @@ impl GameWatcher {
         active_game_pids: Vec<u32>,
     ) -> GameWatchSnapshot {
         let anomalies = std::mem::take(&mut self.pending_anomalies);
+        let match_transition_detected = std::mem::take(&mut self.pending_match_transition);
         GameWatchSnapshot {
             detected_game,
             is_robrun,
@@ -208,6 +216,7 @@ impl GameWatcher {
                 .collect(),
             anomalies,
             recent_network_lines: self.recent_network_lines.iter().cloned().collect(),
+            match_transition_detected,
         }
     }
 
@@ -331,10 +340,18 @@ impl GameWatcher {
             self.record_anomaly("unity_out_of_memory", trimmed);
         }
 
+        // Match/loading transition signals -> suppress Blackbox rx_freeze/rx_jitter false triggers for 8s
+        if !self.suppress_anomalies
+            && (trimmed.contains("StartGameProcessor") || trimmed.contains("LoadingScreenUpdater"))
+        {
+            self.pending_match_transition = true;
+        }
+
         // 1. Session shutdown clears active peers and proxy penalty state.
         if line.contains("NotifyDisconnected") && line.contains("ShutdownInvoked") {
             self.active_peers.clear();
             self.proxy_preferred_detected = false;
+            self.last_battle_ip = None;
             return;
         }
 
@@ -409,6 +426,12 @@ impl GameWatcher {
                     let proxy_pref = self.slot_proxy_preferred.get(id).copied().unwrap_or(false);
                     let is_proxy = role == SubnetRole::Relay
                         || (proxy_pref && !matches!(role, SubnetRole::EuGame | SubnetRole::Center));
+                    if id == "battle" && self.last_battle_ip != Some(ip) {
+                        self.last_battle_ip = Some(ip);
+                        if !self.suppress_anomalies {
+                            self.pending_match_transition = true;
+                        }
+                    }
                     self.active_peers.insert(
                         id.to_string(),
                         ActivePeer {
@@ -426,10 +449,16 @@ impl GameWatcher {
 
         // 5. Peer disconnect events unlock Flow Pinning for that slot's /24.
         if let Some(idx) = line.find("DisconnectedNetworkPeerPacket") {
+            if !self.suppress_anomalies {
+                self.pending_match_transition = true;
+            }
             let after = line[idx + "DisconnectedNetworkPeerPacket".len()..].trim_start();
             if let Some(id) = after.split_whitespace().next() {
                 let cleaned = id.trim_end_matches(['.', ',', ';']);
                 if !cleaned.is_empty() {
+                    if cleaned == "battle" {
+                        self.last_battle_ip = None;
+                    }
                     self.active_peers.remove(cleaned);
                 }
             }
@@ -775,5 +804,37 @@ mod tests {
         assert!(snap4.active_peers.is_empty());
         assert!(!snap4.proxy_preferred_detected);
         assert_eq!(snap4.current_region.as_deref(), Some("eu-0"));
+    }
+
+    #[test]
+    fn detects_match_loading_transitions_and_resets_flag() {
+        let mut watcher = GameWatcher::new();
+        let s1 = watcher.parse_log_chunk_for_test("[Info] StartGameProcessor starting match\n", true);
+        assert!(s1.match_transition_detected);
+
+        let s2 = watcher.parse_log_chunk_for_test("[Info] unrelated quiet line\n", true);
+        assert!(!s2.match_transition_detected);
+
+        let s3 = watcher.parse_log_chunk_for_test("[Loading] LoadingScreenUpdater hide\n", true);
+        assert!(s3.match_transition_detected);
+
+        let s4 = watcher.parse_log_chunk_for_test(
+            "[Network] ConnectUpdater.PeerConnect started id=battle address=178.107.12.219:38201 rtt=50\n",
+            true,
+        );
+        assert!(s4.match_transition_detected);
+
+        // Re-logging the same battle IP complete should NOT re-trigger transition
+        let s5 = watcher.parse_log_chunk_for_test(
+            "[Network] ConnectUpdater.PeerConnect complete id=battle address=178.107.12.219:38201\n",
+            true,
+        );
+        assert!(!s5.match_transition_detected);
+
+        let s6 = watcher.parse_log_chunk_for_test(
+            "[Network] RoomConnection.DisconnectedNetworkPeerPacket battle\n",
+            true,
+        );
+        assert!(s6.match_transition_detected);
     }
 }

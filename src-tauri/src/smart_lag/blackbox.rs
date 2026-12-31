@@ -53,6 +53,7 @@ const SAMPLE_INTERVAL_MS: u64 = 100;
 const AUTO_COOLDOWN_PER_CLASS_SECS: u64 = 75;
 const MAX_AUTO_UPLOADS_PER_HOUR: usize = 16;
 const MANUAL_DEBOUNCE_SECS: u64 = 4;
+const MATCH_TRANSITION_SUPPRESS_MS: u64 = 8_000;
 const ISTANBUL_REF_TARGET: Ipv4Addr = Ipv4Addr::new(162, 159, 193, 13);
 
 // Detection thresholds (tuned to eliminate lobby-heartbeat/ETW-flush false positives while catching every real match stutter)
@@ -448,6 +449,11 @@ struct LiveForensicExtras {
     etw_game_tcp_retrans: u64,
     etw_sys_tcp_retrans: u64,
     etw_game_net_fails: u64,
+    wg_handshake_age_s: Option<u64>,
+    wg_estimated_loss_pct: f32,
+    wg_estimated_rtt_ms: Option<u32>,
+    tx_send_errors: u64,
+    wintun_send_drops: u64,
     top_processes: Vec<ProcessForensicRow>,
     bandwidth_hogs: Vec<BandwidthHogRow>,
 }
@@ -455,6 +461,7 @@ struct LiveForensicExtras {
 pub struct BlackboxRecorder {
     data_dir: PathBuf,
     physical_if_index: u32,
+    started_at: Instant,
     stop_flag: Arc<AtomicBool>,
     ring: Arc<Mutex<VecDeque<(u64, MicroBucket)>>>,
     ctx: Arc<RwLock<SharedRuntimeContext>>,
@@ -464,6 +471,7 @@ pub struct BlackboxRecorder {
     pending_anomalies: Arc<Mutex<Vec<GameLogAnomaly>>>,
     status_view: Arc<Mutex<BlackboxStatusView>>,
     standby_promote_requested: Arc<AtomicBool>,
+    match_transition_suppress_until_ms: Arc<AtomicU64>,
     incidents_count: Arc<AtomicU32>,
     rate_limit_state: Arc<Mutex<RateLimitState>>,
     sampler_thread: Option<JoinHandle<()>>,
@@ -567,6 +575,7 @@ impl BlackboxRecorder {
             hotkey_hint: "Ctrl+F9".into(),
         }));
         let standby_promote_requested = Arc::new(AtomicBool::new(false));
+        let match_transition_suppress_until_ms = Arc::new(AtomicU64::new(0));
         let last_tx_activity_epoch_ms = Arc::new(AtomicU64::new(0));
         let incidents_count = Arc::new(AtomicU32::new(0));
         let rate_limit_state = Arc::new(Mutex::new(RateLimitState::default()));
@@ -582,8 +591,10 @@ impl BlackboxRecorder {
             })
             .ok();
 
-        // 1) 1.0s 5-Point Differential Prober Thread:
-        //    Modem Gateway -> First Public ISP Hop / Istanbul Ref -> Direct Game Server -> In-Tunnel Game Server
+        // 1) Zero-Thread-Spawn Sequential Differential Prober Thread:
+        //    Modem Gateway -> First Public ISP Hop / Istanbul Ref -> Direct Game Server (2s) ->
+        //    In-Tunnel Game Server (throttled to every 5s during active gameplay so `slot.tunn`
+        //    lock contention & OS thread creation churn stay near zero).
         let pr_stop = Arc::clone(&stop_flag);
         let pr_dp = Arc::clone(&dataplane);
         let pr_ctx = Arc::clone(&ctx);
@@ -611,9 +622,10 @@ impl BlackboxRecorder {
                     let now_el = started_t0.elapsed().as_millis() as u64;
                     let tx_recent =
                         now_el.saturating_sub(pr_last_tx.load(Ordering::Relaxed)) <= 15_000;
+                    let active_gameplay = game_running || tx_recent;
 
-                    // Fast 1.0s cadence during active gameplay/traffic; 4.0s low-overhead cadence when idle
-                    if !game_running && !tx_recent && !loop_idx.is_multiple_of(4) {
+                    // Fast 1.0s GW/ISP cadence during active gameplay/traffic; 4.0s cadence when idle
+                    if !active_gameplay && loop_idx != 1 && !loop_idx.is_multiple_of(4) {
                         continue;
                     }
 
@@ -624,11 +636,16 @@ impl BlackboxRecorder {
                             p.isp_hop.map(|(ip, _)| ip).unwrap_or(ISTANBUL_REF_TARGET),
                         )
                     };
-                    // Probe direct physical game server every 2nd tick to triangulate Direct vs Tunnel
-                    let probe_direct_game = loop_idx.is_multiple_of(2) && !target_ip.is_unspecified();
+                    // Probe direct physical game server every 2nd tick (plus first tick)
+                    let probe_direct_game =
+                        (loop_idx == 1 || loop_idx.is_multiple_of(2)) && !target_ip.is_unspecified();
+                    // Throttle in-tunnel ICMP probes to every 5s during active gameplay (always run
+                    // on tick 1 so initial baseline populates immediately), avoiding 1 Hz lock
+                    // contention on `slot.tunn` from a Normal-priority thread.
+                    let probe_tunnel_now = loop_idx == 1 || loop_idx.is_multiple_of(5);
                     // Only treat tunnel ICMP timeout as a backbone failure if `target_ip` is known to
-                    // answer ICMP (EU-0 ROB RUN servers or a target that replied directly). Servers
-                    // that block ICMP (e.g. Roblox `128.116.13.34`) must NEVER falsely accuse TR-VPS!
+                    // answer ICMP (EU-0 ROB RUN servers). Servers that block ICMP (e.g. Roblox) must
+                    // NEVER falsely accuse TR-VPS!
                     let target_is_known_pingable = {
                         let [a, b, c, _] = target_ip.octets();
                         a == 178 && b == 107 && matches!(c, 10 | 11 | 12 | 15)
@@ -639,41 +656,41 @@ impl BlackboxRecorder {
                         Ipv4Addr::new(178, 107, 12, 77)
                     };
 
-                    let (gw_res, isp_res, dir_game_res, tun_res) = thread::scope(|s| {
-                        let h_gw = s.spawn(|| {
-                            gw_target.and_then(|gw| {
-                                probe::ping_physical(physical_ip, gw, 1, 600)
-                                    .filter(|st| st.samples > 0)
-                                    .map(|st| st.median_ms.min(9999) as u16)
-                            })
-                        });
-                        let h_isp = s.spawn(|| {
-                            probe::ping_physical(physical_ip, isp_target, 1, 800)
-                                .filter(|st| st.samples > 0)
-                                .map(|st| st.median_ms.min(9999) as u16)
-                        });
-                        let h_dir = s.spawn(|| {
-                            if !probe_direct_game {
-                                return None;
-                            }
-                            probe::ping_physical(physical_ip, tun_probe_ip, 1, 900)
-                                .filter(|st| st.samples > 0)
-                                .map(|st| st.median_ms.min(9999) as u16)
-                        });
-                        let h_tun = s.spawn(|| {
-                            let dp_g = pr_dp.read().unwrap_or_else(|e| e.into_inner());
-                            dp_g.as_ref()
-                                .and_then(|dp| dp.probe_in_tunnel(tun_probe_ip, 32, 1, 900))
-                                .filter(|st| st.samples > 0)
-                                .map(|st| st.median_ms.min(9999) as u16)
-                        });
-                        (
-                            h_gw.join().ok().flatten(),
-                            h_isp.join().ok().flatten(),
-                            h_dir.join().ok().flatten(),
-                            h_tun.join().ok().flatten(),
-                        )
+                    // Run probes sequentially on this single persistent thread — ZERO OS thread
+                    // creation/destruction churn per second!
+                    let gw_res = gw_target.and_then(|gw| {
+                        probe::ping_physical(physical_ip, gw, 1, 600)
+                            .filter(|st| st.samples > 0)
+                            .map(|st| st.median_ms.min(9999) as u16)
                     });
+                    if pr_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let isp_res = probe::ping_physical(physical_ip, isp_target, 1, 800)
+                        .filter(|st| st.samples > 0)
+                        .map(|st| st.median_ms.min(9999) as u16);
+                    if pr_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let dir_game_res = if probe_direct_game {
+                        probe::ping_physical(physical_ip, tun_probe_ip, 1, 900)
+                            .filter(|st| st.samples > 0)
+                            .map(|st| st.median_ms.min(9999) as u16)
+                    } else {
+                        None
+                    };
+                    if pr_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let tun_res = if probe_tunnel_now {
+                        let dp_g = pr_dp.read().unwrap_or_else(|e| e.into_inner());
+                        dp_g.as_ref()
+                            .and_then(|dp| dp.probe_in_tunnel(tun_probe_ip, 32, 1, 900))
+                            .filter(|st| st.samples > 0)
+                            .map(|st| st.median_ms.min(9999) as u16)
+                    } else {
+                        None
+                    };
 
                     let mut st = pr_state.lock().unwrap_or_else(|e| e.into_inner());
                     if gw_target.is_some() {
@@ -724,29 +741,31 @@ impl BlackboxRecorder {
                         }
                     }
 
-                    match tun_res {
-                        Some(ms) => {
-                            st.latest_game_tun_ms = Some(ms);
-                            st.consecutive_game_loss = 0;
-                            st.recent_game_losses = st.recent_game_losses.saturating_sub(1);
-                            if ms < 110 {
-                                if st.game_tun_history.len() >= 15 {
-                                    st.game_tun_history.pop_front();
+                    if probe_tunnel_now {
+                        match tun_res {
+                            Some(ms) => {
+                                st.latest_game_tun_ms = Some(ms);
+                                st.consecutive_game_loss = 0;
+                                st.recent_game_losses = st.recent_game_losses.saturating_sub(1);
+                                if ms < 110 {
+                                    if st.game_tun_history.len() >= 15 {
+                                        st.game_tun_history.pop_front();
+                                    }
+                                    st.game_tun_history.push_back(ms);
                                 }
-                                st.game_tun_history.push_back(ms);
                             }
-                        }
-                        None => {
-                            let has_active_ep = {
-                                let dp_g = pr_dp.read().unwrap_or_else(|e| e.into_inner());
-                                dp_g.as_ref()
-                                    .and_then(|dp| dp.active_endpoint())
-                                    .is_some()
-                            };
-                            if has_active_ep {
-                                st.consecutive_game_loss =
-                                    st.consecutive_game_loss.saturating_add(1);
-                                st.recent_game_losses = (st.recent_game_losses + 1).min(10);
+                            None => {
+                                let has_active_ep = {
+                                    let dp_g = pr_dp.read().unwrap_or_else(|e| e.into_inner());
+                                    dp_g.as_ref()
+                                        .and_then(|dp| dp.active_endpoint())
+                                        .is_some()
+                                };
+                                if has_active_ep {
+                                    st.consecutive_game_loss =
+                                        st.consecutive_game_loss.saturating_add(1);
+                                    st.recent_game_losses = (st.recent_game_losses + 1).min(10);
+                                }
                             }
                         }
                     }
@@ -765,6 +784,7 @@ impl BlackboxRecorder {
         let sm_anom = Arc::clone(&pending_anomalies);
         let sm_status = Arc::clone(&status_view);
         let sm_promote = Arc::clone(&standby_promote_requested);
+        let sm_suppress_until = Arc::clone(&match_transition_suppress_until_ms);
         let sm_last_tx = Arc::clone(&last_tx_activity_epoch_ms);
         let sm_count = Arc::clone(&incidents_count);
         let sm_rl = Arc::clone(&rate_limit_state);
@@ -786,8 +806,10 @@ impl BlackboxRecorder {
                 let mut prev_etw_rx_bytes: u64 = 0;
                 let mut prev_failovers: u64 = 0;
                 let mut recent_1s_tx: VecDeque<u32> = VecDeque::with_capacity(12);
+                let mut recent_1s_tun_tx: VecDeque<u32> = VecDeque::with_capacity(12);
                 let mut recent_2s_rx: VecDeque<u32> = VecDeque::with_capacity(24);
                 let mut recent_2s_micro_gaps: VecDeque<bool> = VecDeque::with_capacity(24);
+                let mut tun_tx_burst_start_ms: u64 = 0;
                 let mut last_tick = Instant::now();
                 let mut tick_idx: u64 = 0;
 
@@ -855,6 +877,19 @@ impl BlackboxRecorder {
                     let tx_pkts_last_1s: u32 = recent_1s_tx.iter().sum();
                     let active_tx_ticks_1s: usize = recent_1s_tx.iter().filter(|&&c| c > 0).count();
 
+                    // Track strictly Wintun TX packets separately from ETW direct packets so
+                    // direct-routed games NEVER produce fake 12-238s Wintun `rx_gap_ms`!
+                    if recent_1s_tun_tx.len() >= 10 {
+                        recent_1s_tun_tx.pop_front();
+                    }
+                    recent_1s_tun_tx.push_back(d_tun_tx_p);
+                    let tun_tx_pkts_last_1s: u32 = recent_1s_tun_tx.iter().sum();
+                    if tun_tx_pkts_last_1s == 0 {
+                        tun_tx_burst_start_ms = 0;
+                    } else if tun_tx_burst_start_ms == 0 {
+                        tun_tx_burst_start_ms = micro.last_tx_ms.max(micro.elapsed_ms);
+                    }
+
                     if recent_2s_rx.len() >= 20 {
                         recent_2s_rx.pop_front();
                     }
@@ -871,16 +906,19 @@ impl BlackboxRecorder {
                     let sustained_battle_flow =
                         tx_pkts_last_1s >= 12 && active_tx_ticks_1s >= 5 && rx_pkts_last_2s >= 16;
 
-                    // NOTE: Only compute wall-clock unanswered gap from Wintun's unbuffered
-                    // realtime data-plane timestamps! Kernel ETW flushes 64KB buffers once per
-                    // `flush_timer = 1s`, so wall-clock `etw_snap.elapsed_ms - last_udp_rx_ms`
-                    // reaches ~1000ms before every normal flush; ETW contributes exact hardware
-                    // QPC inter-packet `peak_udp_rx_iat_ms` and `udp_rx_jitter_ms` instead!
+                    // Strictly pass Wintun-only `tun_tx_pkts_last_1s` (NEVER ETW direct packet counts)
+                    // and floor `last_rx_ms` at `tun_tx_burst_start_ms` so idle gaps between matches
+                    // or direct-routed games NEVER produce fake multi-minute `rx_gap_ms` spikes.
+                    let effective_tun_last_rx = if micro.last_rx_ms > 0 {
+                        micro.last_rx_ms.max(tun_tx_burst_start_ms)
+                    } else {
+                        0
+                    };
                     let tun_unanswered = compute_unanswered_rx_gap_ms(
-                        tx_pkts_last_1s,
+                        tun_tx_pkts_last_1s,
                         micro.elapsed_ms,
                         micro.last_tx_ms,
-                        micro.last_rx_ms,
+                        effective_tun_last_rx,
                     );
                     let peak_iat = if sustained_battle_flow {
                         micro.peak_rx_iat_ms.max(etw_snap.peak_udp_rx_iat_ms)
@@ -894,13 +932,21 @@ impl BlackboxRecorder {
                         0
                     };
 
+                    let mono_ms = started_t0.elapsed().as_millis() as u64;
+                    let in_match_transition_grace = is_in_match_transition_grace(
+                        mono_ms,
+                        sm_suppress_until.load(Ordering::Acquire),
+                    );
+
                     if recent_2s_micro_gaps.len() >= 20 {
                         recent_2s_micro_gaps.pop_front();
                     }
-                    recent_2s_micro_gaps.push_back(
-                        sustained_battle_flow
-                            && (rx_gap_ms >= RX_MICRO_STUTTER_GAP_MS || rx_jitter_ms >= RX_JITTER_HIGH_MS),
-                    );
+                    recent_2s_micro_gaps.push_back(should_record_micro_stutter_hit(
+                        in_match_transition_grace,
+                        sustained_battle_flow,
+                        rx_gap_ms,
+                        rx_jitter_ms,
+                    ));
                     let micro_stutter_hits_2s = recent_2s_micro_gaps.iter().filter(|&&f| f).count();
 
                     let burst_q_kb = (micro.peak_burst_queue_bytes.div_ceil(1024)) as u32;
@@ -957,7 +1003,6 @@ impl BlackboxRecorder {
                         mem_load_pct,
                     };
 
-                    let mono_ms = started_t0.elapsed().as_millis() as u64;
                     {
                         let mut rg = sm_ring.lock().unwrap_or_else(|e| e.into_inner());
                         if rg.len() >= RING_CAPACITY {
@@ -994,6 +1039,11 @@ impl BlackboxRecorder {
                         ex.etw_game_tcp_retrans = etw_snap.game_tcp_retrans;
                         ex.etw_sys_tcp_retrans = etw_snap.sys_tcp_retrans;
                         ex.etw_game_net_fails = etw_snap.game_net_fails;
+                        ex.wg_handshake_age_s = micro.wg_handshake_age_s;
+                        ex.wg_estimated_loss_pct = micro.wg_estimated_loss_pct;
+                        ex.wg_estimated_rtt_ms = micro.wg_estimated_rtt_ms;
+                        ex.tx_send_errors = micro.tx_send_errors;
+                        ex.wintun_send_drops = micro.wintun_send_drops;
                         ex.top_processes = top_procs;
                         ex.bandwidth_hogs = bw_hogs;
                     }
@@ -1051,14 +1101,20 @@ impl BlackboxRecorder {
                             format!("robrun_log_{}", first.kind),
                             first.detail.clone(),
                         ));
-                    } else if sustained_battle_flow && rx_gap_ms >= RX_FREEZE_GAP_THRESHOLD_MS {
+                    } else if !in_match_transition_grace
+                        && sustained_battle_flow
+                        && rx_gap_ms >= RX_FREEZE_GAP_THRESHOLD_MS
+                    {
                         auto_trigger = Some((
                             "rx_freeze_during_active_tx".into(),
                             format!(
                                 "Aktif maç akışında ({tx_pkts_last_1s} TX/sn) sunucu UDP RX akışı {rx_gap_ms}ms sustu (jitter={rx_jitter_ms}ms)"
                             ),
                         ));
-                    } else if sustained_battle_flow && micro_stutter_hits_2s >= 3 {
+                    } else if !in_match_transition_grace
+                        && sustained_battle_flow
+                        && micro_stutter_hits_2s >= 3
+                    {
                         auto_trigger = Some((
                             "rx_jitter_microstutter".into(),
                             format!(
@@ -1189,6 +1245,7 @@ impl BlackboxRecorder {
         Self {
             data_dir,
             physical_if_index,
+            started_at: started_t0,
             stop_flag,
             ring,
             ctx,
@@ -1198,6 +1255,7 @@ impl BlackboxRecorder {
             pending_anomalies,
             status_view,
             standby_promote_requested,
+            match_transition_suppress_until_ms,
             incidents_count,
             rate_limit_state,
             sampler_thread,
@@ -1206,7 +1264,19 @@ impl BlackboxRecorder {
         }
     }
 
+    /// Suppresses `rx_freeze` / `rx_jitter` auto-triggers for 8 seconds after ROB RUN match or
+    /// loading-screen transitions (`StartGameProcessor`, `LoadingScreenUpdater`, peer changes).
+    pub fn notify_match_transition(&self) {
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        self.match_transition_suppress_until_ms.store(
+            now_ms.saturating_add(MATCH_TRANSITION_SUPPRESS_MS),
+            Ordering::Release,
+        );
+    }
+
     /// Updates game, PID, server, backbone, and route context from the 2.5s controller loop.
+    /// `primary_filter_ip` is the *actually observed* live game server IP (or `None` when not yet
+    /// observed) so ETW jitter filtering is never blinded by a synthetic fallback probe IP.
     #[allow(clippy::too_many_arguments)]
     pub fn update_context(
         &self,
@@ -1214,6 +1284,7 @@ impl BlackboxRecorder {
         active_game_pids: Vec<u32>,
         current_region: Option<String>,
         active_target_ip: Ipv4Addr,
+        primary_filter_ip: Option<Ipv4Addr>,
         active_backbone_provider: String,
         active_backbone_ep: String,
         standby_backbone_info: String,
@@ -1223,7 +1294,10 @@ impl BlackboxRecorder {
     ) {
         if let Ok(eg) = self.etw.lock() {
             if let Some(ref mon) = *eg {
-                mon.set_targets(&active_game_pids, active_target_ip);
+                mon.set_targets(
+                    &active_game_pids,
+                    primary_filter_ip.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                );
             }
         }
         {
@@ -1447,12 +1521,9 @@ fn execute_incident_capture_and_upload(
     );
     let slipstream_diag: SlipstreamRuntimeDiag = sys_telemetry::capture_slipstream_diag();
 
-    // Inspect recent 8s (80 buckets) around the event for peak excursion attribution
-    let focus_slice = if buckets.len() > 80 {
-        &buckets[buckets.len() - 80..]
-    } else {
-        &buckets[..]
-    };
+    // Manual captures (`manual_ui_capture` / `user_hotkey_ctrl_f9`) retain the full 30s (300 buckets)
+    // in both attribution (`focus_slice`) and uploaded JSON timeline; auto-triggers inspect 8s / upload 10s.
+    let (focus_slice, upload_buckets) = select_report_windows(&buckets, trigger);
 
     let max_gw_ms = focus_slice.iter().filter_map(|b| b.gw_ms).max();
     let max_isp_ms = focus_slice.iter().filter_map(|b| b.isp_hop_ms).max();
@@ -1558,6 +1629,11 @@ fn execute_incident_capture_and_upload(
         etw_game_tcp_retrans,
         etw_sys_tcp_retrans,
         etw_game_net_fails,
+        wg_handshake_age_s,
+        wg_estimated_loss_pct,
+        wg_estimated_rtt_ms,
+        tx_send_errors,
+        wintun_send_drops,
         top_procs,
         bw_hogs,
     ) = {
@@ -1571,6 +1647,11 @@ fn execute_incident_capture_and_upload(
             ex.etw_game_tcp_retrans,
             ex.etw_sys_tcp_retrans,
             ex.etw_game_net_fails,
+            ex.wg_handshake_age_s,
+            ex.wg_estimated_loss_pct,
+            ex.wg_estimated_rtt_ms,
+            ex.tx_send_errors,
+            ex.wintun_send_drops,
             ex.top_processes.clone(),
             ex.bandwidth_hogs.clone(),
         )
@@ -1666,6 +1747,10 @@ fn execute_incident_capture_and_upload(
         total_udp_errors, total_nic_drops, total_tcp_retrans, etw_sys_tcp_retrans, etw_game_tcp_retrans, etw_game_tcp_kb, etw_game_net_fails
     ));
     txt.push_str(&format!(
+        "wg_tunel_saglik: handshake_yasi={:?}s | tahmini_kayip={:.2}% | wg_rtt={:?}ms | tx_send_err={} | wintun_drop={}\n",
+        wg_handshake_age_s, wg_estimated_loss_pct, wg_estimated_rtt_ms, tx_send_errors, wintun_send_drops
+    ));
+    txt.push_str(&format!(
         "yerel_pc       : CPU_maks=%{} (Oyun=%{}) | Frekans={}/{}MHz (Throttle={}) | OS_Hitch={}ms | Min_RAM={}MB (%{})\n",
         max_sys_cpu_pct,
         max_game_cpu_pct,
@@ -1677,14 +1762,16 @@ fn execute_incident_capture_and_upload(
         max_mem_load_pct
     ));
 
-    txt.push_str("\n--- 2. SON 8.0 SANİYE (100ms MİKRO-ZAMAN ÇİZELGESİ) ---\n");
-    txt.push_str("  T-ms | TX/RX |  GAP  | JIT | BRST | GW  | ISP | DIR/TUN | NIC_Kb | D/U/R | CPU/G | HITCH | RAM\n");
-    let tail_80 = if buckets.len() > 80 {
-        &buckets[buckets.len() - 80..]
+    let window_secs_label = if is_manual_capture_trigger(trigger) {
+        "30.0"
     } else {
-        &buckets[..]
+        "8.0"
     };
-    for b in tail_80 {
+    txt.push_str(&format!(
+        "\n--- 2. SON {window_secs_label} SANİYE (100ms MİKRO-ZAMAN ÇİZELGESİ) ---\n"
+    ));
+    txt.push_str("  T-ms | TX/RX |  GAP  | JIT | BRST | GW  | ISP | DIR/TUN | NIC_Kb | D/U/R | CPU/G | HITCH | RAM\n");
+    for b in focus_slice {
         txt.push_str(&format!(
             "-{:>5} | {:>2}/{:<2} |{:>4}ms |{:>3}ms|{:>4}K |{:>3} |{:>3} | {:>3}/{:<3} |{:>7} |{}/{}/{:<2}| {:>2}/{:<2}% | {:>4}ms |{:>5}M\n",
             b.age_ms,
@@ -1794,14 +1881,6 @@ fn execute_incident_capture_and_upload(
         thread::sleep(Duration::from_millis(3500));
     }
 
-    // Cap uploaded JSON timeline to the most recent 10.0s (100 x 100ms buckets) to keep
-    // HTTP upload payloads ultra-light (~32 KB instead of 206 KB).
-    let compact_buckets: &[MicroBucket] = if buckets.len() > 100 {
-        &buckets[buckets.len() - 100..]
-    } else {
-        &buckets[..]
-    };
-
     // 2) Build Discord embed payload
     let cfg = crate::engine::Config::load(&data_dir.to_path_buf());
     let custom_wh = cfg.feedback_webhook.trim().to_string();
@@ -1815,7 +1894,7 @@ fn execute_incident_capture_and_upload(
         &active_prov,
         &active_ep,
         &host_env,
-        tail_80,
+        focus_slice,
     );
 
     // 3) Upload structured JSON + full report_text to TR-VPS (`89.144.10.75:27088`)
@@ -1844,6 +1923,11 @@ fn execute_incident_capture_and_upload(
         "min_avail_ram_mb": min_avail_ram_mb,
         "max_mem_load_pct": max_mem_load_pct,
         "etw_active": etw_active,
+        "wg_handshake_age_s": wg_handshake_age_s,
+        "wg_estimated_loss_pct": wg_estimated_loss_pct,
+        "wg_estimated_rtt_ms": wg_estimated_rtt_ms,
+        "tx_send_errors": tx_send_errors,
+        "wintun_send_drops": wintun_send_drops,
     });
     let trvps_payload = serde_json::json!({
         "schema_version": 3,
@@ -1870,7 +1954,7 @@ fn execute_incident_capture_and_upload(
         "metrics_summary": metrics_summary,
         "robrun_anomalies": anomalies,
         "routes_snapshot": routes,
-        "timeline_100ms": compact_buckets,
+        "timeline_100ms": upload_buckets,
         "report_text": txt,
         "discord_webhook_url": if custom_wh.starts_with("https://") { Some(custom_wh.clone()) } else { None },
         "discord_payload": discord_payload,
@@ -1922,14 +2006,66 @@ fn execute_incident_capture_and_upload(
     Ok(())
 }
 
-/// Computes unanswered inbound RX silence gap (ms) ONLY when client TX is actively ahead of RX.
+#[inline]
+pub(crate) fn is_manual_capture_trigger(trigger: &str) -> bool {
+    matches!(trigger, "manual_ui_capture" | "user_hotkey_ctrl_f9")
+}
+
+#[inline]
+pub(crate) fn is_in_match_transition_grace(now_ms: u64, suppress_until_ms: u64) -> bool {
+    suppress_until_ms > 0 && now_ms < suppress_until_ms
+}
+
+#[inline]
+pub(crate) fn should_record_micro_stutter_hit(
+    in_match_transition_grace: bool,
+    sustained_battle_flow: bool,
+    rx_gap_ms: u32,
+    rx_jitter_ms: u16,
+) -> bool {
+    !in_match_transition_grace
+        && sustained_battle_flow
+        && (rx_gap_ms >= RX_MICRO_STUTTER_GAP_MS || rx_jitter_ms >= RX_JITTER_HIGH_MS)
+}
+
+/// Selects `(focus_slice, upload_buckets)` from the 30s (`300`-bucket) ring.
+/// Manual captures preserve the full 30s (`300` buckets) in both attribution & JSON upload;
+/// automated captures use 8s (`80` buckets) for focus and 10s (`100` buckets) for upload.
+pub(crate) fn select_report_windows<'a>(
+    buckets: &'a [MicroBucket],
+    trigger: &str,
+) -> (&'a [MicroBucket], &'a [MicroBucket]) {
+    if is_manual_capture_trigger(trigger) {
+        let full = if buckets.len() > RING_CAPACITY {
+            &buckets[buckets.len() - RING_CAPACITY..]
+        } else {
+            buckets
+        };
+        (full, full)
+    } else {
+        let focus = if buckets.len() > 80 {
+            &buckets[buckets.len() - 80..]
+        } else {
+            buckets
+        };
+        let upload = if buckets.len() > 100 {
+            &buckets[buckets.len() - 100..]
+        } else {
+            buckets
+        };
+        (focus, upload)
+    }
+}
+
+/// Computes unanswered inbound RX silence gap (ms) strictly from Wintun data-plane TX/RX counters.
+/// Never accepts ETW direct-route counts and never reports multi-minute gaps when `last_rx_ms == 0`.
 pub(crate) fn compute_unanswered_rx_gap_ms(
-    tx_pkts_last_1s: u32,
+    wintun_tx_pkts_last_1s: u32,
     elapsed_ms: u64,
     last_tx_ms: u64,
     last_rx_ms: u64,
 ) -> u32 {
-    if tx_pkts_last_1s < 5 || last_tx_ms == 0 {
+    if wintun_tx_pkts_last_1s < 5 || last_tx_ms == 0 || last_rx_ms == 0 {
         return 0;
     }
     if elapsed_ms.saturating_sub(last_tx_ms) > 250 {
@@ -1938,11 +2074,7 @@ pub(crate) fn compute_unanswered_rx_gap_ms(
     if last_rx_ms >= last_tx_ms {
         return 0;
     }
-    if last_rx_ms == 0 {
-        last_tx_ms.min(u32::MAX as u64) as u32
-    } else {
-        elapsed_ms.saturating_sub(last_rx_ms).min(u32::MAX as u64) as u32
-    }
+    elapsed_ms.saturating_sub(last_rx_ms).min(u32::MAX as u64) as u32
 }
 
 fn upload_to_trvps(payload: &serde_json::Value) -> (bool, bool) {
@@ -2295,5 +2427,41 @@ mod tests {
     fn test_rx_gap_zero_when_both_tx_and_rx_go_idle_together() {
         assert_eq!(compute_unanswered_rx_gap_ms(12, 1570, 1000, 1056), 0);
         assert_eq!(compute_unanswered_rx_gap_ms(18, 1570, 1520, 1040), 530);
+        // Direct-routed game (0 Wintun TX packets) -> MUST report 0ms even with old Wintun timestamps
+        assert_eq!(compute_unanswered_rx_gap_ms(0, 238_977, 238_950, 10_000), 0);
+        // No Wintun RX ever seen (`last_rx_ms == 0`) -> MUST report 0ms (never 238,977ms!)
+        assert_eq!(compute_unanswered_rx_gap_ms(25, 238_977, 238_950, 0), 0);
+    }
+
+    #[test]
+    fn test_manual_captures_preserve_full_300_buckets_while_auto_stays_compact() {
+        let ring = vec![MicroBucket::default(); 300];
+        let (f_ui, u_ui) = select_report_windows(&ring, "manual_ui_capture");
+        assert_eq!(f_ui.len(), 300);
+        assert_eq!(u_ui.len(), 300);
+
+        let (f_hk, u_hk) = select_report_windows(&ring, "user_hotkey_ctrl_f9");
+        assert_eq!(f_hk.len(), 300);
+        assert_eq!(u_hk.len(), 300);
+
+        let (f_auto, u_auto) = select_report_windows(&ring, "rx_freeze_during_active_tx");
+        assert_eq!(f_auto.len(), 80);
+        assert_eq!(u_auto.len(), 100);
+    }
+
+    #[test]
+    fn test_match_transition_grace_suppresses_for_8_seconds() {
+        assert!(!is_in_match_transition_grace(10_000, 0));
+        assert!(is_in_match_transition_grace(10_000, 18_000));
+        assert!(is_in_match_transition_grace(17_999, 18_000));
+        assert!(!is_in_match_transition_grace(18_000, 18_000));
+
+        // Loading-screen jitter hits during grace MUST NOT accumulate into recent_2s_micro_gaps
+        assert!(!should_record_micro_stutter_hit(true, true, 260, 60));
+        // Real post-grace micro-stutter hits MUST record normally at/above thresholds (220ms / 45ms)
+        assert!(should_record_micro_stutter_hit(false, true, 220, 5));
+        assert!(should_record_micro_stutter_hit(false, true, 30, 45));
+        assert!(!should_record_micro_stutter_hit(false, true, 219, 44));
+        assert!(!should_record_micro_stutter_hit(false, false, 260, 60));
     }
 }

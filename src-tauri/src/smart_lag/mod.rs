@@ -157,6 +157,8 @@ struct SmartLagRuntime {
     telemetry: Mutex<HashMap<Prefix24, PrefixTelemetry>>,
     eu_lock: AtomicBool,
     swap_pending: AtomicBool,
+    standby_replenishing: AtomicBool,
+    probe_lock: Mutex<()>,
     mode_is_backbone: AtomicBool,
     stop_flag: AtomicBool,
     active_target_ip: Mutex<Ipv4Addr>,
@@ -437,6 +439,32 @@ fn pick_active_target_ip(
         }
     }
     PRIMARY_EU_PROBE
+}
+
+/// Returns the *actually observed* live primary game server IP for Wintun & ETW jitter filtering,
+/// or `None` when no live peer has been observed yet.
+///
+/// CRITICAL: Unlike `pick_active_target_ip`, this NEVER falls back to synthetic `PRIMARY_EU_PROBE`
+/// (`178.107.12.77`), preventing Wintun/ETW jitter filters from discarding real battle packets on
+/// other servers before `Player.log` or ETW latches.
+fn pick_observed_primary_server_ip(
+    gw_snap: &GameWatchSnapshot,
+    etw_live_ip: Option<Ipv4Addr>,
+) -> Option<Ipv4Addr> {
+    if let Some(p) = gw_snap.active_peers.iter().find(|p| p.slot_id == "battle") {
+        return Some(p.ip);
+    }
+    if let Some(p) = gw_snap
+        .active_peers
+        .iter()
+        .find(|p| p.slot_id == "region_user")
+    {
+        return Some(p.ip);
+    }
+    if !gw_snap.is_robrun && gw_snap.detected_game.is_some() {
+        return etw_live_ip;
+    }
+    None
 }
 
 fn is_candidate_multigame_udp_ip(ip: Ipv4Addr) -> bool {
@@ -1243,6 +1271,8 @@ fn start_active_inner(
         let fl = fleet.lock().unwrap_or_else(|e| e.into_inner());
         pick_active_target_ip(&initial_gw, &fl, &route_mgr, None)
     };
+    let initial_primary_filter = pick_observed_primary_server_ip(&initial_gw, None);
+    dataplane.set_primary_server_ip(initial_primary_filter.unwrap_or(Ipv4Addr::UNSPECIFIED));
     let initial_rtts = seed_game_rtt.into_iter().collect::<Vec<u32>>();
 
     let dp_arc = Arc::new(RwLock::new(Some(dataplane)));
@@ -1268,6 +1298,8 @@ fn start_active_inner(
         telemetry: Mutex::new(HashMap::new()),
         eu_lock: AtomicBool::new(eu_lock),
         swap_pending: AtomicBool::new(false),
+        standby_replenishing: AtomicBool::new(false),
+        probe_lock: Mutex::new(()),
         mode_is_backbone: AtomicBool::new(mode_is_backbone),
         stop_flag: AtomicBool::new(false),
         active_target_ip: Mutex::new(initial_target),
@@ -1317,6 +1349,8 @@ fn sync_blackbox_from_runtime(
         .active_target_ip
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let etw_ip = current_etw_pinned_ip(rt);
+    let primary_filter_ip = pick_observed_primary_server_ip(gw_snap, etw_ip);
     let standby_txt = {
         let dp_g = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
         dp_g.as_ref()
@@ -1331,6 +1365,7 @@ fn sync_blackbox_from_runtime(
             gw_snap.active_game_pids.clone(),
             gw_snap.current_region.clone(),
             target_ip,
+            primary_filter_ip,
             status.active_provider.clone(),
             status.active_endpoint.clone(),
             standby_txt,
@@ -1359,6 +1394,12 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
             let mut w = rt.watcher.lock().unwrap_or_else(|e| e.into_inner());
             w.poll()
         };
+        if gw_snap.match_transition_detected {
+            let bb_g = rt.blackbox.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref bb) = *bb_g {
+                bb.notify_match_transition();
+            }
+        }
         *rt.last_gw_snap.lock().unwrap_or_else(|e| e.into_inner()) = gw_snap.clone();
 
         // 1.5. If "Sadece ROB RUN" mode is active and ROB RUN stayed closed for ~7.5s,
@@ -1408,6 +1449,7 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
                 .map(|bb| bb.take_standby_promote_request())
                 .unwrap_or(false)
         };
+        let mut should_try_trvps_recovery = false;
         {
             let dp_guard = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
             if let Some(dp) = dp_guard.as_ref() {
@@ -1434,32 +1476,12 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
                     }
                 }
 
-                // Self-healing TR-VPS recovery: if we ever fell back to shared Cloudflare IST,
-                // automatically probe TR-VPS Özel every ~60s while unpinned and restore it!
+                // Check whether TR-VPS self-recovery should run AFTER releasing `dp_guard`
                 if tick.is_multiple_of(24)
                     && dp.active_provider() != Some("TR-VPS Özel")
                     && !any_game_flow_currently_pinned(&rt, &gw_snap, Some(dp))
                 {
-                    let targets = [PRIMARY_EU_PROBE, Ipv4Addr::new(178, 107, 10, 199)];
-                    if let Some((loss, trvps_slot)) = probe::probe_private_trvps_slot(
-                        &rt.data_dir,
-                        "primary",
-                        rt.physical_ip,
-                        rt.physical_if_index,
-                        &targets,
-                    ) {
-                        if loss == 0 {
-                            let ep_log = trvps_slot.endpoint;
-                            let rtt = trvps_slot.game_rtt_ms;
-                            dp.swap_or_set_standby(trvps_slot, true);
-                            rt.mode_is_backbone.store(true, Ordering::SeqCst);
-                            rt.swap_pending.store(false, Ordering::SeqCst);
-                            crate::diag::info(
-                                "smartlag",
-                                &format!("Özel TR-VPS omurgası tekrar sağlıklı; kesintisiz geri geçildi: {ep_log} ({rtt} ms)"),
-                            );
-                        }
-                    }
+                    should_try_trvps_recovery = true;
                 }
 
                 if rt.swap_pending.load(Ordering::SeqCst)
@@ -1476,6 +1498,71 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
                         rt.swap_pending.store(false, Ordering::SeqCst);
                     }
                 }
+
+                // Asynchronous diverse warm-standby replenishment: if failover or promotion left
+                // `standby_slot = None`, replenish a diverse standby off the controller thread
+                // once unpinned so `standby` is never permanently "Yok".
+                if !should_try_trvps_recovery
+                    && tick.is_multiple_of(12)
+                    && dp.active_endpoint().is_some()
+                    && dp.standby_provider_and_endpoint().is_none()
+                    && !any_game_flow_currently_pinned(&rt, &gw_snap, Some(dp))
+                    && rt
+                        .standby_replenishing
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let rt_rep = Arc::clone(&rt);
+                    let active_prov = dp.active_provider();
+                    let active_res = dp.active_reserved();
+                    let probe_target = *rt
+                        .active_target_ip
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let spawned = thread::Builder::new()
+                        .name("smartlag-standby-replenish".into())
+                        .spawn(move || {
+                            replenish_standby_async(rt_rep, active_prov, active_res, probe_target);
+                        });
+                    if spawned.is_err() {
+                        rt.standby_replenishing.store(false, Ordering::Release);
+                    }
+                }
+            }
+        }
+
+        // Self-healing TR-VPS recovery runs STRICTLY outside `dp_guard` and serialized with
+        // `probe_lock` so `stop()` is never blocked on `dataplane.write()` and rescan/replenish
+        // never collide on the same identity.
+        if should_try_trvps_recovery && !rt.stop_flag.load(Ordering::Acquire) {
+            if let Ok(_probe_g) = rt.probe_lock.try_lock() {
+                let targets = [PRIMARY_EU_PROBE, Ipv4Addr::new(178, 107, 10, 199)];
+                if let Some((loss, trvps_slot)) = probe::probe_private_trvps_slot(
+                    &rt.data_dir,
+                    "primary",
+                    rt.physical_ip,
+                    rt.physical_if_index,
+                    &targets,
+                ) {
+                    if loss == 0 && !rt.stop_flag.load(Ordering::Acquire) {
+                        let dp_guard = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
+                        if let Some(dp) = dp_guard.as_ref() {
+                            if dp.active_provider() != Some("TR-VPS Özel")
+                                && !any_game_flow_currently_pinned(&rt, &gw_snap, Some(dp))
+                            {
+                                let ep_log = trvps_slot.endpoint;
+                                let rtt = trvps_slot.game_rtt_ms;
+                                dp.swap_or_set_standby(trvps_slot, true);
+                                rt.mode_is_backbone.store(true, Ordering::SeqCst);
+                                rt.swap_pending.store(false, Ordering::SeqCst);
+                                crate::diag::info(
+                                    "smartlag",
+                                    &format!("Özel TR-VPS omurgası tekrar sağlıklı; kesintisiz geri geçildi: {ep_log} ({rtt} ms)"),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1486,7 +1573,14 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
             let rm = rt.routes.lock().unwrap_or_else(|e| e.into_inner());
             pick_active_target_ip(&gw_snap, &fl, &rm, etw_ip)
         };
+        let primary_filter_ip = pick_observed_primary_server_ip(&gw_snap, etw_ip);
         *rt.active_target_ip.lock().unwrap_or_else(|e| e.into_inner()) = target_ip;
+        {
+            let dp_guard = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(dp) = dp_guard.as_ref() {
+                dp.set_primary_server_ip(primary_filter_ip.unwrap_or(Ipv4Addr::UNSPECIFIED));
+            }
+        }
 
         let (bb_dir_ms, bb_tun_ms) = {
             let bb_g = rt.blackbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -1549,6 +1643,97 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
     }
 }
 
+/// Asynchronously probes and installs a diverse warm standby POP slot whenever failover or
+/// promotion emptied `standby_slot`, strictly using an inactive identity so active traffic is
+/// completely untouched.
+fn replenish_standby_async(
+    rt: Arc<SmartLagRuntime>,
+    active_prov: Option<&'static str>,
+    active_res: Option<[u8; 3]>,
+    probe_target: Ipv4Addr,
+) {
+    struct ClearGuard(Arc<SmartLagRuntime>);
+    impl Drop for ClearGuard {
+        fn drop(&mut self) {
+            self.0.standby_replenishing.store(false, Ordering::Release);
+        }
+    }
+    let _guard = ClearGuard(Arc::clone(&rt));
+
+    if rt.stop_flag.load(Ordering::Acquire) {
+        return;
+    }
+
+    // Serialize probing with `rescan()` and TR-VPS recovery without blocking `stop()`
+    let Ok(_probe_g) = rt.probe_lock.try_lock() else {
+        return;
+    };
+
+    let pair_opt = {
+        let mut g = rt.identities.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            if let Ok(pair) = probe::ensure_backbone_identity_pair(&rt.data_dir) {
+                *g = Some(pair);
+            }
+        }
+        g.clone()
+    };
+
+    let Some((id_a, id_b)) = pair_opt else {
+        return;
+    };
+
+    let inactive_id = match active_res {
+        Some(res) if Some(res) == id_a.reserved_bytes() => &id_b,
+        _ => &id_a,
+    };
+    let allow_trvps = active_prov != Some("TR-VPS Özel");
+
+    let candidates = probe::select_istanbul_pops_multi_backbone(
+        Some(&rt.data_dir),
+        "standby",
+        allow_trvps,
+        inactive_id,
+        None,
+        rt.physical_ip,
+        rt.physical_if_index,
+        probe_target,
+    )
+    .unwrap_or_default();
+
+    let Some(standby_slot) = candidates.into_iter().next() else {
+        return;
+    };
+
+    if rt.stop_flag.load(Ordering::Acquire) {
+        return;
+    }
+
+    let mut installed = false;
+    {
+        let dp_guard = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(dp) = dp_guard.as_ref() {
+            let collides_active = standby_slot.reserved != [0, 0, 0]
+                && dp.active_reserved() == Some(standby_slot.reserved);
+            if dp.standby_provider_and_endpoint().is_none() && !collides_active {
+                let prov = standby_slot.provider;
+                let ep = standby_slot.endpoint;
+                let rtt = standby_slot.game_rtt_ms;
+                dp.swap_or_set_standby(standby_slot, false);
+                installed = true;
+                crate::diag::info(
+                    "smartlag",
+                    &format!("Sıcak yedek düğüm yenilendi: {prov} ({ep}, {rtt} ms)"),
+                );
+            }
+        }
+    }
+    if installed {
+        let snap = build_status_snapshot(&rt);
+        publish_status(&snap);
+    }
+}
+
 /// Non-disruptive hot-swap Rescan:
 /// NEVER calls `stop()`, NEVER closes Wintun, NEVER touches tweaks/NIC, NEVER deletes active routes.
 /// Concurrent invocations return current status immediately via `SMARTLAG_OP.try_lock()`.
@@ -1564,11 +1749,20 @@ pub fn rescan(data_dir: &Path, _engine_dir: &Path) -> Result<SmartLagStatus, Str
     let Some(rt) = rt_opt else {
         return Ok(get_status());
     };
+    let Ok(_probe_g) = rt.probe_lock.try_lock() else {
+        return Ok(get_status());
+    };
 
     let gw_snap = {
         let mut w = rt.watcher.lock().unwrap_or_else(|e| e.into_inner());
         w.poll()
     };
+    if gw_snap.match_transition_detected {
+        let bb_g = rt.blackbox.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref bb) = *bb_g {
+            bb.notify_match_transition();
+        }
+    }
     *rt.last_gw_snap.lock().unwrap_or_else(|e| e.into_inner()) = gw_snap.clone();
 
     let target_ip = {
@@ -1577,7 +1771,14 @@ pub fn rescan(data_dir: &Path, _engine_dir: &Path) -> Result<SmartLagStatus, Str
         let rm = rt.routes.lock().unwrap_or_else(|e| e.into_inner());
         pick_active_target_ip(&gw_snap, &fl, &rm, etw_ip)
     };
+    let primary_filter_ip = pick_observed_primary_server_ip(&gw_snap, current_etw_pinned_ip(&rt));
     *rt.active_target_ip.lock().unwrap_or_else(|e| e.into_inner()) = target_ip;
+    {
+        let dp_guard = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(dp) = dp_guard.as_ref() {
+            dp.set_primary_server_ip(primary_filter_ip.unwrap_or(Ipv4Addr::UNSPECIFIED));
+        }
+    }
 
     // 1. Re-measure true physical direct RTT without touching routes
     if let Some(dir_stats) = probe::ping_physical(rt.physical_ip, target_ip, 3, 450) {
@@ -2043,6 +2244,57 @@ mod tests {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn test_pick_observed_primary_server_ip_never_falls_back_to_synthetic_probe() {
+        let empty = GameWatchSnapshot::default();
+        assert_eq!(
+            pick_observed_primary_server_ip(&empty, None),
+            None,
+            "No live peer must yield None (0.0.0.0 filter), never synthetic PRIMARY_EU_PROBE"
+        );
+
+        // Non-EU/relay battle peer must still be selected over region_user for jitter filtering
+        let mut robrun_snap = GameWatchSnapshot {
+            detected_game: Some("ROB RUN".into()),
+            is_robrun: true,
+            ..Default::default()
+        };
+        robrun_snap.active_peers.push(gamewatch::ActivePeer {
+            slot_id: "region_user".into(),
+            ip: Ipv4Addr::new(178, 107, 12, 77),
+            port: 37000,
+            host: None,
+            is_proxy: false,
+        });
+        assert_eq!(
+            pick_observed_primary_server_ip(&robrun_snap, None),
+            Some(Ipv4Addr::new(178, 107, 12, 77))
+        );
+        robrun_snap.active_peers.push(gamewatch::ActivePeer {
+            slot_id: "battle".into(),
+            ip: Ipv4Addr::new(146, 59, 10, 20),
+            port: 38201,
+            host: None,
+            is_proxy: true,
+        });
+        assert_eq!(
+            pick_observed_primary_server_ip(&robrun_snap, None),
+            Some(Ipv4Addr::new(146, 59, 10, 20))
+        );
+
+        // Non-ROBRUN game uses ETW live server IP once observed
+        let roblox_snap = GameWatchSnapshot {
+            detected_game: Some("Roblox".into()),
+            is_robrun: false,
+            ..Default::default()
+        };
+        assert_eq!(pick_observed_primary_server_ip(&roblox_snap, None), None);
+        assert_eq!(
+            pick_observed_primary_server_ip(&roblox_snap, Some(Ipv4Addr::new(128, 116, 13, 34))),
+            Some(Ipv4Addr::new(128, 116, 13, 34))
+        );
     }
 
     #[test]

@@ -540,6 +540,19 @@ struct NtProcessRaw {
     page_faults: u32,
 }
 
+/// Read-only PID -> executable image name map using `NtQuerySystemInformation(5)`.
+/// 100% anti-cheat safe: opens ZERO handles (`OpenProcess` is NEVER called).
+pub fn query_pid_exe_map() -> HashMap<u32, String> {
+    let procs = query_all_processes_nt();
+    let mut map = HashMap::with_capacity(procs.len());
+    for p in procs {
+        if p.pid != 0 {
+            map.insert(p.pid, p.name);
+        }
+    }
+    map
+}
+
 fn query_all_processes_nt() -> Vec<NtProcessRaw> {
     #[cfg(target_os = "windows")]
     {

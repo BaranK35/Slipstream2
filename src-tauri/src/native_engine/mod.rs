@@ -191,6 +191,17 @@ impl NativeWorkerHandle {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn mock_with_stats(stats: Arc<EngineStats>) -> Self {
+        Self {
+            stop_signal: Arc::new(AtomicBool::new(true)),
+            join_handle: None,
+            active_handle: Arc::new(Mutex::new(None)),
+            desync_params: Arc::new(RwLock::new(DesyncParams::default())),
+            stats,
+        }
+    }
+
     /// Stops the worker thread cleanly, immediately unblocking any pending WinDivert recv.
     pub fn stop(&mut self) {
         self.stop_signal.store(true, Ordering::SeqCst);
@@ -432,7 +443,7 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                             }
 
                             // === CANDIDATE PACKET: TLS ClientHello or HTTP Request ===
-                            let is_custom_exe = process_tracker.is_custom_exe_port(src_port);
+                            let mut is_custom_exe = false;
                             let mut matched_domain: Option<String> = None;
                             let mut is_tls = false;
                             let mut tls_info_holder = None;
@@ -455,13 +466,19 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                                             false
                                         } else if in_dynamic_poison {
                                             true
-                                        } else if is_custom_exe && !is_protected {
-                                            true
+                                        } else if !is_protected && !process_tracker.is_empty() {
+                                            is_custom_exe = process_tracker.is_custom_exe_port(src_port);
+                                            is_custom_exe
                                         } else {
                                             false
                                         }
+                                    } else if in_static_hostlist || in_dynamic_poison {
+                                        true
+                                    } else if !is_protected && !process_tracker.is_empty() {
+                                        is_custom_exe = process_tracker.is_custom_exe_port(src_port);
+                                        is_custom_exe
                                     } else {
-                                        in_static_hostlist || in_dynamic_poison || (is_custom_exe && !is_protected)
+                                        false
                                     };
 
                                     if should_desync {
@@ -469,7 +486,10 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                                         is_tls = true;
                                         tls_info_holder = Some(tls);
                                     }
-                                } else if is_custom_exe {
+                                } else if !process_tracker.is_empty()
+                                    && process_tracker.is_custom_exe_port(src_port)
+                                {
+                                    is_custom_exe = true;
                                     matched_domain = Some("custom_exe_app".to_string());
                                     is_tls = true;
                                 }
@@ -484,20 +504,29 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                                             false
                                         } else if in_dynamic_poison {
                                             true
-                                        } else if is_custom_exe && !is_protected {
-                                            true
+                                        } else if !is_protected && !process_tracker.is_empty() {
+                                            is_custom_exe = process_tracker.is_custom_exe_port(src_port);
+                                            is_custom_exe
                                         } else {
                                             false
                                         }
+                                    } else if in_static_hostlist || in_dynamic_poison {
+                                        true
+                                    } else if !is_protected && !process_tracker.is_empty() {
+                                        is_custom_exe = process_tracker.is_custom_exe_port(src_port);
+                                        is_custom_exe
                                     } else {
-                                        in_static_hostlist || in_dynamic_poison || (is_custom_exe && !is_protected)
+                                        false
                                     };
 
                                     if should_desync {
                                         matched_domain = Some(http.host.to_string());
                                         http_info_holder = Some(http);
                                     }
-                                } else if is_custom_exe {
+                                } else if !process_tracker.is_empty()
+                                    && process_tracker.is_custom_exe_port(src_port)
+                                {
+                                    is_custom_exe = true;
                                     matched_domain = Some("custom_exe_app".to_string());
                                 }
                             }

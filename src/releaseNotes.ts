@@ -4,6 +4,20 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.8.2": {
+    tr: [
+      "Sıfır Paket Sıra Bozulması (Katı FIFO TX) & Bellek Sayfa Hatası Koruması: Giden Wintun paketlerinin boyuta göre yeniden sıralanarak aynı ENet oyun akışı ve IPv4 parçalarını bozması (TickIndexRollback / PacketLoss) tamamen kaldırıldı; arka planda bellek temizliği artık yalnızca msedgewebview2.exe alt süreçlerini kırpar ve slipstream.exe'nin 4MB Wintun halkalarını RAM'de tutar.",
+      "Çekirdek Gerçek Zamanlı Öncelik (KernelPrio 26) & Kilitsiz Hızlı Yol: WireGuard send_to() çağrıları slot.tunn kilidi dışında çalışır; TX/RX/Pacer iş parçacıkları MMCSS Games + AVRT_PRIORITY_CRITICAL (KernelPrio 26) ile korunur, InboundBurstAbsorber sıfır kuyrukta kilitsiz atomik hızlı yola geçti ve NatTable yarı kapasite altında BTreeMap yükünü atlar.",
+      "TCP ACK Yükleme Fırtınası Kaldırıldı & Canlı pacer.sys QoS: Oyun modunda arka plan indirmeleri sırasında 20-29 Mbps ACK yükleme fırtınası yaratan global TcpAckFrequency=1 kaldırılıp temizlendi; SmartLag kendi süreci için ActiveStore NetQosPolicy (DSCP CS4) + Tcpip\\QoS Do not use NLA=1 ile anında çalışır.",
+      "Anti-Cheat Güvenli Süreç İzleyici & Gelişmiş Kara Kutu v3.1: ProcessTracker OpenProcess yerine salt-okunur NtQuerySystemInformation(5) kullanır; ETW artık Win11 IPv4 TCP indirmelerini ve IPv6 trafiğini 4x sahte sıçrama olmadan ölçer, sıcak yedek 90sn canlı tutma ve otomatik yenileme ile asla düşmez, manuel Ctrl+F9 kayıtları tam 30sn (300 dilim) saklar."
+    ],
+    en: [
+      "Zero Intra-Flow Packet Reordering (Strict FIFO TX) & Resident Buffer Protection: Removed size-based outbound packet reordering that disrupted ENet unreliable-sequenced flows and IPv4 fragment chains, and stopped working-set trimming from evicting slipstream.exe's Wintun rings, ChaCha20 keys, and NatTable (now trims child msedgewebview2.exe only).",
+      "KernelPrio 26 Realtime Data Plane & Lock-Free Hot Path: Dropped slot.tunn mutex before UDP send_to() syscalls, elevated TX/RX/Pacer threads to MMCSS Games + AVRT_PRIORITY_CRITICAL (KernelPrio 26), added lock-free atomic fast-path in InboundBurstAbsorber, and bypassed BTreeMap LRU churn in NatTable below 50% capacity.",
+      "Eliminated Global TCP ACK Upload Storms & Live ActiveStore QoS: Removed global TcpAckFrequency=1 from Gaming Mode (cleaning existing overrides) to stop 20-29 Mbps TCP ACK upload storms during downloads, and activated immediate pacer.sys DSCP CS4 via ActiveStore New-NetQosPolicy + Tcpip\\QoS Do not use NLA=1.",
+      "Anti-Cheat Safe Process Tracker & Hardened Blackbox v3.1: Replaced OpenProcess in ProcessTracker with read-only NtQuerySystemInformation(5) and lock-free bitset lookups; fixed Win11 IPv4 TCP RX & IPv6 ETW attribution with double-buffered sliding windows, added 90s warm-standby keepalive + async replenishment, and preserved full 30s (300 buckets) on manual Ctrl+F9 captures."
+    ]
+  },
   "0.8.1": {
     tr: [
       "TR-VPS Özel Sahte Failover Düzeltmesi: Ping yanıtını engelleyen oyun sunucularında (ör. Roblox) Kara Kutu'nun yanlışlıkla TR-VPS Özel omurgasını düşürüp Cloudflare IST'ye atması kökten giderildi; artık her failover öncesi 1.1.1.1 üzerinden gerçek omurga canlılığı doğrulanır.",

@@ -205,7 +205,7 @@ impl WintunSession {
     /// Opens an existing `SlipstreamSmartRoute` adapter or creates a new one, starts a 4 MiB ring
     /// session, and configures IPv4 (`tun_ip/24`, `NlMtuBytes 1280`, `Dhcp Disabled`,
     /// `DadTransmits 0`, `WeakHostReceive/Send Enabled`, `SkipAsSource $false`,
-    /// `InterfaceMetric 5`) plus `WeakHostReceive Enabled` on `physical_if_index`.
+    /// `InterfaceMetric 500`) plus `WeakHostReceive Enabled` on `physical_if_index`.
     ///
     /// Called ONCE when enabling SmartLag; NEVER invoked on rescan.
     pub fn open_or_create(
@@ -371,17 +371,19 @@ impl WintunSession {
     }
 }
 
-/// One-shot IPv4 + MTU 1280 + High-Metric (`500`) + `SkipAsSource $true` configuration.
+/// One-shot IPv4 + MTU 1280 + High-Metric (`500`) configuration with post-write verification.
 ///
 /// CRITICAL NETWORK SAFETY:
-/// - `InterfaceMetric 500` (higher than Ethernet `25` / Wi-Fi `35`) + `SkipAsSource $true` +
-///   NO `WeakHostSend`: guarantees Windows, Unity `HttpClient`, DNS, and Epic Online Services
-///   (EOS Voice WebRTC/ICE) NEVER pick `SlipstreamSmartRoute` as default/primary interface or
-///   source IP (eliminating `E-0101` CDN timeouts and `EOS Can't join voice room. NoConnection`).
+/// - `InterfaceMetric 500` (higher than Ethernet `25` / Wi-Fi `35`): guarantees Windows, Unity
+///   `HttpClient`, DNS, and Epic Online Services (EOS Voice WebRTC/ICE) NEVER pick
+///   `SlipstreamSmartRoute` as default/primary interface (eliminating `E-0101` CDN timeouts and
+///   `EOS Can't join voice room. NoConnection`).
 /// - Explicit `/24` routes installed by `routes.rs` still strictly win by longest-prefix match
-///   (`/24` > `/0`), and `tunnel.rs` SNATs all outbound traffic arriving on Wintun to `tun_ip`.
-/// - Idempotent check avoids redundant `Remove-NetIPAddress`/`New-NetIPAddress` network flaps
-///   when the adapter already carries the desired IPv4 address, MTU, and metric.
+///   (`/24` > `/0`), while `WeakHostReceive/Send Enabled` + `SkipAsSource $false` allow existing
+///   sockets & routed `/24` traffic to traverse Wintun cleanly (`tunnel.rs` SNATs outbound packets
+///   to `tun_ip`).
+/// - Verifies actual resulting IPv4, `NlMtuBytes == 1280`, and `InterfaceMetric == 500` before
+///   reporting success so the `netsh` fallback genuinely runs if NetTCPIP cmdlets fail.
 fn configure_wintun_interface(tun_if_index: u32, tun_ip: Ipv4Addr, physical_if_index: u32) {
     let tun_ip_str = tun_ip.to_string();
     let phys_cmd = if physical_if_index != 0 {
@@ -393,20 +395,21 @@ fn configure_wintun_interface(tun_if_index: u32, tun_ip: Ipv4Addr, physical_if_i
     };
 
     // CRITICAL: NlMtuBytes MUST be 1280 (never 1380) to match Cloudflare WARP / TR-VPS WG inner MTU.
-    // InterfaceMetric 500 (higher than Ethernet 25 / Wi-Fi 35) ensures Windows, Unity HttpClient,
-    // DNS, and EOS Voice WebRTC/ICE NEVER prefer Wintun over the physical NIC, while explicit /24
-    // game routes still strictly win via longest-prefix match and WeakHostSend/SkipAsSource=$false
-    // allows existing sockets & routed /24 traffic to traverse Wintun cleanly.
     let ps_script = format!(
         "Set-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -Dhcp Disabled -NlMtuBytes 1280 -DadTransmits 0 -WeakHostReceive Enabled -WeakHostSend Enabled -AutomaticMetric Disabled -InterfaceMetric 500 -ErrorAction SilentlyContinue; \
          {phys_cmd}\
-         $existing = Get-NetIPAddress -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -ErrorAction SilentlyContinue; \
+         $existing = @(Get-NetIPAddress -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -ErrorAction SilentlyContinue); \
          $match = $existing | Where-Object {{ $_.IPAddress -eq '{tun_ip_str}' -and $_.PrefixLength -eq 24 }}; \
          if (-not $match -or ($existing.Count -ne 1)) {{ \
            Remove-NetIPAddress -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -Confirm:$false -ErrorAction SilentlyContinue; \
            New-NetIPAddress -InterfaceIndex {tun_if_index} -IPAddress '{tun_ip_str}' -PrefixLength 24 -SkipAsSource $false -ErrorAction SilentlyContinue | Out-Null; \
          }}; \
-         Set-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -NlMtuBytes 1280 -AutomaticMetric Disabled -InterfaceMetric 500 -ErrorAction SilentlyContinue"
+         Set-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -NlMtuBytes 1280 -AutomaticMetric Disabled -InterfaceMetric 500 -ErrorAction SilentlyContinue; \
+         $ipOk = @(Get-NetIPAddress -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {{ $_.IPAddress -eq '{tun_ip_str}' -and $_.PrefixLength -eq 24 }}).Count -ge 1; \
+         $ifCfg = Get-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -ErrorAction SilentlyContinue; \
+         $mtuOk = ($null -ne $ifCfg) -and ($ifCfg.NlMtu -eq 1280); \
+         $metricOk = ($null -ne $ifCfg) -and ($ifCfg.InterfaceMetric -eq 500); \
+         if (-not ($ipOk -and $mtuOk -and $metricOk)) {{ exit 1 }}"
     );
 
     let ps_ok = Command::new("powershell")
@@ -417,7 +420,11 @@ fn configure_wintun_interface(tun_if_index: u32, tun_ip: Ipv4Addr, physical_if_i
         .unwrap_or(false);
 
     if !ps_ok {
-        // Fallback for systems where NetTCPIP PowerShell cmdlets are restricted
+        crate::diag::warn(
+            "smartlag",
+            &format!("Wintun PowerShell doğrulaması başarısız (if={tun_if_index}); netsh yedeği uygulanıyor"),
+        );
+        // Fallback for systems where NetTCPIP PowerShell cmdlets are restricted or failed verification
         let _ = Command::new("netsh")
             .args([
                 "interface",
@@ -439,6 +446,8 @@ fn configure_wintun_interface(tun_if_index: u32, tun_ip: Ipv4Addr, physical_if_i
                 "interface",
                 &tun_if_index.to_string(),
                 "metric=500",
+                "weakhostreceive=enabled",
+                "weakhostsend=enabled",
                 "store=active",
             ])
             .creation_flags(CREATE_NO_WINDOW)
@@ -455,6 +464,20 @@ fn configure_wintun_interface(tun_if_index: u32, tun_ip: Ipv4Addr, physical_if_i
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output_t();
+        if physical_if_index != 0 {
+            let _ = Command::new("netsh")
+                .args([
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "interface",
+                    &physical_if_index.to_string(),
+                    "weakhostreceive=enabled",
+                    "store=active",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output_t();
+        }
     }
 }
 
