@@ -176,7 +176,7 @@ impl Default for SmartLagStatus {
             bg_shaper_cap_mbps: 8.0,
             bg_shaper_blocked_bursts: 0,
             bg_shaper_dl_active: false,
-            bg_shaper_dl_cap_mbps: 25.0,
+            bg_shaper_dl_cap_mbps: 22.0,
             bg_shaper_dl_blocked_bursts: 0,
             storm_shield_active: false,
             auto_heal_count: 0,
@@ -1309,9 +1309,10 @@ fn ensure_interrupt_moderation_guarded(
     physical_if_index: u32,
     reason_tag: &str,
 ) -> Option<(Ipv4Addr, u32)> {
-    match tweaks::ensure_interrupt_moderation_enabled(physical_if_index) {
+    let hw_healed = tweaks::ensure_nic_eee_disabled(physical_if_index);
+    let im_healed = match tweaks::ensure_interrupt_moderation_enabled(physical_if_index) {
         tweaks::InterruptModerationAction::AlreadyEnabled
-        | tweaks::InterruptModerationAction::Unsupported => None,
+        | tweaks::InterruptModerationAction::Unsupported => false,
         tweaks::InterruptModerationAction::EnabledNow => {
             INTERRUPT_MOD_AUTO_FIXED.store(true, Ordering::Relaxed);
             crate::diag::info(
@@ -1320,16 +1321,7 @@ fn ensure_interrupt_moderation_guarded(
                     "Ağ kartı Interrupt Moderation kapalı algılandı ({reason_tag}); ROB RUN geri atma koruması için otomatik Etkin (Enabled) yapıldı"
                 ),
             );
-            // Wait up to 8s for NIC link & IPv4 gateway recovery after driver rebind
-            let deadline = std::time::Instant::now() + Duration::from_secs(8);
-            while std::time::Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(350));
-                if let Ok((ip, idx)) = probe::detect_physical_egress() {
-                    thread::sleep(Duration::from_millis(600));
-                    return Some((ip, idx));
-                }
-            }
-            None
+            true
         }
         tweaks::InterruptModerationAction::Failed => {
             crate::diag::warn(
@@ -1338,9 +1330,21 @@ fn ensure_interrupt_moderation_guarded(
                     "Ağ kartı Interrupt Moderation kapalı algılandı ({reason_tag}) ancak otomatik etkinleştirilemedi"
                 ),
             );
-            None
+            false
+        }
+    };
+    if hw_healed || im_healed {
+        // Wait up to 8s for NIC link & IPv4 gateway recovery after driver rebind
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(350));
+            if let Ok((ip, idx)) = probe::detect_physical_egress() {
+                thread::sleep(Duration::from_millis(600));
+                return Some((ip, idx));
+            }
         }
     }
+    None
 }
 
 static INTERRUPT_MOD_AUTO_FIXED: AtomicBool = AtomicBool::new(false);
@@ -1374,9 +1378,9 @@ fn enter_robrun_standby_locked(data_dir: &Path, engine_dir: &Path) -> SmartLagSt
         .spawn(move || {
             let mut standby_ticks: u32 = 0;
             while !STANDBY_STOP.load(Ordering::Acquire) {
-                // Immediate check on standby start (tick 0) + every 60s (30 × 2s):
-                // if Interrupt Moderation was disabled externally, heal it BEFORE ROB RUN launches!
-                if standby_ticks.is_multiple_of(30) && !gamewatch::is_robrun_process_running() {
+                // Immediate check on standby start (tick 0) + every 60s (20 × 3s):
+                // if Interrupt Moderation or FlowControl was misconfigured externally, heal BEFORE ROB RUN launches!
+                if standby_ticks.is_multiple_of(20) && !gamewatch::is_robrun_process_running() {
                     if let Ok((_, phys_idx)) = probe::detect_physical_egress() {
                         if ensure_interrupt_moderation_guarded(phys_idx, "bekleme-koruma").is_some()
                         {
@@ -1387,7 +1391,7 @@ fn enter_robrun_standby_locked(data_dir: &Path, engine_dir: &Path) -> SmartLagSt
                 }
                 standby_ticks = standby_ticks.wrapping_add(1);
 
-                for _ in 0..8 {
+                for _ in 0..12 {
                     if STANDBY_STOP.load(Ordering::Acquire) {
                         return;
                     }
@@ -2018,6 +2022,11 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
             if let Some(new_dl_cap) = action.new_dl_cap_kbps {
                 if let Some(ref shaper) = *rt.bg_shaper.lock().unwrap_or_else(|e| e.into_inner()) {
                     shaper.set_dl_cap_kbps(new_dl_cap);
+                }
+            }
+            if let Some(engage_dl) = action.dl_shield_should_engage {
+                if let Some(ref shaper) = *rt.bg_shaper.lock().unwrap_or_else(|e| e.into_inner()) {
+                    shaper.set_dl_shield_engaged(engage_dl);
                 }
             }
             if action.reassert_kernel_priority {

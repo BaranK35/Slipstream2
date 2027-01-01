@@ -9,10 +9,11 @@
 use crate::diag::CmdTimeout;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::Path,
     process::Command,
+    sync::{Mutex, OnceLock},
 };
 
 #[cfg(target_os = "windows")]
@@ -142,13 +143,11 @@ pub fn apply_once_with_nic(data_dir: &Path, physical_if_index: u32) {
     apply_robrun_ifeo_cpu_priority();
 
     // Layer 9: Eliminate 40ms Windows Delayed-ACK stalls on ROB RUN TCP loot/inventory HTTPS calls
-    // with ZERO NIC adapter reset.
+    // with ZERO NIC adapter reset. (Hardware NIC EEE/FlowControl/TxBuf guard runs pre-match in
+    // standby / startup guarded flow so active gameplay is never bounced!)
     if let Some(ref guid) = nic_guid {
         apply_nic_tcp_low_latency(guid);
     }
-    // Layer 10: Guard against NIC Energy-Efficient Ethernet (EEE / Green Ethernet) LPI wake spikes
-    // (<0.3ms pure Win32 no-op if already Disabled or Unsupported).
-    ensure_nic_eee_disabled(physical_if_index);
 
     if current_uro == Some(true) {
         set_uro_state(false);
@@ -898,6 +897,23 @@ pub fn ensure_nic_eee_disabled(physical_if_index: u32) -> bool {
         None
     }
 
+    fn read_param_max(h_sub: isize, kw: &str) -> Option<u32> {
+        let path = format!("Ndi\\params\\{kw}");
+        let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut h_p: isize = 0;
+        if unsafe { RegOpenKeyExW(h_sub, path_w.as_ptr(), 0, KEY_READ, &mut h_p) } != 0 || h_p == 0 {
+            return None;
+        }
+        let val = read_val(h_p, "max").and_then(|s| s.trim().parse::<u32>().ok());
+        unsafe {
+            let _ = RegCloseKey(h_p);
+        }
+        val
+    }
+
+    static ATTEMPTED_NIC_HW_FIXES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let attempted = ATTEMPTED_NIC_HW_FIXES.get_or_init(|| Mutex::new(HashSet::new()));
+
     let Some(target_guid) = resolve_nic_guid(physical_if_index) else {
         return false;
     };
@@ -909,7 +925,10 @@ pub fn ensure_nic_eee_disabled(physical_if_index: u32) -> bool {
         return false;
     }
 
-    let mut enabled_keys: Vec<&'static str> = Vec::new();
+    let mut fix_cmds: Vec<String> = Vec::new();
+    let mut fixed_labels: Vec<String> = Vec::new();
+    let mut newly_attempted: Vec<String> = Vec::new();
+    let tried_guard = attempted.lock().unwrap_or_else(|e| e.into_inner());
     for idx in 0..64u32 {
         let sub = format!("{idx:04}");
         let sub_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
@@ -922,9 +941,70 @@ pub fn ensure_nic_eee_disabled(physical_if_index: u32) -> bool {
                 .unwrap_or(false);
             if matched {
                 for kw in ["*EEE", "EEE", "EnableGreenEthernet"] {
+                    let key = format!("{target_guid}:{kw}");
+                    if tried_guard.contains(&key) {
+                        continue;
+                    }
                     if let Some(val) = read_val(h_sub, kw) {
                         if parse_interrupt_moderation_str(&val) == Some(true) {
-                            enabled_keys.push(kw);
+                            fix_cmds.push(format!(
+                                "Set-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword '{kw}' -RegistryValue 0 -NoRestart -ErrorAction SilentlyContinue"
+                            ));
+                            fixed_labels.push(format!("{kw}=0"));
+                            newly_attempted.push(key);
+                        }
+                    }
+                }
+                // Realtek 2.5GbE / ROB RUN stability: IEEE 802.3x Flow Control (`*FlowControl = 3`
+                // Rx & Tx Enabled) prevents Realtek NIC TX/RX descriptor bursts from silently dropping
+                // micro-frames during high-PPS combat. Restore `3` if previously disabled (`0`)!
+                let fc_key = format!("{target_guid}:*FlowControl:restore3");
+                if !tried_guard.contains(&fc_key) {
+                    if let Some(fc) = read_val(h_sub, "*FlowControl") {
+                        if fc.trim() == "0" {
+                            // Verify driver enum supports `3` (Rx & Tx Enabled) before writing
+                            let enum_path = "Ndi\\params\\*FlowControl\\enum";
+                            let enum_w: Vec<u16> =
+                                enum_path.encode_utf16().chain(std::iter::once(0)).collect();
+                            let mut h_enum: isize = 0;
+                            let supports_3 = if unsafe {
+                                RegOpenKeyExW(h_sub, enum_w.as_ptr(), 0, KEY_READ, &mut h_enum)
+                            } == 0
+                                && h_enum != 0
+                            {
+                                let ok = read_val(h_enum, "3").is_some();
+                                unsafe {
+                                    let _ = RegCloseKey(h_enum);
+                                }
+                                ok
+                            } else {
+                                true
+                            };
+                            if supports_3 {
+                                fix_cmds.push(
+                                    "Set-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword '*FlowControl' -RegistryValue 3 -NoRestart -ErrorAction SilentlyContinue".into()
+                                );
+                                fixed_labels.push("*FlowControl=0->3".into());
+                                newly_attempted.push(fc_key);
+                            }
+                        }
+                    }
+                }
+                // Bump small TX ring (<1024, clamped to hardware driver max) to eliminate WSAENOBUFS (10055)!
+                let txb_key = format!("{target_guid}:*TransmitBuffers");
+                if !tried_guard.contains(&txb_key) {
+                    if let Some(txb) = read_val(h_sub, "*TransmitBuffers") {
+                        if let Ok(n) = txb.trim().parse::<u32>() {
+                            let target_tx = read_param_max(h_sub, "*TransmitBuffers")
+                                .map(|m| m.min(1024))
+                                .unwrap_or(1024);
+                            if n > 0 && n < target_tx {
+                                fix_cmds.push(format!(
+                                    "Set-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword '*TransmitBuffers' -RegistryValue {target_tx} -NoRestart -ErrorAction SilentlyContinue"
+                                ));
+                                fixed_labels.push(format!("*TransmitBuffers={n}->{target_tx}"));
+                                newly_attempted.push(txb_key);
+                            }
                         }
                     }
                 }
@@ -938,27 +1018,27 @@ pub fn ensure_nic_eee_disabled(physical_if_index: u32) -> bool {
             }
         }
     }
+    drop(tried_guard);
     unsafe {
         let _ = RegCloseKey(h_cls);
     }
 
-    if enabled_keys.is_empty() {
+    if fix_cmds.is_empty() {
         return false;
     }
 
+    {
+        let mut g = attempted.lock().unwrap_or_else(|e| e.into_inner());
+        for k in newly_attempted {
+            g.insert(k);
+        }
+    }
+
     let safe_guid = target_guid.replace('\'', "");
-    let cmds: Vec<String> = enabled_keys
-        .iter()
-        .map(|kw| {
-            format!(
-                "Set-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword '{kw}' -RegistryValue 0 -ErrorAction SilentlyContinue"
-            )
-        })
-        .collect();
     let script = format!(
         "$a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ $_.InterfaceGuid -ieq '{safe_guid}' }} | Select-Object -First 1; \
-         if ($a) {{ {} }}",
-        cmds.join("; ")
+         if ($a) {{ {}; Restart-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction SilentlyContinue }}",
+        fix_cmds.join("; ")
     );
     run_hidden(
         "powershell",
@@ -967,8 +1047,8 @@ pub fn ensure_nic_eee_disabled(physical_if_index: u32) -> bool {
     crate::diag::info(
         "smartlag",
         &format!(
-            "NIC Enerji Tasarrufu (EEE/Green Ethernet) kapatıldı: {:?}",
-            enabled_keys
+            "NIC Donanım Düşük-Gecikme Koruması uygulandı (EEE/FlowControl/TxBuf): {:?}",
+            fixed_labels
         ),
     );
     true
@@ -1072,20 +1152,21 @@ fn set_kernel_timer_resolution(enable: bool) {
 #[cfg(not(target_os = "windows"))]
 fn set_kernel_timer_resolution(_enable: bool) {}
 
-/// Elevates `GetCurrentProcess()` priority class to `HIGH_PRIORITY_CLASS` while SmartLag
-/// is active so OS scheduler hitches (e.g. 72ms spikes) NEVER preempt `smartlag-tx/rx/fec-tx`,
-/// restoring `NORMAL_PRIORITY_CLASS` cleanly on disable. Operates strictly on own process.
+/// Elevates `GetCurrentProcess()` priority class to `ABOVE_NORMAL_PRIORITY_CLASS` while SmartLag
+/// is active so auxiliary/UI threads NEVER preempt game threads (`NORMAL`/`ABOVE_NORMAL`), while
+/// the 4 real-time data-plane threads (`smartlag-tx/rx/fec-tx/pacer`) keep MMCSS `KernelPrio 26`.
+/// Restores `NORMAL_PRIORITY_CLASS` cleanly on disable. Operates strictly on own process.
 #[cfg(target_os = "windows")]
 fn set_own_process_priority_class(elevated: bool) {
     const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
-    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> isize;
         fn SetPriorityClass(hProcess: isize, dwPriorityClass: u32) -> i32;
     }
     let class = if elevated {
-        HIGH_PRIORITY_CLASS
+        ABOVE_NORMAL_PRIORITY_CLASS
     } else {
         NORMAL_PRIORITY_CLASS
     };
@@ -1097,8 +1178,8 @@ fn set_own_process_priority_class(elevated: bool) {
 #[cfg(not(target_os = "windows"))]
 fn set_own_process_priority_class(_elevated: bool) {}
 
-/// Re-asserts own-process `HIGH_PRIORITY_CLASS`, EcoQoS OFF, and 0.5ms kernel timer resolution
-/// whenever `AutoHealer v3` detects an OS scheduler hitch (`>= 18ms`) or verified battle rollback.
+/// Re-asserts own-process `ABOVE_NORMAL_PRIORITY_CLASS`, EcoQoS OFF, and 0.5ms kernel timer resolution
+/// whenever `AutoHealer` detects an OS scheduler hitch (`>= 18ms`) or verified battle rollback.
 pub fn reassert_realtime_kernel_priority() {
     disable_own_process_power_throttling();
     set_own_process_priority_class(true);

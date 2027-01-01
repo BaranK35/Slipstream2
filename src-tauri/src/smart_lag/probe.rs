@@ -295,7 +295,8 @@ fn fallback_physical_from_ip_table(wintun_if: Option<u32>) -> Option<(Ipv4Addr, 
 
 /// Creates a physical-NIC-bound UDP socket with:
 /// - `IP_UNICAST_IF` (31) pinned to `if_index` (prevents outer WireGuard packets looping into Wintun)
-/// - 8 MiB `SO_RCVBUF` / 8 MiB `SO_SNDBUF` (prevents `WSAENOBUFS 10055` during 500+ Mbps LAN bursts)
+/// - 4 MiB `SO_RCVBUF` / 2 MiB `SO_SNDBUF` (absorbs LAN bursts while preventing non-paged kernel
+///   pool `WSAENOBUFS 10055` pressure on custom Windows builds with 1 MB AFD defaults)
 /// - `SIO_UDP_CONNRESET` (`0x9800000C`) and `SIO_UDP_NETRESET` (`0x9800000F`) disabled so stray
 ///   ICMP Port/Net Unreachable replies NEVER terminate `recv_from`
 /// - Explicit `IP_TOS = 0` (`DSCP CS0`) so Turkish ISP BRAS policers never add CS4 re-marking jitter.
@@ -305,8 +306,8 @@ pub fn create_bound_physical_udp_socket(
 ) -> Result<UdpSocket, String> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|e| format!("UDP soket oluşturulamadı: {e}"))?;
-    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
 
     let raw = sock.as_raw_socket() as usize;
     let if_be = if_index.to_be_bytes();

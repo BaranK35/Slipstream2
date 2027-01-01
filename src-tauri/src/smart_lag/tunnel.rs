@@ -215,6 +215,8 @@ pub struct DataPlaneMicroTelemetry {
     pub max_tx_pkt_bytes: u16,
     pub max_rx_pkt_bytes: u16,
     pub peak_tx_iat_ms: u32,
+    pub peak_move_tx_iat_ms: u32,
+    pub move_tx_packets: u64,
     pub active_inner_mtu: u16,
 }
 
@@ -844,6 +846,9 @@ pub struct TunnelDataPlane {
     last_rx_elapsed_ms: Arc<AtomicU64>,
     prev_tx_us: Arc<AtomicU64>,
     peak_tx_iat_ms: Arc<AtomicU32>,
+    prev_move_tx_us: Arc<AtomicU64>,
+    peak_move_tx_iat_ms: Arc<AtomicU32>,
+    move_tx_packets: Arc<AtomicU64>,
     prev_rx_us: Arc<AtomicU64>,
     prev_rx_iat_us: Arc<AtomicU64>,
     rx_jitter_us_x16: Arc<AtomicU64>,
@@ -906,6 +911,9 @@ impl TunnelDataPlane {
         let last_rx_elapsed_ms = Arc::new(AtomicU64::new(0));
         let prev_tx_us = Arc::new(AtomicU64::new(0));
         let peak_tx_iat_ms = Arc::new(AtomicU32::new(0));
+        let prev_move_tx_us = Arc::new(AtomicU64::new(0));
+        let peak_move_tx_iat_ms = Arc::new(AtomicU32::new(0));
+        let move_tx_packets = Arc::new(AtomicU64::new(0));
         let prev_rx_us = Arc::new(AtomicU64::new(0));
         let prev_rx_iat_us = Arc::new(AtomicU64::new(0));
         let rx_jitter_us_x16 = Arc::new(AtomicU64::new(0));
@@ -965,6 +973,9 @@ impl TunnelDataPlane {
         let tx_last_el = Arc::clone(&last_tx_elapsed_ms);
         let tx_prev_us = Arc::clone(&prev_tx_us);
         let tx_peak_iat = Arc::clone(&peak_tx_iat_ms);
+        let tx_prev_move_us = Arc::clone(&prev_move_tx_us);
+        let tx_peak_move_iat = Arc::clone(&peak_move_tx_iat_ms);
+        let tx_move_pkts = Arc::clone(&move_tx_packets);
         let tx_primary_ip = Arc::clone(&primary_server_ip);
         let tx_max_bytes = Arc::clone(&max_tx_pkt_bytes);
         let tx_send_errs = Arc::clone(&tx_send_errors);
@@ -984,6 +995,8 @@ impl TunnelDataPlane {
             let mut fifo_indices = Vec::with_capacity(TX_BATCH_CAP);
             let mut enc_buf = vec![0u8; 4096];
             let mut last_recorded_prefix: ([u8; 3], u64) = ([0, 0, 0], 0);
+            let mut move_streak: u32 = 0;
+            let mut pending_move_gap_ms: u32 = 0;
 
             while !tx_stop.load(Ordering::Acquire) {
                 let mut count = 0usize;
@@ -1050,12 +1063,15 @@ impl TunnelDataPlane {
                         continue;
                     };
 
-                    // Record TX packet size & battle-filtered inter-arrival peak (Layer 10:
-                    // strictly filter to primary_server_ip so region_user never masks battle TX gaps!)
+                    // Record TX packet size & battle-filtered inter-arrival peak (Layer 10):
+                    // 1) Skip tiny <=44B IP packets (ENet 12-14B ACKs) so stray ACKs never mask TX gaps.
+                    // 2) Track >=90B active movement frames (ROB RUN 112B inputs, interleaved 25ms from
+                    //    33B heartbeats) separately with stride confirmation so real >=62ms movement
+                    //    rollbacks are caught without false positives from WASD release/pause!
                     tx_max_bytes.fetch_max(pkt.len().min(u16::MAX as usize) as u16, Ordering::Relaxed);
                     let pkt_dst_u32 = u32::from_be_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
                     let filter_ip = tx_primary_ip.load(Ordering::Relaxed);
-                    if filter_ip == 0 || pkt_dst_u32 == filter_ip {
+                    if (filter_ip == 0 || pkt_dst_u32 == filter_ip) && pkt.len() > 44 {
                         let tx_now_us = started_at.elapsed().as_micros() as u64;
                         let prev_u = tx_prev_us.swap(tx_now_us, Ordering::Relaxed);
                         if prev_u > 0 && tx_now_us > prev_u {
@@ -1065,6 +1081,36 @@ impl TunnelDataPlane {
                                     (iat_us / 1_000).min(u32::MAX as u64) as u32,
                                     Ordering::Relaxed,
                                 );
+                            }
+                        }
+                        if pkt.len() >= 90 {
+                            tx_move_pkts.fetch_add(1, Ordering::Relaxed);
+                            let prev_m = tx_prev_move_us.swap(tx_now_us, Ordering::Relaxed);
+                            if prev_m > 0 && tx_now_us > prev_m {
+                                let m_iat_us = tx_now_us - prev_m;
+                                if m_iat_us < 5_000_000 {
+                                    let m_iat_ms =
+                                        (m_iat_us / 1_000).min(u32::MAX as u64) as u32;
+                                    if m_iat_ms <= 61 {
+                                        if pending_move_gap_ms > 0 {
+                                            tx_peak_move_iat
+                                                .fetch_max(pending_move_gap_ms, Ordering::Relaxed);
+                                            pending_move_gap_ms = 0;
+                                        }
+                                        move_streak = move_streak.saturating_add(1);
+                                    } else if move_streak >= 4 && (62..=140).contains(&m_iat_ms) {
+                                        pending_move_gap_ms = m_iat_ms;
+                                    } else {
+                                        pending_move_gap_ms = 0;
+                                        move_streak = 1;
+                                    }
+                                } else {
+                                    pending_move_gap_ms = 0;
+                                    move_streak = 1;
+                                }
+                            } else {
+                                pending_move_gap_ms = 0;
+                                move_streak = 1;
                             }
                         }
                     }
@@ -1345,6 +1391,9 @@ impl TunnelDataPlane {
             last_rx_elapsed_ms,
             prev_tx_us,
             peak_tx_iat_ms,
+            prev_move_tx_us,
+            peak_move_tx_iat_ms,
+            move_tx_packets,
             prev_rx_us,
             prev_rx_iat_us,
             rx_jitter_us_x16,
@@ -1533,8 +1582,10 @@ impl TunnelDataPlane {
                             rx_gb.fetch_add(rx_pkt.len() as u64, Ordering::Relaxed);
                             rx_last_el.store(rx_now_ms, Ordering::Relaxed);
 
+                            // Skip tiny <=60B IP packets (ENet 12-14B ACKs) from snapshot RX IAT/jitter
+                            // so interleaved ACKs never manufacture fake 14-21ms jitter (true jitter 0-3ms).
                             let filter_ip = rx_primary_ip.load(Ordering::Relaxed);
-                            if filter_ip == 0 || pkt_src_u32 == filter_ip {
+                            if (filter_ip == 0 || pkt_src_u32 == filter_ip) && rx_pkt.len() > 60 {
                                 let rx_now_us = started_at.elapsed().as_micros() as u64;
                                 let prev_u = rx_prev_us.swap(rx_now_us, Ordering::Relaxed);
                                 if prev_u > 0 && rx_now_us > prev_u {
@@ -1994,6 +2045,8 @@ impl TunnelDataPlane {
         let prev = self.primary_server_ip.swap(raw, Ordering::Relaxed);
         if prev != raw {
             self.prev_tx_us.store(0, Ordering::Relaxed);
+            self.prev_move_tx_us.store(0, Ordering::Relaxed);
+            self.peak_move_tx_iat_ms.store(0, Ordering::Relaxed);
             self.prev_rx_us.store(0, Ordering::Relaxed);
             self.prev_rx_iat_us.store(0, Ordering::Relaxed);
             self.rx_jitter_us_x16.store(0, Ordering::Relaxed);
@@ -2035,6 +2088,8 @@ impl TunnelDataPlane {
             max_tx_pkt_bytes: self.max_tx_pkt_bytes.load(Ordering::Relaxed),
             max_rx_pkt_bytes: self.max_rx_pkt_bytes.load(Ordering::Relaxed),
             peak_tx_iat_ms: self.peak_tx_iat_ms.swap(0, Ordering::Relaxed),
+            peak_move_tx_iat_ms: self.peak_move_tx_iat_ms.swap(0, Ordering::Relaxed),
+            move_tx_packets: self.move_tx_packets.load(Ordering::Relaxed),
             active_inner_mtu: self.active_inner_mtu(),
         }
     }

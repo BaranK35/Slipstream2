@@ -32,14 +32,16 @@ use std::{
 };
 
 const AUTOTUNE_FILE: &str = "smart_lag_autotune.json";
-const CURRENT_SCHEMA_VERSION: u8 = 4;
+const CURRENT_SCHEMA_VERSION: u8 = 6;
 const H1_MIN_CAP_KBPS: u32 = 3_000;
-const H5_MIN_DL_CAP_KBPS: u32 = 6_000;
+const H5_MIN_DL_CAP_KBPS: u32 = 12_000;
 const CAP_TIGHTEN_COOLDOWN: Duration = Duration::from_secs(15);
-const DL_TIGHTEN_COOLDOWN: Duration = Duration::from_secs(12);
+const DL_TIGHTEN_COOLDOWN: Duration = Duration::from_secs(15);
 const TX_ERR_COOLDOWN: Duration = Duration::from_secs(10);
 const PRIORITY_REASSERT_COOLDOWN: Duration = Duration::from_secs(30);
 const STORM_HOLD_DURATION: Duration = Duration::from_secs(90);
+const STORM_MATCH_LOCK_DURATION: Duration = Duration::from_secs(300);
+const DL_DISENGAGE_QUIET_SECS: u32 = 45;
 const BASELINE_RESTORE_CLEAN_SECS: u32 = 180;
 const RELAX_ABOVE_DEFAULT_SECS: u32 = 900;
 const RELAX_MAX_KBPS: u32 = 14_000;
@@ -108,6 +110,9 @@ pub struct AutoHealTickInput {
 pub struct AutoHealAction {
     pub new_bg_cap_kbps: Option<u32>,
     pub new_dl_cap_kbps: Option<u32>,
+    /// `Some(true)` engages zero-CPU-idle CoDel download shield on >=22 Mbps flood;
+    /// `Some(false)` disengages cleanly after 45s quiet (<14 Mbps) for 0.00% CPU.
+    pub dl_shield_should_engage: Option<bool>,
     pub storm_mode_active: bool,
     pub storm_mode_changed: bool,
     pub reassert_kernel_priority: bool,
@@ -120,6 +125,8 @@ pub struct AutoHealer {
     profile: AutoTuneProfile,
     storm_until: Option<Instant>,
     storm_currently_enabled: bool,
+    recent_rollback_at: Option<Instant>,
+    dl_quiet_secs: u32,
     last_cap_adjust: Option<Instant>,
     last_dl_adjust: Option<Instant>,
     last_prio_reassert: Option<Instant>,
@@ -166,6 +173,8 @@ impl AutoHealer {
             profile,
             storm_until: None,
             storm_currently_enabled: false,
+            recent_rollback_at: None,
+            dl_quiet_secs: 0,
             last_cap_adjust: None,
             last_dl_adjust: None,
             last_prio_reassert: None,
@@ -229,8 +238,6 @@ impl AutoHealer {
     fn next_tighter_dl_cap(cur: u32) -> u32 {
         if cur > 16_000 {
             16_000
-        } else if cur > 10_000 {
-            10_000
         } else {
             H5_MIN_DL_CAP_KBPS
         }
@@ -303,10 +310,13 @@ impl AutoHealer {
         let mut reason_parts: Vec<String> = Vec::new();
 
         // Real verified active-match rollback signature (strictly gated on sustained_battle_flow!)
+        // - TX >= 62ms (isolated movement input / starvation; excludes idle 57-60ms standing ticks)
+        // - RX >= 75ms (snapshot gap vs 50ms 20Hz cadence; ACK-filtered)
+        // - RX jitter >= 15ms (true ACK-filtered wire jitter; healthy baseline is 0-3ms!)
         let verified_rollback = inp.sustained_battle_flow
-            && (inp.recent_max_tx_iat_ms >= 58
-                || inp.recent_max_rx_gap_ms >= 85
-                || inp.recent_max_rx_jitter_ms >= 30);
+            && (inp.recent_max_tx_iat_ms >= 62
+                || inp.recent_max_rx_gap_ms >= 75
+                || inp.recent_max_rx_jitter_ms >= 15);
 
         let culprit_tag = inp
             .culprit_process_name
@@ -315,8 +325,15 @@ impl AutoHealer {
             .map(|s| format!("{s} "))
             .unwrap_or_default();
 
-        // H3: Socket TX Error / WSAENOBUFS (10055) immediate dual-direction NIC ring relief
-        if tx_err_delta > 0 {
+        let cur_cap = self.profile.learned_bg_cap_kbps;
+        let bg_active_load = bg_paced_kbps >= (cur_cap * 30) / 100
+            || inp.recent_max_nic_tx_kbps >= (cur_cap * 50) / 100
+            || bg_drops_delta >= 3;
+
+        // H3: Socket TX Error / WSAENOBUFS (10055) dual-direction NIC ring relief
+        // Require >=2 errors OR >=1 error under active background load so 1 isolated transient
+        // socket hiccup never permanently throttles background upload cap.
+        if tx_err_delta >= 2 || (tx_err_delta >= 1 && bg_active_load) {
             self.clean_streak_secs = 0;
             let cooldown_ok = self
                 .last_cap_adjust
@@ -362,22 +379,49 @@ impl AutoHealer {
             }
         }
 
-        // H5: Real Background Download Flood Shield Auto-Tighten (stops 50–461 Mbps Chrome/Steam
-        //     downlink saturation & NIC RX DPC storms during gameplay!)
-        let dl_flood_active = inp.recent_max_nic_rx_kbps >= 18_000
-            || dl_policed_kbps >= 14_000
-            || dl_drops_delta >= 3;
+        // H5: On-Demand Zero-CPU CoDel Download Flood Guard:
+        //     - Normal browsing / Thorium / YouTube (<22 Mbps): stays DISENGAGED (0.00% CPU, 0 retrans!)
+        //     - Real flood (>=22 Mbps): engages CoDel shield dynamically & tightens 22 -> 16 -> 12 Mbps!
+        //     - Quiet (<14 Mbps for 45s): disengages automatically back to 0.00% CPU!
+        let real_dl_flood = inp.recent_max_nic_rx_kbps >= 22_000 || dl_policed_kbps >= 20_000;
+        if real_dl_flood {
+            self.dl_quiet_secs = 0;
+            if !inp.dl_shaper_active {
+                action.dl_shield_should_engage = Some(true);
+                changed_profile = true;
+                let peak_mbps = (inp.recent_max_nic_rx_kbps.max(dl_policed_kbps) as f32) / 1000.0;
+                reason_parts.push(format!(
+                    "{culprit_tag}indirme seli ({peak_mbps:.1} Mbps) algılandı → CoDel İndirme Kalkanı (↓{:.0}M) açıldı",
+                    self.profile.learned_dl_cap_kbps as f32 / 1000.0
+                ));
+            }
+        } else if inp.dl_shaper_active {
+            if inp.recent_max_nic_rx_kbps < 14_000 && dl_policed_kbps < 12_000 {
+                self.dl_quiet_secs = self
+                    .dl_quiet_secs
+                    .saturating_add(inp.elapsed_tick_secs.max(1));
+                if self.dl_quiet_secs >= DL_DISENGAGE_QUIET_SECS {
+                    self.dl_quiet_secs = 0;
+                    action.dl_shield_should_engage = Some(false);
+                }
+            } else {
+                self.dl_quiet_secs = 0;
+            }
+        }
+
         let dl_stress_present = verified_rollback
-            || (inp.sustained_battle_flow
-                && (inp.recent_max_tx_iat_ms >= 56 || inp.recent_max_rx_gap_ms >= 68))
-            || inp.isp_spike_ms >= 12
+            || inp.isp_spike_ms >= 15
             || inp.gw_losses > 0
             || inp.isp_losses > 0
             || fec_delta >= 1
             || unrecov_delta >= 1
             || inp.recent_max_nic_rx_kbps >= 45_000;
 
-        if inp.dl_shaper_active && dl_flood_active && dl_stress_present && action.new_dl_cap_kbps.is_none() {
+        if (inp.dl_shaper_active || action.dl_shield_should_engage == Some(true))
+            && real_dl_flood
+            && dl_stress_present
+            && action.new_dl_cap_kbps.is_none()
+        {
             self.clean_streak_secs = 0;
             let cooldown_ok = self
                 .last_dl_adjust
@@ -401,9 +445,6 @@ impl AutoHealer {
 
         // H1: SQM-Style ISP Upload Bufferbloat Auto-Tighten (floor 3 Mbps)
         let cur_cap = self.profile.learned_bg_cap_kbps;
-        let bg_active_load = bg_paced_kbps >= (cur_cap * 30) / 100
-            || inp.recent_max_nic_tx_kbps >= (cur_cap * 50) / 100
-            || bg_drops_delta >= 3;
         let line_stress = inp.gw_losses > 0
             || inp.isp_losses > 0
             || inp.isp_spike_ms >= 15
@@ -449,14 +490,27 @@ impl AutoHealer {
 
         if wire_loss_trigger || rollback_storm_trigger {
             self.clean_streak_secs = 0;
-            self.storm_until = Some(now + STORM_HOLD_DURATION);
+            // Progressive Match-Lock Escalation: if a 2nd rollback happens within 5 min, hold
+            // 3x FEC Storm-Shield for full 5 min (300s) instead of flapping off at 90s!
+            let repeat_within_match = self
+                .recent_rollback_at
+                .map(|prev| now.saturating_duration_since(prev) <= STORM_MATCH_LOCK_DURATION)
+                .unwrap_or(false);
+            let hold = if repeat_within_match {
+                STORM_MATCH_LOCK_DURATION
+            } else {
+                STORM_HOLD_DURATION
+            };
+            self.recent_rollback_at = Some(now);
+            self.storm_until = Some(now + hold);
             action.storm_mode_active = true;
             if !was_storm {
                 self.profile.storm_activations = self.profile.storm_activations.saturating_add(1);
                 changed_profile = true;
                 if rollback_storm_trigger && !wire_loss_trigger {
+                    let dur_lbl = if repeat_within_match { "5 dk maç kilidi" } else { "90 sn" };
                     reason_parts.push(format!(
-                        "Gerçek takılma (TX {}ms / RX {}ms) algılandı → 3x FEC (0/+3/+8ms) + gerçek zamanlı koruma açıldı",
+                        "Gerçek takılma (TX {}ms / RX {}ms) → 3x FEC ({dur_lbl}) + gerçek zamanlı koruma",
                         inp.recent_max_tx_iat_ms, inp.recent_max_rx_gap_ms
                     ));
                 } else {
@@ -651,15 +705,16 @@ mod tests {
             t0,
         );
 
-        // Real Chrome 62.5 Mbps download burst causing TX=59ms rollback in active match
+        // Real Chrome 62.5 Mbps download burst causing TX=64ms rollback in active match
+        // (dl_shaper starts disengaged -> H5 MUST dynamically engage it + tighten 22 -> 16 Mbps!)
         let act = ah.tick_at(
             AutoHealTickInput {
                 elapsed_tick_secs: 3,
                 fec_enabled: true,
                 bg_shaper_active: true,
-                dl_shaper_active: true,
+                dl_shaper_active: false,
                 sustained_battle_flow: true,
-                recent_max_tx_iat_ms: 59,
+                recent_max_tx_iat_ms: 64,
                 recent_max_rx_gap_ms: 58,
                 recent_max_nic_rx_kbps: 62_500,
                 culprit_process_name: Some("chrome.exe".into()),
@@ -667,10 +722,25 @@ mod tests {
             },
             t0 + Duration::from_secs(3),
         );
+        assert_eq!(act.dl_shield_should_engage, Some(true));
         assert_eq!(act.new_dl_cap_kbps, Some(16_000));
         assert!(act.storm_mode_active);
         assert!(act.reassert_kernel_priority);
         assert!(act.reason_tr.as_deref().unwrap_or("").contains("chrome.exe"));
+
+        // After 50s quiet (<14 Mbps) -> On-demand download shield disengages back to 0.00% CPU!
+        let dis = ah.tick_at(
+            AutoHealTickInput {
+                elapsed_tick_secs: 50,
+                fec_enabled: true,
+                bg_shaper_active: true,
+                dl_shaper_active: true,
+                recent_max_nic_rx_kbps: 4_000,
+                ..Default::default()
+            },
+            t0 + Duration::from_secs(55),
+        );
+        assert_eq!(dis.dl_shield_should_engage, Some(false));
 
         // After 95s clean -> storm turns off
         let off = ah.tick_at(
@@ -685,7 +755,7 @@ mod tests {
         );
         assert!(!off.storm_mode_active);
 
-        // After 180s clean -> download cap recovers 16_000 -> 21_000 -> 25_000
+        // After 180s clean -> download cap recovers 16_000 -> 21_000
         let rec1 = ah.tick_at(
             AutoHealTickInput {
                 elapsed_tick_secs: 180,
@@ -749,6 +819,50 @@ mod tests {
         assert!(hitch.healed_now);
         assert!(hitch.reassert_kernel_priority);
         assert!(hitch.reason_tr.as_deref().unwrap_or("").contains("72ms"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_h3_ignores_single_idle_transient_tx_err_but_heals_repeated_or_loaded() {
+        let dir = temp_dir("h3_guard");
+        let t0 = Instant::now();
+        let mut ah = AutoHealer::load_or_default(&dir);
+
+        let _ = ah.tick_at(
+            AutoHealTickInput {
+                elapsed_tick_secs: 3,
+                fec_enabled: true,
+                bg_shaper_active: true,
+                ..Default::default()
+            },
+            t0,
+        );
+
+        // 1 isolated transient error with zero background load MUST NOT slash upload cap
+        let idle_err = ah.tick_at(
+            AutoHealTickInput {
+                elapsed_tick_secs: 3,
+                fec_enabled: true,
+                bg_shaper_active: true,
+                tx_send_errors_total: 1,
+                ..Default::default()
+            },
+            t0 + Duration::from_secs(3),
+        );
+        assert_eq!(idle_err.new_bg_cap_kbps, None);
+
+        // >=2 errors (delta=2) MUST slash upload cap to protect socket ring
+        let burst_err = ah.tick_at(
+            AutoHealTickInput {
+                elapsed_tick_secs: 3,
+                fec_enabled: true,
+                bg_shaper_active: true,
+                tx_send_errors_total: 3,
+                ..Default::default()
+            },
+            t0 + Duration::from_secs(6),
+        );
+        assert!(burst_err.new_bg_cap_kbps.is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 }

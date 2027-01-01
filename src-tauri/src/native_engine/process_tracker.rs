@@ -67,6 +67,11 @@ pub fn set_combat_quiesce(active: bool) {
     COMBAT_QUIESCE.store(active, Ordering::Relaxed);
 }
 
+#[inline]
+pub fn is_combat_quiesced() -> bool {
+    COMBAT_QUIESCE.load(Ordering::Relaxed)
+}
+
 #[link(name = "iphlpapi")]
 extern "system" {
     fn GetExtendedTcpTable(

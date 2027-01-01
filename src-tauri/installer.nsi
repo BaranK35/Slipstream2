@@ -34,8 +34,8 @@ ${StrLoc}
 
 !define MANUFACTURER "Slipstream Network Labs"
 !define PRODUCTNAME "Slipstream"
-!define VERSION "0.6.0"
-!define VERSIONWITHBUILD "0.6.0.0"
+!define VERSION "0.8.2"
+!define VERSIONWITHBUILD "0.8.2.0"
 !define HOMEPAGE "https://github.com/BaranK35/Slipstream2"
 !define INSTALLMODE "currentUser"
 !define LICENSE "C:\Users\Administrator\Downloads\slipstream\slipstream\src-tauri\target\release\nsis\x64\license_file"

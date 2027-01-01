@@ -271,7 +271,7 @@ const DEFAULT_SMART_LAG_STATUS: SmartLagStatus = {
   bg_shaper_cap_mbps: 8,
   bg_shaper_blocked_bursts: 0,
   bg_shaper_dl_active: false,
-  bg_shaper_dl_cap_mbps: 25,
+  bg_shaper_dl_cap_mbps: 22,
   bg_shaper_dl_blocked_bursts: 0,
   storm_shield_active: false,
   auto_heal_count: 0,
@@ -314,7 +314,7 @@ function normalizeSmartLagStatus(raw: Partial<SmartLagStatus> | null | undefined
     bg_shaper_dl_cap_mbps:
       typeof raw.bg_shaper_dl_cap_mbps === "number" && raw.bg_shaper_dl_cap_mbps > 0
         ? raw.bg_shaper_dl_cap_mbps
-        : 25,
+        : 22,
     bg_shaper_dl_blocked_bursts:
       typeof raw.bg_shaper_dl_blocked_bursts === "number" ? raw.bg_shaper_dl_blocked_bursts : 0,
     storm_shield_active: Boolean(raw.storm_shield_active),
@@ -3528,16 +3528,28 @@ export default function App() {
                               className="shield-chip shaper"
                               title={
                                 lang === "tr"
-                                  ? `Çekirdek Çift Yönlü SQM Kalkanı (↓${smartLag.bg_shaper_dl_cap_mbps}M / ↑${smartLag.bg_shaper_cap_mbps}M): Oyun ve sesli sohbete dokunmadan arka plan indirme (Chrome/Steam) ve yükleme patlamalarının İSS/NIC sıçraması yaratmasını otonom olarak engeller.${
-                                      smartLag.bg_shaper_blocked_bursts + smartLag.bg_shaper_dl_blocked_bursts > 0
-                                        ? ` Engellenen patlama: ↑${smartLag.bg_shaper_blocked_bursts} / ↓${smartLag.bg_shaper_dl_blocked_bursts} pkt.`
-                                        : ""
-                                    }`
-                                  : `Kernel Bidirectional SQM Shield (↓${smartLag.bg_shaper_dl_cap_mbps}M / ↑${smartLag.bg_shaper_cap_mbps}M): Autonomously curbs background download & upload floods while bypassing games & voice at 0.0µs.${
-                                      smartLag.bg_shaper_blocked_bursts + smartLag.bg_shaper_dl_blocked_bursts > 0
-                                        ? ` Curbed bursts: ↑${smartLag.bg_shaper_blocked_bursts} / ↓${smartLag.bg_shaper_dl_blocked_bursts} pkts.`
-                                        : ""
-                                    }`
+                                  ? smartLag.bg_shaper_dl_active
+                                    ? `Çekirdek Çift Yönlü CoDel SQM Kalkanı (↓${smartLag.bg_shaper_dl_cap_mbps}M / ↑${smartLag.bg_shaper_cap_mbps}M): Yoğun arka plan indirme/yükleme patlamaları otonom olarak sınırlandırılıyor; oyun ve sesli sohbet 0.0µs muaf.${
+                                        smartLag.bg_shaper_blocked_bursts + smartLag.bg_shaper_dl_blocked_bursts > 0
+                                          ? ` Engellenen patlama: ↑${smartLag.bg_shaper_blocked_bursts} / ↓${smartLag.bg_shaper_dl_blocked_bursts} pkt.`
+                                          : ""
+                                      }`
+                                    : `Akıllı Çekirdek SQM Kalkanı (↑${smartLag.bg_shaper_cap_mbps}M aktif · ↓${smartLag.bg_shaper_dl_cap_mbps}M sıfır-CPU bekleme): Normal video/tarayıcı trafiğinde 0% CPU harcar; 22+ Mbps arka plan indirme fırtınası algılandığında CoDel kalkanını otonom açar.${
+                                        smartLag.bg_shaper_blocked_bursts > 0
+                                          ? ` Engellenen yükleme: ${smartLag.bg_shaper_blocked_bursts} pkt.`
+                                          : ""
+                                      }`
+                                  : smartLag.bg_shaper_dl_active
+                                    ? `Kernel Bidirectional CoDel SQM Shield (↓${smartLag.bg_shaper_dl_cap_mbps}M / ↑${smartLag.bg_shaper_cap_mbps}M): Actively curbing background download & upload floods while bypassing games & voice at 0.0µs.${
+                                        smartLag.bg_shaper_blocked_bursts + smartLag.bg_shaper_dl_blocked_bursts > 0
+                                          ? ` Curbed bursts: ↑${smartLag.bg_shaper_blocked_bursts} / ↓${smartLag.bg_shaper_dl_blocked_bursts} pkts.`
+                                          : ""
+                                      }`
+                                    : `Smart Kernel SQM Shield (↑${smartLag.bg_shaper_cap_mbps}M active · ↓${smartLag.bg_shaper_dl_cap_mbps}M zero-CPU standby): Uses 0% CPU during normal browsing/video and engages CoDel download guard automatically on 22+ Mbps floods.${
+                                        smartLag.bg_shaper_blocked_bursts > 0
+                                          ? ` Curbed uploads: ${smartLag.bg_shaper_blocked_bursts} pkts.`
+                                          : ""
+                                      }`
                               }
                             >
                               {smartLag.bg_shaper_dl_active
@@ -3553,12 +3565,12 @@ export default function App() {
                                           : ""
                                       })`)
                                 : (lang === "tr"
-                                    ? `✓ Upload SQM (↑${smartLag.bg_shaper_cap_mbps}M${
+                                    ? `✓ Akıllı SQM (↑${smartLag.bg_shaper_cap_mbps}M · ↓Oto${
                                         smartLag.bg_shaper_blocked_bursts > 0
                                           ? ` · ${smartLag.bg_shaper_blocked_bursts} engel`
                                           : ""
                                       })`
-                                    : `✓ Upload SQM (↑${smartLag.bg_shaper_cap_mbps}M${
+                                    : `✓ Smart SQM (↑${smartLag.bg_shaper_cap_mbps}M · ↓Auto${
                                         smartLag.bg_shaper_blocked_bursts > 0
                                           ? ` · ${smartLag.bg_shaper_blocked_bursts} cap`
                                           : ""

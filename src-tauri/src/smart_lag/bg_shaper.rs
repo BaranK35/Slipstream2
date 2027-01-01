@@ -44,12 +44,14 @@ pub const DEFAULT_BG_CAP_KBPS: u32 = 8_000;
 pub const MIN_BG_CAP_KBPS: u32 = 2_000;
 pub const MAX_BG_CAP_KBPS: u32 = 24_000;
 
-/// Default background download AQM ceiling (`25 Mbps` keeps YouTube 4K / Twitch / Discord streams
-/// at 0.0ms delay while clamping 50–461 Mbps Chrome/Steam/Windows Update bursts before they flood
-/// the ISP downlink queue or Realtek NIC RX DPC ring).
-pub const DEFAULT_DL_CAP_KBPS: u32 = 25_000;
-pub const MIN_DL_CAP_KBPS: u32 = 6_000;
+/// Default background download AQM ceiling (`22 Mbps`, floor `12 Mbps`) — runs strictly ON-DEMAND
+/// (0.00% CPU when background download < 20 Mbps!) with CoDel-spaced single-drop AQM so normal
+/// 1080p60/4K streams never hit TCP retransmit storms while 50–461 Mbps floods are clamped cleanly.
+pub const DEFAULT_DL_CAP_KBPS: u32 = 22_000;
+pub const MIN_DL_CAP_KBPS: u32 = 12_000;
 pub const MAX_DL_CAP_KBPS: u32 = 50_000;
+/// CoDel-style minimum spacing between consecutive inbound AQM drops (prevents TCP tail-drop storms!)
+const DL_AQM_MIN_DROP_INTERVAL: Duration = Duration::from_millis(35);
 
 /// WinDivert priority strictly below DPI (`1000`) and DNS Shield (`500`).
 const BG_SHAPER_PRIORITY: i16 = 400;
@@ -58,17 +60,28 @@ const BG_DL_SHAPER_PRIORITY: i16 = 390;
 const MAX_BURST_CREDIT_BYTES: f64 = 10_240.0;
 /// Inbound AQM download burst credit (`48 KB`) absorbs normal web/video bursts at 0.0ms delay.
 const MAX_DL_BURST_CREDIT_BYTES: f64 = 49_152.0;
-/// Bounded AQM queue cap (`256 KB` ≈ 110ms at 18 Mbps).
-const MAX_QUEUE_BYTES: usize = 262_144;
-/// Maximum age of a queued background packet before AQM head purge (`160 ms`).
-const MAX_QUEUE_AGE: Duration = Duration::from_millis(160);
+/// Adaptive CoDel Upload SQM queue bounds (`~55ms` target depth scaled by live `cap_kbps`).
+const MIN_ADAPTIVE_QUEUE_BYTES: usize = 32_768;
+const MAX_ADAPTIVE_QUEUE_BYTES: usize = 163_840;
+/// Maximum age of a queued background packet before AQM head purge (`90 ms`).
+const MAX_QUEUE_AGE: Duration = Duration::from_millis(90);
+/// CoDel-style minimum spacing between early upload AQM drops (`35 ms`) so TCP backs off in 1 RTT
+/// instead of suffering consecutive tail-drop storms and hundreds of TCP retransmissions.
+const UPLOAD_AQM_MIN_DROP_INTERVAL: Duration = Duration::from_millis(35);
+
+#[inline]
+pub(crate) fn adaptive_queue_cap_bytes(cap_kbps: u32) -> usize {
+    let bytes_per_sec = (cap_kbps as usize).saturating_mul(1000) / 8;
+    let target_55ms = bytes_per_sec.saturating_mul(55) / 1000;
+    target_55ms.clamp(MIN_ADAPTIVE_QUEUE_BYTES, MAX_ADAPTIVE_QUEUE_BYTES)
+}
 /// Maximum wire MTU frame size emitted after TCP LSOv2 sub-segmentation.
 const MAX_WIRE_FRAME_BYTES: usize = 1500;
 /// WinDivert recv buffer size accommodating Windows TCP LSOv2/GSO super-frames (64 KB).
 const RECV_BUF_BYTES: usize = 65_535;
 /// Above-normal priority (`1`): strictly below SmartLag `TunnelDataPlane` (`KernelPrio 26`).
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
-const PORT_REFRESH_INTERVAL_MS: u64 = 250;
+const PORT_REFRESH_INTERVAL_MS: u64 = 1000;
 
 #[cfg(target_os = "windows")]
 #[link(name = "kernel32")]
@@ -116,13 +129,15 @@ pub struct BgShaperStats {
     pub dl_bytes: u64,
 }
 
-/// Zero-queue inbound AQM token-bucket policer for `> 400B` background downloads (`chrome.exe`,
-/// `steam.exe`, Windows Update). Passes normal traffic up to `cap_kbps` in 0.000ms and cleanly
-/// drops excess bulk segments so TCP BBR/CUBIC & QUIC back off before saturating ISP/NIC RX rings.
+/// Zero-queue CoDel-spaced inbound AQM token-bucket policer for `> 400B` background downloads.
+/// Passes normal traffic up to `cap_kbps` in 0.000ms and spaces excess bulk drops by at least
+/// `35 ms` (1 congestion signal per RTT) so TCP BBR/CUBIC & QUIC back off smoothly WITHOUT
+/// causing tail-drop TCP retransmit storms!
 #[derive(Debug)]
 pub(crate) struct InboundDownloadPolicer {
     tokens: f64,
     last_refill: Instant,
+    last_drop: Option<Instant>,
 }
 
 impl InboundDownloadPolicer {
@@ -130,6 +145,7 @@ impl InboundDownloadPolicer {
         Self {
             tokens: MAX_DL_BURST_CREDIT_BYTES,
             last_refill: now,
+            last_drop: None,
         }
     }
 
@@ -140,7 +156,8 @@ impl InboundDownloadPolicer {
     }
 
     /// Returns `true` if the packet should pass immediately (0.000ms), or `false` to AQM-drop.
-    /// TCP SYN/FIN/RST control frames are NEVER dropped.
+    /// TCP SYN/FIN/RST control frames are NEVER dropped, and consecutive drops are spaced by
+    /// `DL_AQM_MIN_DROP_INTERVAL` (35 ms) unless burst exceeds 2x hard overload.
     pub(crate) fn allow_or_aqm_drop(
         &mut self,
         pkt: &[u8],
@@ -159,9 +176,26 @@ impl InboundDownloadPolicer {
         let cost = pkt.len() as f64;
         if self.tokens >= cost {
             self.tokens -= cost;
-            true
-        } else {
+            return true;
+        }
+        // Over cap: CoDel-spaced single drop per RTT avoids tail-drop TCP retransmit storms!
+        let spaced_ok = self
+            .last_drop
+            .map(|ld| now.saturating_duration_since(ld) >= DL_AQM_MIN_DROP_INTERVAL)
+            .unwrap_or(true);
+        if spaced_ok {
+            self.last_drop = Some(now);
+            self.tokens = 0.0;
             false
+        } else {
+            // Only drop again within the same RTT if extreme overload (deficit < -96 KB)
+            self.tokens -= cost;
+            if self.tokens < -(MAX_DL_BURST_CREDIT_BYTES * 2.0) {
+                self.tokens = -MAX_DL_BURST_CREDIT_BYTES;
+                false
+            } else {
+                true
+            }
         }
     }
 }
@@ -238,6 +272,7 @@ struct ShaperQueue {
     items: VecDeque<QueuedPacket>,
     queued_bytes: usize,
     max_frame_bytes: u32,
+    last_aqm_drop: Option<Instant>,
 }
 
 impl ShaperQueue {
@@ -246,16 +281,44 @@ impl ShaperQueue {
             items: VecDeque::with_capacity(256),
             queued_bytes: 0,
             max_frame_bytes: 0,
+            last_aqm_drop: None,
         }
     }
 
-    fn push_bounded(&mut self, data: Vec<u8>, addr: WinDivertAddress, now: Instant) -> bool {
+    fn push_bounded(
+        &mut self,
+        data: Vec<u8>,
+        addr: WinDivertAddress,
+        now: Instant,
+        cap_kbps: u32,
+    ) -> bool {
         let len = data.len();
         if (len as u32) > self.max_frame_bytes {
             self.max_frame_bytes = len as u32;
         }
-        if !self.items.is_empty() && self.queued_bytes.saturating_add(len) > MAX_QUEUE_BYTES {
-            return false;
+        let is_ctrl = is_tcp_control_packet(&data);
+        let cap_bytes = adaptive_queue_cap_bytes(cap_kbps);
+        let soft_cap = (cap_bytes * 70) / 100;
+        let hard_cap = cap_bytes.saturating_mul(2);
+
+        // TCP SYN/FIN/RST control frames are NEVER dropped by upload AQM (only absurd emergency cap)
+        if !is_ctrl && !self.items.is_empty() {
+            if self.queued_bytes.saturating_add(len) > hard_cap {
+                self.last_aqm_drop = Some(now);
+                return false;
+            }
+            if self.queued_bytes >= soft_cap {
+                let can_codel_drop = self
+                    .last_aqm_drop
+                    .map(|prev| now.saturating_duration_since(prev) >= UPLOAD_AQM_MIN_DROP_INTERVAL)
+                    .unwrap_or(true);
+                if can_codel_drop {
+                    // CoDel-spaced single drop: signals TCP sender to cut cwnd cleanly in 1 RTT
+                    // without causing consecutive tail-drop storms or 500+ retransmissions!
+                    self.last_aqm_drop = Some(now);
+                    return false;
+                }
+            }
         }
         self.queued_bytes = self.queued_bytes.saturating_add(len);
         self.items.push_back(QueuedPacket {
@@ -581,7 +644,7 @@ pub(crate) fn build_shaper_filters(physical_if_index: u32) -> (String, String) {
     let base_addr_guard = format!(
         "outbound and !loopback and !impostor and ifIdx == {physical_if_index} \
          and ((ip and ip.TTL > 8 \
-              and ip.DstAddr != 89.144.10.75 \
+              and (ip.DstAddr != 89.144.10.75 or !udp or udp.DstPort != 27090) \
               and (ip.DstAddr < 178.107.10.0 or ip.DstAddr > 178.107.15.255) \
               and (ip.DstAddr < 192.168.0.0 or ip.DstAddr > 192.168.255.255) \
               and (ip.DstAddr < 10.0.0.0 or ip.DstAddr > 10.255.255.255) \
@@ -663,9 +726,18 @@ pub(crate) fn build_dl_shaper_filter(physical_if_index: u32) -> String {
     )
 }
 
-pub struct BgUploadShaper {
+struct ActiveDlShield {
     handle: Arc<WinDivertHandle>,
-    dl_handle: Option<Arc<WinDivertHandle>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+pub struct BgUploadShaper {
+    dll_path: std::path::PathBuf,
+    physical_if_index: u32,
+    handle: Arc<WinDivertHandle>,
+    dl_shield: Mutex<Option<ActiveDlShield>>,
+    dl_engaged: AtomicBool,
     stop_flag: Arc<AtomicBool>,
     cap_kbps: Arc<AtomicU32>,
     dl_cap_kbps: Arc<AtomicU32>,
@@ -686,12 +758,12 @@ pub struct BgUploadShaper {
     dl_bytes: Arc<AtomicU64>,
     recv_thread: Option<JoinHandle<()>>,
     tx_thread: Option<JoinHandle<()>>,
-    dl_thread: Option<JoinHandle<()>>,
     port_thread: Option<JoinHandle<()>>,
     stopped: bool,
 }
 
 impl BgUploadShaper {
+    #[allow(dead_code)]
     pub fn start(
         dll_path: &Path,
         physical_if_index: u32,
@@ -738,9 +810,9 @@ impl BgUploadShaper {
             }
         };
 
-        handle.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
+        handle.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 2048);
         handle.set_param(WINDIVERT_PARAM_QUEUE_TIME, 1000);
-        handle.set_param(WINDIVERT_PARAM_QUEUE_SIZE, 8 * 1024 * 1024);
+        handle.set_param(WINDIVERT_PARAM_QUEUE_SIZE, 2 * 1024 * 1024);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let cap_kbps = Arc::new(AtomicU32::new(
@@ -803,6 +875,7 @@ impl BgUploadShaper {
         //    wire segments, and enqueues background uploads into bounded AQM queue.
         let r_handle = Arc::clone(&handle);
         let r_stop = Arc::clone(&stop_flag);
+        let r_cap = Arc::clone(&cap_kbps);
         let r_exempt = Arc::clone(&exempt_game_prefix24);
         let r_tcp_ports = Arc::clone(&exempt_tcp_ports);
         let r_udp_ports = Arc::clone(&exempt_udp_ports);
@@ -835,6 +908,7 @@ impl BgUploadShaper {
                             }
 
                             let now = Instant::now();
+                            let live_cap_kbps = r_cap.load(Ordering::Relaxed);
                             // Layer 6: Sub-segment >1500B Windows TCP LSOv2 super-frames into
                             // standard <=1500B frames so token bucket NEVER incurs -50KB LSO debt!
                             if let Some(segments) =
@@ -850,7 +924,7 @@ impl BgUploadShaper {
                                     let mut q = r_queue.lock().unwrap_or_else(|e| e.into_inner());
                                     let was_empty = q.items.is_empty();
                                     for seg in segments {
-                                        if q.push_bounded(seg, seg_addr, now) {
+                                        if q.push_bounded(seg, seg_addr, now, live_cap_kbps) {
                                             added += 1;
                                         } else {
                                             dropped += 1;
@@ -872,7 +946,7 @@ impl BgUploadShaper {
                             let accepted = {
                                 let mut q = r_queue.lock().unwrap_or_else(|e| e.into_inner());
                                 let was_empty = q.items.is_empty();
-                                let ok = q.push_bounded(pkt.to_vec(), addr, now);
+                                let ok = q.push_bounded(pkt.to_vec(), addr, now, live_cap_kbps);
                                 if ok && was_empty {
                                     r_cv.notify_one();
                                 }
@@ -977,108 +1051,23 @@ impl BgUploadShaper {
             }
         };
 
-        // 3) Independent Inbound Background Download AQM Shield (clamps 50–461 Mbps Chrome/Steam
-        //    download floods before ISP downlink bufferbloat or NIC RX DPC storms occur!).
-        let dl_filter = build_dl_shaper_filter(physical_if_index);
-        let (dl_handle, dl_thread) = match api.open(
-            &dl_filter,
-            WINDIVERT_LAYER_NETWORK,
-            BG_DL_SHAPER_PRIORITY,
-            0,
-        ) {
-            Ok(dh) => {
-                dh.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
-                dh.set_param(WINDIVERT_PARAM_QUEUE_TIME, 500);
-                dh.set_param(WINDIVERT_PARAM_QUEUE_SIZE, 8 * 1024 * 1024);
-                let dh_arc = Arc::new(dh);
-                let d_handle = Arc::clone(&dh_arc);
-                let d_stop = Arc::clone(&stop_flag);
-                let d_cap = Arc::clone(&dl_cap_kbps);
-                let d_exempt = Arc::clone(&exempt_game_prefix24);
-                let d_tcp = Arc::clone(&exempt_tcp_ports);
-                let d_udp = Arc::clone(&exempt_udp_ports);
-                let d_bypassed = Arc::clone(&bypassed_game_packets);
-                let d_policed = Arc::clone(&dl_policed_packets);
-                let d_dropped = Arc::clone(&dl_dropped_packets);
-                let d_bytes = Arc::clone(&dl_bytes);
-
-                let jh = thread::Builder::new()
-                    .name("smartlag-bg-dl".into())
-                    .spawn(move || {
-                        #[cfg(target_os = "windows")]
-                        unsafe {
-                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-                        }
-                        let mut buf = vec![0u8; RECV_BUF_BYTES];
-                        let mut addr = WinDivertAddress::default();
-                        let mut policer = InboundDownloadPolicer::new(Instant::now());
-
-                        while !d_stop.load(Ordering::Acquire) {
-                            match d_handle.recv(&mut buf, &mut addr) {
-                                Ok(n) if n > 0 => {
-                                    let pkt = &buf[..n];
-                                    let ex_pref = d_exempt.load(Ordering::Relaxed);
-                                    if is_inbound_packet_game_exempt(
-                                        pkt, ex_pref, &d_tcp, &d_udp,
-                                    ) {
-                                        let _ = d_handle.send(pkt, &addr);
-                                        d_bypassed.fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    }
-                                    d_policed.fetch_add(1, Ordering::Relaxed);
-                                    let cap = d_cap.load(Ordering::Relaxed);
-                                    if policer.allow_or_aqm_drop(pkt, Instant::now(), cap) {
-                                        if d_handle.send(pkt, &addr).is_ok() {
-                                            d_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                                        }
-                                    } else {
-                                        d_dropped.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                                Ok(_) => {}
-                                Err(code) => {
-                                    if d_stop.load(Ordering::Acquire)
-                                        || code == 995
-                                        || code == 6
-                                        || code == 232
-                                    {
-                                        break;
-                                    }
-                                    thread::sleep(Duration::from_millis(2));
-                                }
-                            }
-                        }
-                    })
-                    .ok();
-                if jh.is_some() {
-                    (Some(dh_arc), jh)
-                } else {
-                    dh_arc.close();
-                    (None, None)
-                }
-            }
-            Err(e) => {
-                crate::diag::warn(
-                    "smartlag",
-                    &format!("İndirme AQM kalkanı açılamadı ({e}); upload kalkanı tek başına aktif"),
-                );
-                (None, None)
-            }
-        };
-
+        // 3) Inbound Download AQM Shield stays STANDBY (0.00% CPU, 0 TCP retransmits!) until
+        //    AutoHealer v4 dynamically engages it during a real >=22 Mbps background download flood.
         let init_mbps = (cap_kbps.load(Ordering::Relaxed) as f32) / 1000.0;
         let init_dl_mbps = (dl_cap_kbps.load(Ordering::Relaxed) as f32) / 1000.0;
         crate::diag::info(
             "smartlag",
             &format!(
-                "Çekirdek Çift Yönlü SQM Kalkanı v3 aktif (NIC ifIdx={physical_if_index}, ↑{init_mbps:.1} Mbps / ↓{init_dl_mbps:.1} Mbps, DL={}, Oyun-PID + LSOv2 koruma)",
-                dl_handle.is_some()
+                "Çekirdek Çift Yönlü SQM Kalkanı v4 aktif (NIC ifIdx={physical_if_index}, ↑{init_mbps:.1} Mbps aktif / ↓{init_dl_mbps:.1} Mbps akıllı talep-bazlı CoDel, Oyun-PID + LSOv2 koruma)"
             ),
         );
 
         Ok(Self {
+            dll_path: dll_path.to_path_buf(),
+            physical_if_index,
             handle,
-            dl_handle,
+            dl_shield: Mutex::new(None),
+            dl_engaged: AtomicBool::new(false),
             stop_flag,
             cap_kbps,
             dl_cap_kbps,
@@ -1099,10 +1088,117 @@ impl BgUploadShaper {
             dl_bytes,
             recv_thread: Some(recv_thread),
             tx_thread: Some(tx_thread),
-            dl_thread,
             port_thread,
             stopped: false,
         })
+    }
+
+    /// Dynamically engages/disengages the inbound WinDivert CoDel download shield on demand:
+    /// `false` = 0.00% CPU & 0 kernel packet crossings during normal browsing/streaming;
+    /// `true`  = opens inbound filter only during real >=22 Mbps download floods (Chrome/Steam).
+    pub fn set_dl_shield_engaged(&self, engage: bool) {
+        if self.stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.dl_shield.lock().unwrap_or_else(|e| e.into_inner());
+        if engage {
+            if guard.is_some() {
+                return;
+            }
+            let Ok(api) = WinDivertApi::load(Some(&self.dll_path)) else {
+                return;
+            };
+            let dl_filter = build_dl_shaper_filter(self.physical_if_index);
+            let Ok(dh) = api.open(
+                &dl_filter,
+                WINDIVERT_LAYER_NETWORK,
+                BG_DL_SHAPER_PRIORITY,
+                0,
+            ) else {
+                return;
+            };
+            dh.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 2048);
+            dh.set_param(WINDIVERT_PARAM_QUEUE_TIME, 500);
+            dh.set_param(WINDIVERT_PARAM_QUEUE_SIZE, 2 * 1024 * 1024);
+            let dh_arc = Arc::new(dh);
+            let dl_stop = Arc::new(AtomicBool::new(false));
+            let d_handle = Arc::clone(&dh_arc);
+            let d_stop = Arc::clone(&dl_stop);
+            let d_global_stop = Arc::clone(&self.stop_flag);
+            let d_cap = Arc::clone(&self.dl_cap_kbps);
+            let d_exempt = Arc::clone(&self.exempt_game_prefix24);
+            let d_tcp = Arc::clone(&self.exempt_tcp_ports);
+            let d_udp = Arc::clone(&self.exempt_udp_ports);
+            let d_bypassed = Arc::clone(&self.bypassed_game_packets);
+            let d_policed = Arc::clone(&self.dl_policed_packets);
+            let d_dropped = Arc::clone(&self.dl_dropped_packets);
+            let d_bytes = Arc::clone(&self.dl_bytes);
+
+            let jh = thread::Builder::new()
+                .name("smartlag-bg-dl".into())
+                .spawn(move || {
+                    #[cfg(target_os = "windows")]
+                    unsafe {
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    }
+                    let mut buf = vec![0u8; RECV_BUF_BYTES];
+                    let mut addr = WinDivertAddress::default();
+                    let mut policer = InboundDownloadPolicer::new(Instant::now());
+
+                    while !d_stop.load(Ordering::Acquire) && !d_global_stop.load(Ordering::Acquire) {
+                        match d_handle.recv(&mut buf, &mut addr) {
+                            Ok(n) if n > 0 => {
+                                let pkt = &buf[..n];
+                                let ex_pref = d_exempt.load(Ordering::Relaxed);
+                                if is_inbound_packet_game_exempt(pkt, ex_pref, &d_tcp, &d_udp) {
+                                    let _ = d_handle.send(pkt, &addr);
+                                    d_bypassed.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                d_policed.fetch_add(1, Ordering::Relaxed);
+                                let cap = d_cap.load(Ordering::Relaxed);
+                                if policer.allow_or_aqm_drop(pkt, Instant::now(), cap) {
+                                    if d_handle.send(pkt, &addr).is_ok() {
+                                        d_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    d_dropped.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(code) => {
+                                if d_stop.load(Ordering::Acquire)
+                                    || d_global_stop.load(Ordering::Acquire)
+                                    || code == 995
+                                    || code == 6
+                                    || code == 232
+                                {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                    }
+                })
+                .ok();
+            if jh.is_some() {
+                *guard = Some(ActiveDlShield {
+                    handle: dh_arc,
+                    stop: dl_stop,
+                    thread: jh,
+                });
+                self.dl_engaged.store(true, Ordering::Release);
+            } else {
+                dh_arc.close();
+            }
+        } else if let Some(mut active) = guard.take() {
+            self.dl_engaged.store(false, Ordering::Release);
+            active.stop.store(true, Ordering::SeqCst);
+            active.handle.close();
+            if let Some(jh) = active.thread.take() {
+                crate::diag::join_timeout(jh, Duration::from_millis(400), "smartlag-bg-dl");
+            }
+        }
     }
 
     pub fn set_cap_kbps(&self, cap_kbps: u32) {
@@ -1167,7 +1263,7 @@ impl BgUploadShaper {
             lso_split_packets: self.lso_split_packets.load(Ordering::Relaxed),
             max_queued_frame_bytes,
             paced_bytes: self.paced_bytes.load(Ordering::Relaxed),
-            dl_active: active && self.dl_handle.is_some(),
+            dl_active: active && self.dl_engaged.load(Ordering::Acquire),
             dl_cap_kbps: self.dl_cap_kbps.load(Ordering::Relaxed),
             dl_policed_packets: self.dl_policed_packets.load(Ordering::Relaxed),
             dl_dropped_packets: self.dl_dropped_packets.load(Ordering::Relaxed),
@@ -1182,8 +1278,15 @@ impl BgUploadShaper {
         self.stopped = true;
         self.stop_flag.store(true, Ordering::SeqCst);
         self.handle.close();
-        if let Some(ref dh) = self.dl_handle {
-            dh.close();
+        if let Ok(mut g) = self.dl_shield.lock() {
+            if let Some(mut active) = g.take() {
+                self.dl_engaged.store(false, Ordering::Release);
+                active.stop.store(true, Ordering::SeqCst);
+                active.handle.close();
+                if let Some(jh) = active.thread.take() {
+                    crate::diag::join_timeout(jh, Duration::from_millis(400), "smartlag-bg-dl");
+                }
+            }
         }
         self.cv.notify_all();
         self.port_cv.notify_all();
@@ -1192,9 +1295,6 @@ impl BgUploadShaper {
         }
         if let Some(jh) = self.tx_thread.take() {
             crate::diag::join_timeout(jh, Duration::from_millis(500), "smartlag-bg-tx");
-        }
-        if let Some(jh) = self.dl_thread.take() {
-            crate::diag::join_timeout(jh, Duration::from_millis(500), "smartlag-bg-dl");
         }
         if let Some(jh) = self.port_thread.take() {
             crate::diag::join_timeout(jh, Duration::from_millis(400), "smartlag-bg-ports");
@@ -1244,22 +1344,62 @@ mod tests {
         let mut q = ShaperQueue::new();
         let addr = WinDivertAddress::default();
         let drops = AtomicU64::new(0);
+        let cap_kbps = 8_000;
+        let hard_cap = adaptive_queue_cap_bytes(cap_kbps) * 2;
 
         let mut accepted = 0usize;
         for _ in 0..300 {
-            if q.push_bounded(vec![0xAA; 1400], addr, t0) {
+            if q.push_bounded(vec![0xAA; 1400], addr, t0, cap_kbps) {
                 accepted += 1;
             }
         }
         assert!(
-            accepted < 300 && accepted * 1400 <= MAX_QUEUE_BYTES,
-            "AQM must cap queue at <= 256 KB (accepted={accepted})"
+            accepted < 300 && accepted * 1400 <= hard_cap,
+            "Adaptive CoDel AQM must cap queue at <= hard_cap ({hard_cap}B, accepted={accepted})"
         );
 
-        let _ = q.pop_fresh(t0 + Duration::from_millis(220), &drops);
+        let _ = q.pop_fresh(t0 + Duration::from_millis(120), &drops);
         assert!(
             drops.load(Ordering::Relaxed) >= (accepted as u64).saturating_sub(1),
-            "Stale backlog packets must be dropped by AQM"
+            "Stale backlog packets (>90ms) must be dropped by AQM"
+        );
+    }
+
+    #[test]
+    fn test_upload_shaper_codel_spacing_and_tcp_control_exemption() {
+        let t0 = Instant::now();
+        let mut q = ShaperQueue::new();
+        let addr = WinDivertAddress::default();
+        let cap_kbps = 8_000; // adaptive_queue_cap_bytes = 55_000, soft_cap = 38_500
+
+        // Fill queue just above soft_cap (30 * 1400 = 42_000 >= 38_500)
+        let mut bulk = vec![0u8; 1400];
+        bulk[0] = 0x45;
+        bulk[9] = 6; // TCP PSH/ACK
+        bulk[33] = 0x18;
+        let mut early_drops = 0usize;
+        for _ in 0..35 {
+            if !q.push_bounded(bulk.clone(), addr, t0, cap_kbps) {
+                early_drops += 1;
+            }
+        }
+        // CoDel spacing MUST drop exactly 1 packet at t0 (not a tail-drop storm!)
+        assert_eq!(early_drops, 1, "CoDel must emit only 1 early drop within 35ms window");
+
+        // 40ms later, another early drop is permitted so TCP receives gentle 1-RTT feedback
+        assert!(!q.push_bounded(bulk.clone(), addr, t0 + Duration::from_millis(40), cap_kbps));
+
+        // Even when queue is past hard_cap, TCP SYN/FIN/RST control frames MUST NEVER be dropped
+        let mut syn = vec![0u8; 60];
+        syn[0] = 0x45;
+        syn[9] = 6;
+        syn[33] = 0x02; // SYN
+        for _ in 0..100 {
+            let _ = q.push_bounded(bulk.clone(), addr, t0 + Duration::from_millis(40), cap_kbps);
+        }
+        assert!(
+            q.push_bounded(syn, addr, t0 + Duration::from_millis(80), cap_kbps),
+            "TCP SYN control frame must never be dropped by upload AQM"
         );
     }
 
@@ -1322,18 +1462,22 @@ mod tests {
         bulk[9] = 6; // TCP PSH/ACK (not SYN/FIN/RST)
         bulk[33] = 0x18;
 
-        // First ~48 KB burst passes in 0.0ms, then excess bulk packets are AQM-dropped
+        // First ~48 KB burst passes in 0.0ms, then CoDel-spaced AQM drops 1 signal per RTT
+        // (and overload excess beyond 2x deficit) without causing 40-packet tail-drop storms!
         let mut passed = 0usize;
         let mut dropped = 0usize;
-        for _ in 0..80 {
-            if pol.allow_or_aqm_drop(&bulk, t0, 10_000) {
+        for _ in 0..140 {
+            if pol.allow_or_aqm_drop(&bulk, t0, 12_000) {
                 passed += 1;
             } else {
                 dropped += 1;
             }
         }
-        assert!((30..=36).contains(&passed), "48KB burst should pass ~33 frames, got {passed}");
-        assert!(dropped > 40, "Excess flood beyond 48KB burst must be AQM-dropped, got {dropped}");
+        assert!(passed >= 30, "48KB burst should pass immediately, got {passed}");
+        assert!(
+            (1..=45).contains(&dropped),
+            "CoDel-spaced AQM must drop smoothly without tail-drop flood, got {dropped}"
+        );
 
         // TCP SYN/FIN/RST control frame MUST ALWAYS pass even when bucket is empty
         let mut syn = bulk.clone();

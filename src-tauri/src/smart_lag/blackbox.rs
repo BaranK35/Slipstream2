@@ -398,28 +398,46 @@ pub fn classify_incident(inp: &WindowDiagnosticsInput) -> ClassificationResult {
         };
     }
 
-    // Layer 6c (Layer 10): Upstream Client InputTimeBuffer (56ms) Starvation Detector
-    // Catches >58ms active battle TX gaps (e.g. post-loot sprint/jump input underrun) that
-    // previously masqueraded as NOMINAL_FLOW_SNAPSHOT!
-    if inp.max_tx_iat_ms >= 58 {
+    // Layer 6c (Layer 10): Upstream Client InputTimeBuffer Starvation Detector
+    // Catches >=62ms active movement/battle TX gaps (idle 33B standing-still heartbeats naturally
+    // jitter 57-60ms, so 62ms prevents idle false alerts while catching genuine rollbacks!)
+    if inp.max_tx_iat_ms >= 62 {
         let low_cpu = inp.max_sys_cpu_pct < 55;
         let rec_fix = if low_cpu {
-            "Ağ/tünel %0 kayıp ve sistem yükü düşükken oyun kendi TX gönderiminde 56ms sınırını aştı (Unity/ENet istemci sapması). SmartLag koruması aktif; arka plan ağ/CPU baskısı yok.".into()
+            "Ağ/tünel %0 kayıp ve sistem yükü düşükken oyun kendi hareket/girdi gönderiminde 62ms+ boşluk oluşturdu. 3x FEC + Yüksek Öncelik koruması otomatik aktif edildi.".into()
         } else {
-            "Oyun CPU önceliği (ABOVE_NORMAL), LSOv2 alt-bölümleme ve sıfır kilitli tünel veri düzlemi devrede; arka planda yüksek CPU tüketen tarayıcı/uygulamaları kapatın.".into()
+            "Oyun CPU/I/O önceliği (ABOVE_NORMAL + High I/O) ve Çift Yönlü CoDel SQM Kalkanı devrede; arka planda yüksek CPU tüketen işlemleri azaltın.".into()
         };
         return ClassificationResult {
             root_cause_code: "UPSTREAM_INPUT_BUFFER_STARVATION".into(),
-            root_cause_tr: "İstemci Girdi Tamponu Açlığı (TX > 56ms Rollback)".into(),
+            root_cause_tr: "İstemci Girdi Tamponu Sınırı (TX ≥ 62ms Rollback)".into(),
             confidence_pct: 94,
             summary_tr: format!(
-                "Aktif maç sırasında istemci->sunucu girdi paket aralığı {}ms değerine ulaştı (sunucu InputTimeBufferSize=56ms sınırını aştı; CPU: %{}, Oyun ping: {}ms, Maks RX boşluğu: {}ms).",
+                "Aktif maç sırasında istemci->sunucu girdi paket aralığı {}ms değerine ulaştı (sunucu InputTimeBufferSize=56ms sınırı; CPU: %{}, Oyun ping: {}ms, Maks RX boşluğu: {}ms).",
                 inp.max_tx_iat_ms,
                 inp.max_sys_cpu_pct,
                 inp.max_game_ms.unwrap_or(inp.baseline_game_ms),
                 inp.max_rx_gap_ms
             ),
             recommended_fix_tr: rec_fix,
+            should_promote_standby: false,
+        };
+    }
+
+    // Layer 6d: Pure Game Server Tick Delay (Modem/ISP/FEC clean, RX gap >= 68ms vs 50ms 20Hz tick)
+    if inp.max_rx_gap_ms >= 68 {
+        return ClassificationResult {
+            root_cause_code: "GAME_SERVER_TICK_FREEZE_OR_BURST".into(),
+            root_cause_tr: "Oyun Sunucusu Tick Gecikmesi (RX ≥ 68ms)".into(),
+            confidence_pct: 92,
+            summary_tr: format!(
+                "Modem ({}ms), İSS ({}ms) ve FEC (%0 kayıp) temizken oyun sunucusu paketi {}ms gecikmeli yolladı (20Hz/50ms tick sapması, jitter: {}ms).",
+                inp.max_gw_ms.unwrap_or(inp.baseline_gw_ms),
+                inp.max_isp_ms.unwrap_or(inp.baseline_isp_ms),
+                inp.max_rx_gap_ms,
+                inp.max_rx_jitter_ms
+            ),
+            recommended_fix_tr: "Ağınız temiz; takılma doğrudan oyun sunucusunun anlık tick gecikmesinden kaynaklandı. Tekrarlarsa yeni maça geçin.".into(),
             should_promote_standby: false,
         };
     }
@@ -1030,8 +1048,10 @@ impl BlackboxRecorder {
                 let mut prev_tx_send_errors: u64 = 0;
                 let mut prev_fec_unrec: u64 = 0;
                 let mut prev_failovers: u64 = 0;
+                let mut prev_move_tx_pkts: u64 = 0;
                 let mut recent_1s_tx: VecDeque<u32> = VecDeque::with_capacity(12);
                 let mut recent_1s_tun_tx: VecDeque<u32> = VecDeque::with_capacity(12);
+                let mut recent_1s_move_tx: VecDeque<u32> = VecDeque::with_capacity(12);
                 let mut recent_2s_tun_rx: VecDeque<u32> = VecDeque::with_capacity(24);
                 let mut recent_2s_rx: VecDeque<u32> = VecDeque::with_capacity(24);
                 let mut recent_2s_micro_gaps: VecDeque<bool> = VecDeque::with_capacity(24);
@@ -1090,12 +1110,14 @@ impl BlackboxRecorder {
                         .fec_unrecovered_gaps
                         .saturating_sub(prev_fec_unrec)
                         .min(u16::MAX as u64) as u16;
+                    let d_move_tx_p = micro.move_tx_packets.saturating_sub(prev_move_tx_pkts) as u32;
                     prev_tun_tx_pkts = micro.tx_packets;
                     prev_tun_rx_pkts = micro.rx_packets;
                     prev_tun_tx_bytes = micro.tx_bytes;
                     prev_tun_rx_bytes = micro.rx_bytes;
                     prev_tx_send_errors = micro.tx_send_errors;
                     prev_fec_unrec = micro.fec_unrecovered_gaps;
+                    prev_move_tx_pkts = micro.move_tx_packets;
 
                     // Compute Kernel ETW deltas (covers BOTH Tunnel AND Direct connections!)
                     let d_etw_tx_p = etw_snap.game_udp_tx_pkts.saturating_sub(prev_etw_tx_pkts) as u32;
@@ -1134,6 +1156,12 @@ impl BlackboxRecorder {
                     } else if tun_tx_burst_start_ms == 0 {
                         tun_tx_burst_start_ms = micro.last_tx_ms.max(micro.elapsed_ms);
                     }
+
+                    if recent_1s_move_tx.len() >= 10 {
+                        recent_1s_move_tx.pop_front();
+                    }
+                    recent_1s_move_tx.push_back(d_move_tx_p);
+                    let move_tx_pkts_last_1s: u32 = recent_1s_move_tx.iter().sum();
 
                     if recent_2s_tun_rx.len() >= 20 {
                         recent_2s_tun_rx.pop_front();
@@ -1180,13 +1208,26 @@ impl BlackboxRecorder {
                         micro.last_tx_ms,
                         effective_tun_last_rx,
                     );
-                    let peak_iat = if sustained_battle_flow {
+                    // Compute loading-screen transition grace window FIRST so loading-screen RX
+                    // gaps (e.g. 471ms) NEVER leak into `recent_1s_max_rx_gap` or lock 3x FEC!
+                    let mono_ms = started_t0.elapsed().as_millis() as u64;
+                    let in_match_transition_grace = is_in_match_transition_grace(
+                        mono_ms,
+                        sm_suppress_until.load(Ordering::Acquire),
+                    );
+                    let in_active_battle = !in_match_transition_grace && sustained_battle_flow;
+
+                    let peak_iat = if in_active_battle {
                         micro.peak_rx_iat_ms.max(etw_snap.peak_udp_rx_iat_ms)
                     } else {
                         0
                     };
-                    let rx_gap_ms = tun_unanswered.max(peak_iat);
-                    let rx_jitter_ms = if sustained_battle_flow {
+                    let rx_gap_ms = if in_active_battle {
+                        tun_unanswered.max(peak_iat)
+                    } else {
+                        0
+                    };
+                    let rx_jitter_ms = if in_active_battle {
                         micro.rx_jitter_ms.max(etw_snap.udp_rx_jitter_ms)
                     } else {
                         0
@@ -1196,12 +1237,6 @@ impl BlackboxRecorder {
                     recent_1s_max_nic_rx = recent_1s_max_nic_rx.max(sys_delta.nic_rx_kbps);
                     recent_1s_max_nic_tx = recent_1s_max_nic_tx.max(sys_delta.nic_tx_kbps);
                     recent_1s_max_sched_hitch = recent_1s_max_sched_hitch.max(sched_hitch_ms);
-
-                    let mono_ms = started_t0.elapsed().as_millis() as u64;
-                    let in_match_transition_grace = is_in_match_transition_grace(
-                        mono_ms,
-                        sm_suppress_until.load(Ordering::Acquire),
-                    );
 
                     if recent_2s_micro_gaps.len() >= 20 {
                         recent_2s_micro_gaps.pop_front();
@@ -1214,16 +1249,34 @@ impl BlackboxRecorder {
                     ));
                     let micro_stutter_hits_2s = recent_2s_micro_gaps.iter().filter(|&&f| f).count();
 
-                    let battle_tx_iat_ms = if !in_match_transition_grace && sustained_battle_flow {
-                        micro.peak_tx_iat_ms
+                    // Separate active movement (>=10 large >=90B movement pkts/s -> 62ms threshold,
+                    // using isolated `peak_move_tx_iat_ms`) from standing still (33B idle heartbeats
+                    // naturally jitter to 57-60ms -> require >=72ms to prevent idle false alerts!).
+                    let actively_moving = move_tx_pkts_last_1s >= 10;
+                    let battle_tx_iat_ms = if in_active_battle {
+                        if actively_moving {
+                            micro.peak_move_tx_iat_ms.max(micro.peak_tx_iat_ms)
+                        } else {
+                            micro.peak_tx_iat_ms
+                        }
                     } else {
                         0
                     };
-                    recent_1s_max_tx_iat = recent_1s_max_tx_iat.max(battle_tx_iat_ms);
+                    let tx_starve_threshold = if actively_moving { 62 } else { 72 };
+                    let actionable_tx_iat = if battle_tx_iat_ms >= tx_starve_threshold {
+                        battle_tx_iat_ms
+                    } else {
+                        0
+                    };
+                    recent_1s_max_tx_iat = recent_1s_max_tx_iat.max(actionable_tx_iat);
                     if recent_2s_tx_starve.len() >= 20 {
                         recent_2s_tx_starve.pop_front();
                     }
-                    recent_2s_tx_starve.push_back(battle_tx_iat_ms >= 58);
+                    recent_2s_tx_starve.push_back(if actively_moving {
+                        battle_tx_iat_ms >= 58
+                    } else {
+                        battle_tx_iat_ms >= 70
+                    });
                     let tx_starve_hits_2s = recent_2s_tx_starve.iter().filter(|&&f| f).count();
 
                     let burst_q_kb = (micro.peak_burst_queue_bytes.div_ceil(1024)) as u32;
@@ -1291,9 +1344,14 @@ impl BlackboxRecorder {
                         rg.push_back((mono_ms, bucket));
                     }
 
-                    // Refresh live forensic extras (top processes + ETW bandwidth hogs) once per second
+                    // Refresh live forensic extras once per second (top_processes every 2s to halve CPU!)
                     if tick_idx.is_multiple_of(10) {
-                        let top_procs = sys_sampler.top_processes();
+                        let refresh_procs = tick_idx.is_multiple_of(20);
+                        let top_procs = if refresh_procs {
+                            Some(sys_sampler.top_processes())
+                        } else {
+                            None
+                        };
                         let bw_hogs = {
                             let eg = sm_etw.lock().unwrap_or_else(|e| e.into_inner());
                             let raw_pids = eg
@@ -1341,14 +1399,16 @@ impl BlackboxRecorder {
                         ex.recent_max_nic_rx_kbps = recent_1s_max_nic_rx;
                         ex.recent_max_nic_tx_kbps = recent_1s_max_nic_tx;
                         ex.recent_max_sched_hitch_ms = recent_1s_max_sched_hitch;
-                        ex.sustained_battle_flow = sustained_battle_flow;
+                        ex.sustained_battle_flow = in_active_battle;
                         recent_1s_max_rx_gap = 0;
                         recent_1s_max_rx_jitter = 0;
                         recent_1s_max_tx_iat = 0;
                         recent_1s_max_nic_rx = 0;
                         recent_1s_max_nic_tx = 0;
                         recent_1s_max_sched_hitch = 0;
-                        ex.top_processes = top_procs;
+                        if let Some(procs) = top_procs {
+                            ex.top_processes = procs;
+                        }
                         ex.bandwidth_hogs = bw_hogs;
                     }
 
@@ -1425,14 +1485,13 @@ impl BlackboxRecorder {
                                 "Son 2 saniyede {micro_stutter_hits_2s} kez mikro-takılma saptandı (RX boşluk={rx_gap_ms}ms, jitter={rx_jitter_ms}ms)"
                             ),
                         ));
-                    } else if !in_match_transition_grace
-                        && sustained_battle_flow
-                        && (battle_tx_iat_ms >= 62 || tx_starve_hits_2s >= 2)
+                    } else if in_active_battle
+                        && (battle_tx_iat_ms >= tx_starve_threshold || tx_starve_hits_2s >= 2)
                     {
                         auto_trigger = Some((
                             "tx_input_starvation".into(),
                             format!(
-                                "Aktif maç akışında istemci girdi paket aralığı {battle_tx_iat_ms}ms oldu (InputTimeBuffer 56ms aşıldı, hits={tx_starve_hits_2s})"
+                                "Aktif maç akışında istemci girdi paket aralığı {battle_tx_iat_ms}ms oldu (eşik={tx_starve_threshold}ms, hareket={actively_moving}, hits={tx_starve_hits_2s})"
                             ),
                         ));
                     } else if game_active && burst_q_kb >= BURST_FLOOD_THRESHOLD_KB {

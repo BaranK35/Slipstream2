@@ -1250,6 +1250,21 @@ pub struct ProcessItem {
 #[cfg(target_os = "windows")]
 pub fn get_running_processes() -> Vec<ProcessItem> {
     use std::mem;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    // Short 1200ms TTL cache collapses redundant CreateToolhelp32Snapshot kernel walks
+    // across UI watchdogs, standby polls, and priority managers without missing app launches.
+    static PROC_CACHE: OnceLock<Mutex<Option<(Instant, Vec<ProcessItem>)>>> = OnceLock::new();
+    let cache = PROC_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_millis(1200) {
+                return cached.clone();
+            }
+        }
+    }
+
     #[allow(non_snake_case)]
     #[repr(C)]
     struct PROCESSENTRY32W {
@@ -1295,6 +1310,9 @@ pub fn get_running_processes() -> Vec<ProcessItem> {
         }
     }
     unsafe { CloseHandle(snapshot) };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), procs.clone()));
+    }
     procs
 }
 
@@ -3749,14 +3767,28 @@ fn main() {
             }
 
             // Real-time live process and game detection watchdog (emits detected_processes_changed)
-            // Runs `Config::load` + `CreateToolhelp32Snapshot` strictly on `spawn_blocking` so
-            // Tokio async worker threads never stall.
+            // Zero-CPU while hidden in tray or during active combat quiesce; when the UI window is
+            // visible, refreshes on `spawn_blocking` every 4s (and immediately within 1.5s of reopen).
             let app_handle_for_proc = app.handle().clone();
             let dir_for_proc = dir.clone();
             tauri::async_runtime::spawn(async move {
                 let mut last_detected: Option<Vec<String>> = None;
+                let mut last_scan: Option<std::time::Instant> = None;
                 loop {
-                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let is_visible = app_handle_for_proc
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if !is_visible || native_engine::process_tracker::is_combat_quiesced() {
+                        continue;
+                    }
+                    if let Some(ts) = last_scan {
+                        if ts.elapsed() < Duration::from_millis(4000) {
+                            continue;
+                        }
+                    }
+                    last_scan = Some(std::time::Instant::now());
                     let dir_cl = dir_for_proc.clone();
                     let current = match tokio::task::spawn_blocking(move || {
                         let cfg = engine::Config::load(&dir_cl);

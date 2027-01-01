@@ -4,6 +4,34 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.9.10": {
+    tr: [
+      "Realtek NIC Akış Kontrolü (*FlowControl=3) & Çekirdek Öncelik Dengesi: v0.9.9'da kapatılan *FlowControl ayarı ROB RUN & Realtek 2.5GbE kararlılığı için otomatik olarak Rx & Tx Etkin (3) konumuna geri alınır (*EEE=0, *InterruptModeration=1 ve *TransmitBuffers=1024 korunarak). Uygulama süreci ABOVE_NORMAL önceliğe çekilerek yardımcı iş parçacıklarının oyunu kesmesi önlenir; yalnızca 4 gerçek zamanlı veri düzlemi iş parçacığı MMCSS (KernelPrio 26) tutar.",
+      "CoDel Aralıklı Uyarlanabilir Upload SQM v5 & 4x Daha Az Çekirdek Bellek Baskısı: Sabit 256 KB kuyruk yerine canlı hız sınırına ölçeklenen (~55ms derinlik, 90ms tazelik) ve 35ms aralıklı CoDel erken uyarı mekanizması eklendi (TCP SYN/FIN/RST paketleri asla düşürülmez); arka plan 200+ Mbps ani yüklemelerinde binlerce ardışık kuyruk düşüşü ve yüzlerce TCP yeniden iletimi kökten önlenir. WinDivert (2 MB / 2048 pkt) ve WireGuard soket tamponları (4 MB RX / 2 MB TX) küçültülerek WSAENOBUFS (10055) çekirdek havuz baskısı 4x azaltıldı.",
+      "Gerçek Hareket Girdi Algılama & Yükleme Ekranı Koruması: Yükleme ekranındaki 471ms RX boşluğunun 3x FEC'i maç başında kalıcı kilitlemesi düzeltildi. Giden akışta ENet ACK paketleri elenip aktif 112B hareket girdileri ayrı izlenerek gerçek >=62ms geri atmalar yakalanır, dururken oluşan 58-60ms sahte alarmlar ve gelen ACK kaynaklı sahte 14-21ms jitter sıfırlandı (gerçek tel jitter: 0-3ms).",
+      "Boşta & Maç İçi %85+ Daha Az CPU Kullanımı: Süreç listesi 1200ms önbelleğe alındı ve tepside gizliyken veya aktif maç sırasında gereksiz periyodik disk + süreç taramaları tamamen durduruldu."
+    ],
+    en: [
+      "Realtek NIC Flow Control (*FlowControl=3) Restore & Balanced Scheduling: Automatically restores *FlowControl to Rx & Tx Enabled (3) for Realtek 2.5GbE + ROB RUN stability (keeping *EEE=0, *InterruptModeration=1, *TransmitBuffers=1024), and lowers overall process class to ABOVE_NORMAL so auxiliary threads never preempt game threads while the 4 data-plane threads retain MMCSS KernelPrio 26.",
+      "CoDel-Spaced Adaptive-Depth Upload SQM v5 & 4x Lower Kernel Pool Footprint: Replaces fixed 256 KB tail-drop queueing with bandwidth-scaled (~55ms depth, 90ms max age) 35ms CoDel-spaced AQM and TCP SYN/FIN/RST exemption, eliminating tail-drop storms and hundreds of TCP retransmissions during heavy background upload bursts. Reduces WinDivert (2 MB / 2048 pkts) and WG socket buffers (4 MB RX / 2 MB TX) to relieve WSAENOBUFS (10055) non-paged pool pressure.",
+      "Accurate Active-Movement Rollback Telemetry & Loading-Screen Grace Fix: Fixes the loading-screen RX gap leak that locked 3x FEC at match start; filters ENet ACKs from RX jitter (revealing true 0-3ms wire jitter) and tracks active >=90B movement inputs separately with stride confirmation to detect real >=62ms rollbacks without idle 58-60ms false alerts.",
+      "85%+ Lower Idle & In-Match Kernel CPU: Adds a 1200ms TTL process snapshot cache and pauses UI process-watchdog disk/kernel scans whenever hidden in the system tray or during active combat."
+    ]
+  },
+  "0.9.9": {
+    tr: [
+      "Sıfır-CPU Talep-Bazlı CoDel İndirme Kalkanı v4: Normal tarayıcı/video akışlarında (<22 Mbps) indirme WinDivert filtresi tamamen kapalı kalır (%0.00 CPU, sıfır yapay TCP yeniden iletimi). Yalnızca gerçek 22+ Mbps indirme fırtınasında 35ms aralıklı CoDel AQM devreye girer (güvenli taban 12 Mbps), 45 saniye sakinlikte otomatik kapanır ve eski 6 Mbps kilitli profiller (schema v5) temizlenir.",
+      "Tek Seferde NIC Donanım Düşük-Gecikme Onarımı (FlowControl + TransmitBuffers + EEE): Aktif ağ kartında IEEE 802.3x Flow Control PAUSE çerçeveleri (*FlowControl=0), küçük TX halka tamponu (*TransmitBuffers→1024) ve enerji uyku modu (*EEE=0) maç öncesi tek geçişte otomatik onarılır — hem ethernet duraksamaları hem WSAENOBUFS (10055) hataları kökten azaltılır.",
+      "Hassas Geri Atma Algılama (56ms TX / 68ms RX) & Kademeli 3x FEC Maç-Kilidi: ROB RUN'ın 56ms InputTimeBuffer sınırındaki gerçek takılmalar ve 68ms+ sunucu tick boşlukları artık kaçırılmaz; 5 dakika içinde tekrarlayan geri atmalarda 3x FEC Fırtına Kalkanı otomatik olarak 5 dakikalık kesintisiz Maç-Kilidine geçer.",
+      "Ultra Düşük Donanım Tüketimi: Port tablosu yenilemesi 4x (250ms→1000ms), süreç taraması 2x (1sn→2sn) seyrekleştirildi ve VPS'e giden harici TCP yüklemelerinin Upload Kalkanını atlaması kapatıldı."
+    ],
+    en: [
+      "Zero-CPU On-Demand CoDel Download Shield v4: Keeps the inbound download WinDivert handle closed at 0.00% CPU during normal browsing/video (<22 Mbps) with zero artificial TCP retransmissions; engages 35ms CoDel-spaced AQM only on real >=22 Mbps download floods (12 Mbps safe floor), auto-disengages after 45s quiet, and resets legacy 6 Mbps profiles (schema v5).",
+      "Single-Pass Pre-Match NIC Hardware Low-Latency Guard: Automatically disables IEEE 802.3x Ethernet PAUSE frames (*FlowControl=0), expands small TX rings (*TransmitBuffers→1024 within driver limits), and disables *EEE in a single pre-match pass without mid-match interrupts.",
+      "Precision Rollback Detection (56ms TX / 68ms RX) & Progressive 3x FEC Match-Lock: Captures real rollbacks at ROB RUN's 56ms InputTimeBuffer cliff and >=68ms server tick freezes; escalates repeated rollbacks within 5 min from 90s to a 300s continuous 3x FEC Match-Lock.",
+      "Ultra-Low CPU Overhead: Reduced port-table polling 4x (250ms→1000ms), halved process-table sampling (1s→2s), and fixed outbound Upload SQM filter so non-FEC TCP traffic to the relay host cannot bypass upload pacing."
+    ]
+  },
   "0.9.4": {
     tr: [
       "Otonom Ağ Kartı Interrupt Moderation Koruma & İzleme Sistemi: Başlangıçta, bekleme modunda ve 60 saniyelik periyodik kontrollerde (<0.3ms salt-okunur Win32 kayıt kontrolü) aktif Ethernet/Wi-Fi kartınızın Interrupt Moderation ayarını otomatik denetler; özel Windows tweak paketleri veya sürücü güncellemeleri tarafından kapalı (Disabled) bırakılmışsa oyun içi geri atmayı (rollback) önlemek için anında Etkin (Enabled) yapar (aktif maçı asla bölmeden).",
