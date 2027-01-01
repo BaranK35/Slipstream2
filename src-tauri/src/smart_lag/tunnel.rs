@@ -2207,20 +2207,22 @@ fn send_wg_to_slot(
 ) -> bool {
     const WSAENOBUFS: i32 = 10055;
     let send_with_retry = |payload: &[u8]| -> Result<usize, std::io::Error> {
-        // Layer 3: ZERO thread::sleep() on realtime smartlag-tx! Use non-sleeping spin -> yield.
+        // Progressive zero-drop retry for transient WouldBlock / WSAENOBUFS (10055) under LAN bursts
         let mut last_err = None;
-        for attempt in 0..3u8 {
+        for attempt in 0..6u8 {
             match slot.sock.send_to(payload, slot.endpoint) {
                 Ok(n) => return Ok(n),
                 Err(e)
-                    if attempt < 2
+                    if attempt < 5
                         && (e.kind() == ErrorKind::WouldBlock
                             || e.raw_os_error() == Some(WSAENOBUFS)) =>
                 {
-                    if attempt == 0 {
+                    if attempt < 2 {
                         std::hint::spin_loop();
-                    } else {
+                    } else if attempt < 4 {
                         thread::yield_now();
+                    } else {
+                        thread::sleep(Duration::from_micros(250));
                     }
                     last_err = Some(e);
                 }

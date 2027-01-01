@@ -596,7 +596,11 @@ struct LiveForensicExtras {
     max_tx_iat_ms: u32,
     active_inner_mtu: u16,
     recent_max_rx_gap_ms: u32,
+    recent_max_rx_jitter_ms: u16,
+    recent_max_tx_iat_ms: u32,
+    recent_max_nic_rx_kbps: u32,
     recent_max_nic_tx_kbps: u32,
+    recent_max_sched_hitch_ms: u16,
     sustained_battle_flow: bool,
     bg_shaper_active: bool,
     bg_shaper_cap_kbps: u32,
@@ -1033,7 +1037,11 @@ impl BlackboxRecorder {
                 let mut recent_2s_micro_gaps: VecDeque<bool> = VecDeque::with_capacity(24);
                 let mut recent_2s_tx_starve: VecDeque<bool> = VecDeque::with_capacity(24);
                 let mut recent_1s_max_rx_gap: u32 = 0;
+                let mut recent_1s_max_rx_jitter: u16 = 0;
+                let mut recent_1s_max_tx_iat: u32 = 0;
+                let mut recent_1s_max_nic_rx: u32 = 0;
                 let mut recent_1s_max_nic_tx: u32 = 0;
+                let mut recent_1s_max_sched_hitch: u16 = 0;
                 let mut tun_tx_burst_start_ms: u64 = 0;
                 let mut last_tick = Instant::now();
                 let mut tick_idx: u64 = 0;
@@ -1184,7 +1192,10 @@ impl BlackboxRecorder {
                         0
                     };
                     recent_1s_max_rx_gap = recent_1s_max_rx_gap.max(rx_gap_ms);
+                    recent_1s_max_rx_jitter = recent_1s_max_rx_jitter.max(rx_jitter_ms);
+                    recent_1s_max_nic_rx = recent_1s_max_nic_rx.max(sys_delta.nic_rx_kbps);
                     recent_1s_max_nic_tx = recent_1s_max_nic_tx.max(sys_delta.nic_tx_kbps);
+                    recent_1s_max_sched_hitch = recent_1s_max_sched_hitch.max(sched_hitch_ms);
 
                     let mono_ms = started_t0.elapsed().as_millis() as u64;
                     let in_match_transition_grace = is_in_match_transition_grace(
@@ -1208,6 +1219,7 @@ impl BlackboxRecorder {
                     } else {
                         0
                     };
+                    recent_1s_max_tx_iat = recent_1s_max_tx_iat.max(battle_tx_iat_ms);
                     if recent_2s_tx_starve.len() >= 20 {
                         recent_2s_tx_starve.pop_front();
                     }
@@ -1324,10 +1336,18 @@ impl BlackboxRecorder {
                         ex.max_tx_iat_ms = battle_tx_iat_ms;
                         ex.active_inner_mtu = micro.active_inner_mtu;
                         ex.recent_max_rx_gap_ms = recent_1s_max_rx_gap;
+                        ex.recent_max_rx_jitter_ms = recent_1s_max_rx_jitter;
+                        ex.recent_max_tx_iat_ms = recent_1s_max_tx_iat;
+                        ex.recent_max_nic_rx_kbps = recent_1s_max_nic_rx;
                         ex.recent_max_nic_tx_kbps = recent_1s_max_nic_tx;
+                        ex.recent_max_sched_hitch_ms = recent_1s_max_sched_hitch;
                         ex.sustained_battle_flow = sustained_battle_flow;
                         recent_1s_max_rx_gap = 0;
+                        recent_1s_max_rx_jitter = 0;
+                        recent_1s_max_tx_iat = 0;
+                        recent_1s_max_nic_rx = 0;
                         recent_1s_max_nic_tx = 0;
+                        recent_1s_max_sched_hitch = 0;
                         ex.top_processes = top_procs;
                         ex.bandwidth_hogs = bw_hogs;
                     }
@@ -1650,9 +1670,12 @@ impl BlackboxRecorder {
         ex.last_auto_heal = last_auto_heal;
     }
 
-    /// Returns live 1Hz signals for `AutoHealer`:
-    /// `(gw_losses, isp_losses, isp_spike_ms, recent_max_rx_gap_ms, recent_max_nic_tx_kbps, sustained_battle_flow)`.
-    pub fn latest_auto_heal_signals(&self) -> (u8, u8, u16, u32, u32, bool) {
+    /// Returns full live 1Hz signals for `AutoHealer v3`:
+    /// `(gw_losses, isp_losses, isp_spike_ms, rx_gap_ms, rx_jitter_ms, tx_iat_ms, nic_rx_kbps, nic_tx_kbps, sched_hitch_ms, battle_flow, culprit_proc)`.
+    #[allow(clippy::type_complexity)]
+    pub fn latest_auto_heal_signals(
+        &self,
+    ) -> (u8, u8, u16, u32, u16, u32, u32, u32, u16, bool, Option<String>) {
         let (gw_losses, isp_losses, isp_spike_ms) = {
             let p = self.probes.lock().unwrap_or_else(|e| e.into_inner());
             let spike = p
@@ -1661,15 +1684,42 @@ impl BlackboxRecorder {
                 .unwrap_or(0);
             (p.recent_gw_losses, p.recent_isp_losses, spike)
         };
-        let (rx_gap, nic_tx, battle) = {
+        let (rx_gap, rx_jit, tx_iat, nic_rx, nic_tx, hitch, battle, culprit) = {
             let ex = self.extras.lock().unwrap_or_else(|e| e.into_inner());
+            let hog = ex
+                .bandwidth_hogs
+                .iter()
+                .find(|h| {
+                    let low = h.name.to_ascii_lowercase();
+                    !low.contains("rob run")
+                        && !low.contains("roblox")
+                        && !low.contains("slipstream")
+                })
+                .map(|h| h.name.clone());
             (
                 ex.recent_max_rx_gap_ms,
+                ex.recent_max_rx_jitter_ms,
+                ex.recent_max_tx_iat_ms,
+                ex.recent_max_nic_rx_kbps,
                 ex.recent_max_nic_tx_kbps,
+                ex.recent_max_sched_hitch_ms,
                 ex.sustained_battle_flow,
+                hog,
             )
         };
-        (gw_losses, isp_losses, isp_spike_ms, rx_gap, nic_tx, battle)
+        (
+            gw_losses,
+            isp_losses,
+            isp_spike_ms,
+            rx_gap,
+            rx_jit,
+            tx_iat,
+            nic_rx,
+            nic_tx,
+            hitch,
+            battle,
+            culprit,
+        )
     }
 
     /// Returns the latest 1Hz `(direct_game_ms, tunnel_game_ms, active_target_icmp_blocked)`

@@ -44,10 +44,20 @@ pub const DEFAULT_BG_CAP_KBPS: u32 = 8_000;
 pub const MIN_BG_CAP_KBPS: u32 = 2_000;
 pub const MAX_BG_CAP_KBPS: u32 = 24_000;
 
+/// Default background download AQM ceiling (`25 Mbps` keeps YouTube 4K / Twitch / Discord streams
+/// at 0.0ms delay while clamping 50–461 Mbps Chrome/Steam/Windows Update bursts before they flood
+/// the ISP downlink queue or Realtek NIC RX DPC ring).
+pub const DEFAULT_DL_CAP_KBPS: u32 = 25_000;
+pub const MIN_DL_CAP_KBPS: u32 = 6_000;
+pub const MAX_DL_CAP_KBPS: u32 = 50_000;
+
 /// WinDivert priority strictly below DPI (`1000`) and DNS Shield (`500`).
 const BG_SHAPER_PRIORITY: i16 = 400;
+const BG_DL_SHAPER_PRIORITY: i16 = 390;
 /// Maximum burst credit (`10 KB` ≈ 7 standard 1460B packets) prevents micro-bursts hitting ISP policer.
 const MAX_BURST_CREDIT_BYTES: f64 = 10_240.0;
+/// Inbound AQM download burst credit (`48 KB`) absorbs normal web/video bursts at 0.0ms delay.
+const MAX_DL_BURST_CREDIT_BYTES: f64 = 49_152.0;
 /// Bounded AQM queue cap (`256 KB` ≈ 110ms at 18 Mbps).
 const MAX_QUEUE_BYTES: usize = 262_144;
 /// Maximum age of a queued background packet before AQM head purge (`160 ms`).
@@ -99,6 +109,81 @@ pub struct BgShaperStats {
     pub lso_split_packets: u64,
     pub max_queued_frame_bytes: u32,
     pub paced_bytes: u64,
+    pub dl_active: bool,
+    pub dl_cap_kbps: u32,
+    pub dl_policed_packets: u64,
+    pub dl_dropped_packets: u64,
+    pub dl_bytes: u64,
+}
+
+/// Zero-queue inbound AQM token-bucket policer for `> 400B` background downloads (`chrome.exe`,
+/// `steam.exe`, Windows Update). Passes normal traffic up to `cap_kbps` in 0.000ms and cleanly
+/// drops excess bulk segments so TCP BBR/CUBIC & QUIC back off before saturating ISP/NIC RX rings.
+#[derive(Debug)]
+pub(crate) struct InboundDownloadPolicer {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl InboundDownloadPolicer {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            tokens: MAX_DL_BURST_CREDIT_BYTES,
+            last_refill: now,
+        }
+    }
+
+    #[inline]
+    fn bytes_per_sec(cap_kbps: u32) -> f64 {
+        let clamped = cap_kbps.clamp(MIN_DL_CAP_KBPS, MAX_DL_CAP_KBPS) as f64;
+        (clamped * 1000.0) / 8.0
+    }
+
+    /// Returns `true` if the packet should pass immediately (0.000ms), or `false` to AQM-drop.
+    /// TCP SYN/FIN/RST control frames are NEVER dropped.
+    pub(crate) fn allow_or_aqm_drop(
+        &mut self,
+        pkt: &[u8],
+        now: Instant,
+        cap_kbps: u32,
+    ) -> bool {
+        if is_tcp_control_packet(pkt) {
+            return true;
+        }
+        let dt = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        if dt > 0.0 {
+            self.last_refill = now;
+            let added = dt * Self::bytes_per_sec(cap_kbps);
+            self.tokens = (self.tokens + added).min(MAX_DL_BURST_CREDIT_BYTES);
+        }
+        let cost = pkt.len() as f64;
+        if self.tokens >= cost {
+            self.tokens -= cost;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn is_tcp_control_packet(pkt: &[u8]) -> bool {
+    if pkt.len() < 20 {
+        return false;
+    }
+    match pkt[0] >> 4 {
+        4 if pkt[9] == 6 => {
+            let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+            if ihl >= 20 && pkt.len() >= ihl + 14 {
+                let flags = pkt[ihl + 13];
+                // SYN (0x02) | FIN (0x01) | RST (0x04)
+                return (flags & 0x07) != 0;
+            }
+            false
+        }
+        6 if pkt.len() >= 54 && pkt[6] == 6 => (pkt[53] & 0x07) != 0,
+        _ => false,
+    }
 }
 
 /// Pure deficit-safe token bucket (unit-tested independently of WinDivert).
@@ -515,10 +600,75 @@ pub(crate) fn build_shaper_filters(physical_if_index: u32) -> (String, String) {
     (primary, fallback)
 }
 
+/// Lock-free (`0.0 µs`) inbound game & Kefir direct-infra exemption predicate:
+/// - Exempts active game server `/24` (`src` IP) and all 30 Kefir infra subnets (`src` IP)
+/// - Exempts ANY inbound IPv4/IPv6 TCP or UDP packet whose `dst_port` belongs to an active game PID
+///   (or Slipstream's own PID).
+#[inline]
+pub(crate) fn is_inbound_packet_game_exempt(
+    pkt: &[u8],
+    exempt_prefix24: u32,
+    exempt_tcp_ports: &[AtomicU64; 1024],
+    exempt_udp_ports: &[AtomicU64; 1024],
+) -> bool {
+    if pkt.len() < 20 {
+        return false;
+    }
+    match pkt[0] >> 4 {
+        4 => {
+            let src = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+            if (exempt_prefix24 != 0 && encode_prefix24(src) == exempt_prefix24)
+                || is_kefir_direct_infra_ip(src)
+            {
+                return true;
+            }
+            let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+            if ihl < 20 || pkt.len() < ihl + 4 {
+                return false;
+            }
+            let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+            match pkt[9] {
+                6 => test_port_bit(exempt_tcp_ports, dst_port),
+                17 => test_port_bit(exempt_udp_ports, dst_port),
+                _ => false,
+            }
+        }
+        6 if pkt.len() >= 44 => {
+            let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
+            match pkt[6] {
+                6 => test_port_bit(exempt_tcp_ports, dst_port),
+                17 => test_port_bit(exempt_udp_ports, dst_port),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Builds the inbound bulk-download AQM WinDivert filter (strictly >400B background packets only;
+/// leaves all small ACKs/handshakes/VoIP/Discord voice/DNS/WireGuard/ROB-RUN/LAN untouched at 0.0µs).
+pub(crate) fn build_dl_shaper_filter(physical_if_index: u32) -> String {
+    format!(
+        "inbound and !loopback and !impostor and ifIdx == {physical_if_index} \
+         and ((ip \
+              and ip.SrcAddr != 89.144.10.75 \
+              and (ip.SrcAddr < 178.107.10.0 or ip.SrcAddr > 178.107.15.255) \
+              and (ip.SrcAddr < 192.168.0.0 or ip.SrcAddr > 192.168.255.255) \
+              and (ip.SrcAddr < 10.0.0.0 or ip.SrcAddr > 10.255.255.255) \
+              and (ip.SrcAddr < 172.16.0.0 or ip.SrcAddr > 172.31.255.255) \
+              and ip.SrcAddr != 1.1.1.1 and ip.SrcAddr != 8.8.8.8 and ip.SrcAddr != 9.9.9.9) \
+             or ipv6) \
+         and ((tcp and tcp.PayloadLength > 400) \
+              or (udp and udp.PayloadLength > 400 and udp.SrcPort != 2408 and udp.SrcPort != 27089 and udp.SrcPort != 27090 and udp.SrcPort != 53))"
+    )
+}
+
 pub struct BgUploadShaper {
     handle: Arc<WinDivertHandle>,
+    dl_handle: Option<Arc<WinDivertHandle>>,
     stop_flag: Arc<AtomicBool>,
     cap_kbps: Arc<AtomicU32>,
+    dl_cap_kbps: Arc<AtomicU32>,
     exempt_game_prefix24: Arc<AtomicU32>,
     exempt_pids: Arc<Mutex<HashSet<u32>>>,
     exempt_tcp_ports: Arc<[AtomicU64; 1024]>,
@@ -531,8 +681,12 @@ pub struct BgUploadShaper {
     bypassed_game_packets: Arc<AtomicU64>,
     lso_split_packets: Arc<AtomicU64>,
     paced_bytes: Arc<AtomicU64>,
+    dl_policed_packets: Arc<AtomicU64>,
+    dl_dropped_packets: Arc<AtomicU64>,
+    dl_bytes: Arc<AtomicU64>,
     recv_thread: Option<JoinHandle<()>>,
     tx_thread: Option<JoinHandle<()>>,
+    dl_thread: Option<JoinHandle<()>>,
     port_thread: Option<JoinHandle<()>>,
     stopped: bool,
 }
@@ -542,6 +696,20 @@ impl BgUploadShaper {
         dll_path: &Path,
         physical_if_index: u32,
         initial_cap_kbps: u32,
+    ) -> Result<Self, String> {
+        Self::start_bidirectional(
+            dll_path,
+            physical_if_index,
+            initial_cap_kbps,
+            DEFAULT_DL_CAP_KBPS,
+        )
+    }
+
+    pub fn start_bidirectional(
+        dll_path: &Path,
+        physical_if_index: u32,
+        initial_cap_kbps: u32,
+        initial_dl_cap_kbps: u32,
     ) -> Result<Self, String> {
         if physical_if_index == 0 {
             return Err("Geçersiz fiziksel ağ arayüzü indeksi (0)".into());
@@ -578,6 +746,9 @@ impl BgUploadShaper {
         let cap_kbps = Arc::new(AtomicU32::new(
             initial_cap_kbps.clamp(MIN_BG_CAP_KBPS, MAX_BG_CAP_KBPS),
         ));
+        let dl_cap_kbps = Arc::new(AtomicU32::new(
+            initial_dl_cap_kbps.clamp(MIN_DL_CAP_KBPS, MAX_DL_CAP_KBPS),
+        ));
         let exempt_game_prefix24 = Arc::new(AtomicU32::new(0));
         let mut initial_pids = HashSet::with_capacity(8);
         initial_pids.insert(std::process::id());
@@ -598,6 +769,9 @@ impl BgUploadShaper {
         let bypassed_game_packets = Arc::new(AtomicU64::new(0));
         let lso_split_packets = Arc::new(AtomicU64::new(0));
         let paced_bytes = Arc::new(AtomicU64::new(0));
+        let dl_policed_packets = Arc::new(AtomicU64::new(0));
+        let dl_dropped_packets = Arc::new(AtomicU64::new(0));
+        let dl_bytes = Arc::new(AtomicU64::new(0));
 
         // 0) Background 250ms read-only game-PID socket port bitset refresher (0 OpenProcess!)
         let p_stop = Arc::clone(&stop_flag);
@@ -803,18 +977,111 @@ impl BgUploadShaper {
             }
         };
 
+        // 3) Independent Inbound Background Download AQM Shield (clamps 50–461 Mbps Chrome/Steam
+        //    download floods before ISP downlink bufferbloat or NIC RX DPC storms occur!).
+        let dl_filter = build_dl_shaper_filter(physical_if_index);
+        let (dl_handle, dl_thread) = match api.open(
+            &dl_filter,
+            WINDIVERT_LAYER_NETWORK,
+            BG_DL_SHAPER_PRIORITY,
+            0,
+        ) {
+            Ok(dh) => {
+                dh.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 8192);
+                dh.set_param(WINDIVERT_PARAM_QUEUE_TIME, 500);
+                dh.set_param(WINDIVERT_PARAM_QUEUE_SIZE, 8 * 1024 * 1024);
+                let dh_arc = Arc::new(dh);
+                let d_handle = Arc::clone(&dh_arc);
+                let d_stop = Arc::clone(&stop_flag);
+                let d_cap = Arc::clone(&dl_cap_kbps);
+                let d_exempt = Arc::clone(&exempt_game_prefix24);
+                let d_tcp = Arc::clone(&exempt_tcp_ports);
+                let d_udp = Arc::clone(&exempt_udp_ports);
+                let d_bypassed = Arc::clone(&bypassed_game_packets);
+                let d_policed = Arc::clone(&dl_policed_packets);
+                let d_dropped = Arc::clone(&dl_dropped_packets);
+                let d_bytes = Arc::clone(&dl_bytes);
+
+                let jh = thread::Builder::new()
+                    .name("smartlag-bg-dl".into())
+                    .spawn(move || {
+                        #[cfg(target_os = "windows")]
+                        unsafe {
+                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                        }
+                        let mut buf = vec![0u8; RECV_BUF_BYTES];
+                        let mut addr = WinDivertAddress::default();
+                        let mut policer = InboundDownloadPolicer::new(Instant::now());
+
+                        while !d_stop.load(Ordering::Acquire) {
+                            match d_handle.recv(&mut buf, &mut addr) {
+                                Ok(n) if n > 0 => {
+                                    let pkt = &buf[..n];
+                                    let ex_pref = d_exempt.load(Ordering::Relaxed);
+                                    if is_inbound_packet_game_exempt(
+                                        pkt, ex_pref, &d_tcp, &d_udp,
+                                    ) {
+                                        let _ = d_handle.send(pkt, &addr);
+                                        d_bypassed.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                    d_policed.fetch_add(1, Ordering::Relaxed);
+                                    let cap = d_cap.load(Ordering::Relaxed);
+                                    if policer.allow_or_aqm_drop(pkt, Instant::now(), cap) {
+                                        if d_handle.send(pkt, &addr).is_ok() {
+                                            d_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                                        }
+                                    } else {
+                                        d_dropped.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(code) => {
+                                    if d_stop.load(Ordering::Acquire)
+                                        || code == 995
+                                        || code == 6
+                                        || code == 232
+                                    {
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(2));
+                                }
+                            }
+                        }
+                    })
+                    .ok();
+                if jh.is_some() {
+                    (Some(dh_arc), jh)
+                } else {
+                    dh_arc.close();
+                    (None, None)
+                }
+            }
+            Err(e) => {
+                crate::diag::warn(
+                    "smartlag",
+                    &format!("İndirme AQM kalkanı açılamadı ({e}); upload kalkanı tek başına aktif"),
+                );
+                (None, None)
+            }
+        };
+
         let init_mbps = (cap_kbps.load(Ordering::Relaxed) as f32) / 1000.0;
+        let init_dl_mbps = (dl_cap_kbps.load(Ordering::Relaxed) as f32) / 1000.0;
         crate::diag::info(
             "smartlag",
             &format!(
-                "Çekirdek Arka Plan Upload İzolasyon Kalkanı v2 aktif (NIC ifIdx={physical_if_index}, limit={init_mbps:.1} Mbps, Oyun-PID + LSOv2 koruma)"
+                "Çekirdek Çift Yönlü SQM Kalkanı v3 aktif (NIC ifIdx={physical_if_index}, ↑{init_mbps:.1} Mbps / ↓{init_dl_mbps:.1} Mbps, DL={}, Oyun-PID + LSOv2 koruma)",
+                dl_handle.is_some()
             ),
         );
 
         Ok(Self {
             handle,
+            dl_handle,
             stop_flag,
             cap_kbps,
+            dl_cap_kbps,
             exempt_game_prefix24,
             exempt_pids,
             exempt_tcp_ports,
@@ -827,8 +1094,12 @@ impl BgUploadShaper {
             bypassed_game_packets,
             lso_split_packets,
             paced_bytes,
+            dl_policed_packets,
+            dl_dropped_packets,
+            dl_bytes,
             recv_thread: Some(recv_thread),
             tx_thread: Some(tx_thread),
+            dl_thread,
             port_thread,
             stopped: false,
         })
@@ -838,6 +1109,11 @@ impl BgUploadShaper {
         let clamped = cap_kbps.clamp(MIN_BG_CAP_KBPS, MAX_BG_CAP_KBPS);
         self.cap_kbps.store(clamped, Ordering::Relaxed);
         self.cv.notify_one();
+    }
+
+    pub fn set_dl_cap_kbps(&self, dl_cap_kbps: u32) {
+        let clamped = dl_cap_kbps.clamp(MIN_DL_CAP_KBPS, MAX_DL_CAP_KBPS);
+        self.dl_cap_kbps.store(clamped, Ordering::Relaxed);
     }
 
     #[allow(dead_code)]
@@ -881,8 +1157,9 @@ impl BgUploadShaper {
             .lock()
             .map(|q| q.max_frame_bytes)
             .unwrap_or(0);
+        let active = !self.stopped && !self.stop_flag.load(Ordering::Relaxed);
         BgShaperStats {
-            active: !self.stopped && !self.stop_flag.load(Ordering::Relaxed),
+            active,
             cap_kbps: self.cap_kbps.load(Ordering::Relaxed),
             shaped_packets: self.shaped_packets.load(Ordering::Relaxed),
             dropped_excess_packets: self.dropped_excess_packets.load(Ordering::Relaxed),
@@ -890,6 +1167,11 @@ impl BgUploadShaper {
             lso_split_packets: self.lso_split_packets.load(Ordering::Relaxed),
             max_queued_frame_bytes,
             paced_bytes: self.paced_bytes.load(Ordering::Relaxed),
+            dl_active: active && self.dl_handle.is_some(),
+            dl_cap_kbps: self.dl_cap_kbps.load(Ordering::Relaxed),
+            dl_policed_packets: self.dl_policed_packets.load(Ordering::Relaxed),
+            dl_dropped_packets: self.dl_dropped_packets.load(Ordering::Relaxed),
+            dl_bytes: self.dl_bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -900,6 +1182,9 @@ impl BgUploadShaper {
         self.stopped = true;
         self.stop_flag.store(true, Ordering::SeqCst);
         self.handle.close();
+        if let Some(ref dh) = self.dl_handle {
+            dh.close();
+        }
         self.cv.notify_all();
         self.port_cv.notify_all();
         if let Some(jh) = self.recv_thread.take() {
@@ -907,6 +1192,9 @@ impl BgUploadShaper {
         }
         if let Some(jh) = self.tx_thread.take() {
             crate::diag::join_timeout(jh, Duration::from_millis(500), "smartlag-bg-tx");
+        }
+        if let Some(jh) = self.dl_thread.take() {
+            crate::diag::join_timeout(jh, Duration::from_millis(500), "smartlag-bg-dl");
         }
         if let Some(jh) = self.port_thread.take() {
             crate::diag::join_timeout(jh, Duration::from_millis(400), "smartlag-bg-ports");
@@ -1019,5 +1307,67 @@ mod tests {
         let (primary, fallback) = build_shaper_filters(12);
         assert!(!primary.contains("!("));
         assert!(fallback.contains("ifIdx == 12"));
+
+        let dl_flt = build_dl_shaper_filter(12);
+        assert!(dl_flt.contains("inbound") && dl_flt.contains("ifIdx == 12"));
+        assert!(!dl_flt.contains("!("));
+    }
+
+    #[test]
+    fn test_inbound_download_aqm_policer_clamps_flood_and_exempts_games_and_tcp_syn() {
+        let t0 = Instant::now();
+        let mut pol = InboundDownloadPolicer::new(t0);
+        let mut bulk = vec![0u8; 1460];
+        bulk[0] = 0x45;
+        bulk[9] = 6; // TCP PSH/ACK (not SYN/FIN/RST)
+        bulk[33] = 0x18;
+
+        // First ~48 KB burst passes in 0.0ms, then excess bulk packets are AQM-dropped
+        let mut passed = 0usize;
+        let mut dropped = 0usize;
+        for _ in 0..80 {
+            if pol.allow_or_aqm_drop(&bulk, t0, 10_000) {
+                passed += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        assert!((30..=36).contains(&passed), "48KB burst should pass ~33 frames, got {passed}");
+        assert!(dropped > 40, "Excess flood beyond 48KB burst must be AQM-dropped, got {dropped}");
+
+        // TCP SYN/FIN/RST control frame MUST ALWAYS pass even when bucket is empty
+        let mut syn = bulk.clone();
+        syn[33] = 0x02;
+        assert!(pol.allow_or_aqm_drop(&syn, t0, 10_000));
+
+        // Inbound Game-PID dst_port & Kefir src_ip MUST bypass in 0.0µs
+        let tcp_bits: [AtomicU64; 1024] = std::array::from_fn(|_| AtomicU64::new(0));
+        let udp_bits: [AtomicU64; 1024] = std::array::from_fn(|_| AtomicU64::new(0));
+        let mut raw_t = [0u64; 1024];
+        set_raw_port_bit(&mut raw_t, 55111);
+        for i in 0..1024 {
+            tcp_bits[i].store(raw_t[i], Ordering::Relaxed);
+        }
+        let ex_pref = encode_prefix24(Ipv4Addr::new(128, 116, 44, 33));
+
+        // Inbound packet FROM Kefir sops server -> exempt
+        let mut from_kefir = vec![0u8; 1000];
+        from_kefir[0] = 0x45;
+        from_kefir[9] = 6;
+        from_kefir[12..16].copy_from_slice(&[5, 188, 179, 236]);
+        assert!(is_inbound_packet_game_exempt(&from_kefir, ex_pref, &tcp_bits, &udp_bits));
+
+        // Inbound packet TO Game PID local TCP port 55111 -> exempt
+        let mut to_game = vec![0u8; 1000];
+        to_game[0] = 0x45;
+        to_game[9] = 6;
+        to_game[12..16].copy_from_slice(&[142, 250, 185, 14]);
+        to_game[22..24].copy_from_slice(&55111u16.to_be_bytes());
+        assert!(is_inbound_packet_game_exempt(&to_game, ex_pref, &tcp_bits, &udp_bits));
+
+        // Inbound Chrome bulk packet TO non-game port 61234 -> NOT exempt (policed!)
+        let mut to_chrome = to_game.clone();
+        to_chrome[22..24].copy_from_slice(&61234u16.to_be_bytes());
+        assert!(!is_inbound_packet_game_exempt(&to_chrome, ex_pref, &tcp_bits, &udp_bits));
     }
 }

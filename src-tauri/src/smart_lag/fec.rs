@@ -769,8 +769,30 @@ impl FecStaggerPacer {
             };
 
             if !ready.is_empty() {
+                const WSAENOBUFS: i32 = 10055;
                 for item in ready.drain(..) {
-                    if item.sock.send_to(&item.frame, item.endpoint).is_ok() {
+                    let mut sent = false;
+                    for attempt in 0..4u8 {
+                        match item.sock.send_to(&item.frame, item.endpoint) {
+                            Ok(_) => {
+                                sent = true;
+                                break;
+                            }
+                            Err(e)
+                                if attempt < 3
+                                    && (e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.raw_os_error() == Some(WSAENOBUFS)) =>
+                            {
+                                if attempt == 0 {
+                                    std::hint::spin_loop();
+                                } else {
+                                    thread::yield_now();
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if sent {
                         self.sent_dups.fetch_add(1, Ordering::Relaxed);
                     }
                     self.recycle_frame(item.frame);

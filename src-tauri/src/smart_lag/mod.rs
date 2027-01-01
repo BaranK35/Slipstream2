@@ -120,6 +120,12 @@ pub struct SmartLagStatus {
     #[serde(default)]
     pub bg_shaper_blocked_bursts: u64,
     #[serde(default)]
+    pub bg_shaper_dl_active: bool,
+    #[serde(default)]
+    pub bg_shaper_dl_cap_mbps: f32,
+    #[serde(default)]
+    pub bg_shaper_dl_blocked_bursts: u64,
+    #[serde(default)]
     pub storm_shield_active: bool,
     #[serde(default)]
     pub auto_heal_count: u32,
@@ -169,6 +175,9 @@ impl Default for SmartLagStatus {
             bg_shaper_active: false,
             bg_shaper_cap_mbps: 8.0,
             bg_shaper_blocked_bursts: 0,
+            bg_shaper_dl_active: false,
+            bg_shaper_dl_cap_mbps: 25.0,
+            bg_shaper_dl_blocked_bursts: 0,
             storm_shield_active: false,
             auto_heal_count: 0,
             last_auto_heal_action: None,
@@ -957,18 +966,24 @@ fn build_status_snapshot(rt: &SmartLagRuntime) -> SmartLagStatus {
         .map(|s| s.stats())
         .unwrap_or_default();
 
-    let (auto_heal_count, last_auto_heal_action, learned_cap_kbps) = {
+    let (auto_heal_count, last_auto_heal_action, learned_cap_kbps, learned_dl_cap_kbps) = {
         let ah = rt.auto_healer.lock().unwrap_or_else(|e| e.into_inner());
         (
             ah.total_heals(),
             ah.last_heal_reason(),
             ah.current_cap_kbps(),
+            ah.current_dl_cap_kbps(),
         )
     };
     let bg_shaper_cap_mbps = if bg_stats.active {
         ((bg_stats.cap_kbps as f32) / 100.0).round() / 10.0
     } else {
         ((learned_cap_kbps as f32) / 100.0).round() / 10.0
+    };
+    let bg_shaper_dl_cap_mbps = if bg_stats.dl_active {
+        ((bg_stats.dl_cap_kbps as f32) / 100.0).round() / 10.0
+    } else {
+        ((learned_dl_cap_kbps as f32) / 100.0).round() / 10.0
     };
 
     let (bb_view, bb_icmp_blocked, bb_advisor_tip) = rt
@@ -1163,6 +1178,9 @@ fn build_status_snapshot(rt: &SmartLagRuntime) -> SmartLagStatus {
         bg_shaper_active: bg_stats.active,
         bg_shaper_cap_mbps,
         bg_shaper_blocked_bursts: bg_stats.dropped_excess_packets,
+        bg_shaper_dl_active: bg_stats.dl_active,
+        bg_shaper_dl_cap_mbps,
+        bg_shaper_dl_blocked_bursts: bg_stats.dl_dropped_packets,
         storm_shield_active,
         auto_heal_count,
         last_auto_heal_action,
@@ -1576,10 +1594,11 @@ fn start_active_inner(
     //      (gracefully degrades if WinDivert is temporarily locked by a third-party kernel anti-cheat)
     let auto_healer = AutoHealer::load_or_default(data_dir);
     let windivert_dll = engine_dir.join("WinDivert.dll");
-    let bg_shaper = match BgUploadShaper::start(
+    let bg_shaper = match BgUploadShaper::start_bidirectional(
         &windivert_dll,
         physical_if_index,
         auto_healer.current_cap_kbps(),
+        auto_healer.current_dl_cap_kbps(),
     ) {
         Ok(shaper) => {
             shaper.set_exempt_game_ip(initial_primary_filter);
@@ -1930,14 +1949,25 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
             shaper.set_exempt_game_pids(&gw_snap.active_game_pids);
         }
 
-        // 4.5. Surgical Closed-Loop Autonomous Self-Healing v2 tick (Layer 7)
+        // 4.5. Closed-Loop Multi-Vector Autonomous Self-Healing v3 tick (H1..H7)
         {
-            let (gw_losses, isp_losses, isp_spike_ms, _recent_rx_gap, _recent_nic_tx, _battle_flow) =
-            {
+            let (
+                gw_losses,
+                isp_losses,
+                isp_spike_ms,
+                recent_rx_gap,
+                recent_rx_jitter,
+                recent_tx_iat,
+                recent_nic_rx,
+                recent_nic_tx,
+                recent_sched_hitch,
+                battle_flow,
+                culprit_proc,
+            ) = {
                 let bb_g = rt.blackbox.lock().unwrap_or_else(|e| e.into_inner());
                 bb_g.as_ref()
                     .map(|bb| bb.latest_auto_heal_signals())
-                    .unwrap_or((0, 0, 0, 0, 0, false))
+                    .unwrap_or((0, 0, 0, 0, 0, 0, 0, 0, 0, false, None))
             };
             let bg_stats = rt
                 .bg_shaper
@@ -1967,12 +1997,31 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
                     bg_shaper_active: bg_stats.active,
                     bg_paced_bytes_total: bg_stats.paced_bytes,
                     bg_drops_total: bg_stats.dropped_excess_packets,
+                    dl_shaper_active: bg_stats.dl_active,
+                    dl_bytes_total: bg_stats.dl_bytes,
+                    dl_drops_total: bg_stats.dl_dropped_packets,
+                    sustained_battle_flow: battle_flow,
+                    recent_max_tx_iat_ms: recent_tx_iat,
+                    recent_max_rx_gap_ms: recent_rx_gap,
+                    recent_max_rx_jitter_ms: recent_rx_jitter,
+                    recent_max_nic_rx_kbps: recent_nic_rx,
+                    recent_max_nic_tx_kbps: recent_nic_tx,
+                    recent_max_sched_hitch_ms: recent_sched_hitch,
+                    culprit_process_name: culprit_proc,
                 })
             };
             if let Some(new_cap) = action.new_bg_cap_kbps {
                 if let Some(ref shaper) = *rt.bg_shaper.lock().unwrap_or_else(|e| e.into_inner()) {
                     shaper.set_cap_kbps(new_cap);
                 }
+            }
+            if let Some(new_dl_cap) = action.new_dl_cap_kbps {
+                if let Some(ref shaper) = *rt.bg_shaper.lock().unwrap_or_else(|e| e.into_inner()) {
+                    shaper.set_dl_cap_kbps(new_dl_cap);
+                }
+            }
+            if action.reassert_kernel_priority {
+                tweaks::reassert_realtime_kernel_priority();
             }
             if action.storm_mode_changed {
                 let dp_g = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
@@ -1981,11 +2030,11 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
                 }
             }
             if let Some(ref reason) = action.reason_tr {
-                crate::diag::info("smartlag", &format!("Otonom Öz-Onarım v2: {reason}"));
+                crate::diag::info("smartlag", &format!("Otonom Öz-Onarım v3: {reason}"));
             } else if action.storm_mode_changed && !action.storm_mode_active {
                 crate::diag::info(
                     "smartlag",
-                    "Hat 60 sn boyunca tamamen temiz; 3x FEC Fırtına Kalkanı normal 2x (+3ms) moduna döndü",
+                    "Hat 90 sn boyunca tamamen temiz; 3x FEC Fırtına Kalkanı normal 2x (+3ms) moduna döndü",
                 );
             }
         }

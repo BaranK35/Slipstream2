@@ -204,6 +204,9 @@ type SmartLagStatus = {
   bg_shaper_active: boolean;
   bg_shaper_cap_mbps: number;
   bg_shaper_blocked_bursts: number;
+  bg_shaper_dl_active: boolean;
+  bg_shaper_dl_cap_mbps: number;
+  bg_shaper_dl_blocked_bursts: number;
   storm_shield_active: boolean;
   auto_heal_count: number;
   last_auto_heal_action: string | null;
@@ -267,6 +270,9 @@ const DEFAULT_SMART_LAG_STATUS: SmartLagStatus = {
   bg_shaper_active: false,
   bg_shaper_cap_mbps: 8,
   bg_shaper_blocked_bursts: 0,
+  bg_shaper_dl_active: false,
+  bg_shaper_dl_cap_mbps: 25,
+  bg_shaper_dl_blocked_bursts: 0,
   storm_shield_active: false,
   auto_heal_count: 0,
   last_auto_heal_action: null,
@@ -304,6 +310,13 @@ function normalizeSmartLagStatus(raw: Partial<SmartLagStatus> | null | undefined
         : 8,
     bg_shaper_blocked_bursts:
       typeof raw.bg_shaper_blocked_bursts === "number" ? raw.bg_shaper_blocked_bursts : 0,
+    bg_shaper_dl_active: Boolean(raw.bg_shaper_dl_active),
+    bg_shaper_dl_cap_mbps:
+      typeof raw.bg_shaper_dl_cap_mbps === "number" && raw.bg_shaper_dl_cap_mbps > 0
+        ? raw.bg_shaper_dl_cap_mbps
+        : 25,
+    bg_shaper_dl_blocked_bursts:
+      typeof raw.bg_shaper_dl_blocked_bursts === "number" ? raw.bg_shaper_dl_blocked_bursts : 0,
     storm_shield_active: Boolean(raw.storm_shield_active),
     auto_heal_count: typeof raw.auto_heal_count === "number" ? raw.auto_heal_count : 0,
     last_auto_heal_action:
@@ -3515,29 +3528,41 @@ export default function App() {
                               className="shield-chip shaper"
                               title={
                                 lang === "tr"
-                                  ? `Çekirdek Arka Plan Upload İzolasyon Kalkanı (${smartLag.bg_shaper_cap_mbps} Mbps): Oyun, sesli sohbet ve indirmelere dokunmadan arka plan yükleme patlamalarının İSS paket düşürmesini engeller.${
-                                      smartLag.bg_shaper_blocked_bursts > 0
-                                        ? ` Engellenen aşırı patlama: ${smartLag.bg_shaper_blocked_bursts} paket.`
+                                  ? `Çekirdek Çift Yönlü SQM Kalkanı (↓${smartLag.bg_shaper_dl_cap_mbps}M / ↑${smartLag.bg_shaper_cap_mbps}M): Oyun ve sesli sohbete dokunmadan arka plan indirme (Chrome/Steam) ve yükleme patlamalarının İSS/NIC sıçraması yaratmasını otonom olarak engeller.${
+                                      smartLag.bg_shaper_blocked_bursts + smartLag.bg_shaper_dl_blocked_bursts > 0
+                                        ? ` Engellenen patlama: ↑${smartLag.bg_shaper_blocked_bursts} / ↓${smartLag.bg_shaper_dl_blocked_bursts} pkt.`
                                         : ""
                                     }`
-                                  : `Kernel Background Upload Isolation Shield (${smartLag.bg_shaper_cap_mbps} Mbps): Paces background upload bursts so ISP policers never drop game inputs while leaving games, voice, and downloads untouched.${
-                                      smartLag.bg_shaper_blocked_bursts > 0
-                                        ? ` Excess bursts blocked: ${smartLag.bg_shaper_blocked_bursts} pkts.`
+                                  : `Kernel Bidirectional SQM Shield (↓${smartLag.bg_shaper_dl_cap_mbps}M / ↑${smartLag.bg_shaper_cap_mbps}M): Autonomously curbs background download & upload floods while bypassing games & voice at 0.0µs.${
+                                      smartLag.bg_shaper_blocked_bursts + smartLag.bg_shaper_dl_blocked_bursts > 0
+                                        ? ` Curbed bursts: ↑${smartLag.bg_shaper_blocked_bursts} / ↓${smartLag.bg_shaper_dl_blocked_bursts} pkts.`
                                         : ""
                                     }`
                               }
                             >
-                              {lang === "tr"
-                                ? `✓ Upload Kalkanı (${smartLag.bg_shaper_cap_mbps}M${
-                                    smartLag.bg_shaper_blocked_bursts > 0
-                                      ? ` · ${smartLag.bg_shaper_blocked_bursts} engel`
-                                      : ""
-                                  })`
-                                : `✓ Upload Shield (${smartLag.bg_shaper_cap_mbps}M${
-                                    smartLag.bg_shaper_blocked_bursts > 0
-                                      ? ` · ${smartLag.bg_shaper_blocked_bursts} cap`
-                                      : ""
-                                  })`}
+                              {smartLag.bg_shaper_dl_active
+                                ? (lang === "tr"
+                                    ? `✓ Çift Yönlü SQM (↓${smartLag.bg_shaper_dl_cap_mbps}M ↑${smartLag.bg_shaper_cap_mbps}M${
+                                        smartLag.bg_shaper_blocked_bursts + smartLag.bg_shaper_dl_blocked_bursts > 0
+                                          ? ` · ${smartLag.bg_shaper_blocked_bursts + smartLag.bg_shaper_dl_blocked_bursts} engel`
+                                          : ""
+                                      })`
+                                    : `✓ Dual SQM (↓${smartLag.bg_shaper_dl_cap_mbps}M ↑${smartLag.bg_shaper_cap_mbps}M${
+                                        smartLag.bg_shaper_blocked_bursts + smartLag.bg_shaper_dl_blocked_bursts > 0
+                                          ? ` · ${smartLag.bg_shaper_blocked_bursts + smartLag.bg_shaper_dl_blocked_bursts} cap`
+                                          : ""
+                                      })`)
+                                : (lang === "tr"
+                                    ? `✓ Upload SQM (↑${smartLag.bg_shaper_cap_mbps}M${
+                                        smartLag.bg_shaper_blocked_bursts > 0
+                                          ? ` · ${smartLag.bg_shaper_blocked_bursts} engel`
+                                          : ""
+                                      })`
+                                    : `✓ Upload SQM (↑${smartLag.bg_shaper_cap_mbps}M${
+                                        smartLag.bg_shaper_blocked_bursts > 0
+                                          ? ` · ${smartLag.bg_shaper_blocked_bursts} cap`
+                                          : ""
+                                      })`)}
                             </span>
                           )}
                           {smartLag.fec_active && (

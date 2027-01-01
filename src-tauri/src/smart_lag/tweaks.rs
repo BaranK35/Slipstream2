@@ -528,8 +528,9 @@ fn query_robrun_ifeo_cpu_priority() -> (bool, Option<u32>) {
 
 #[cfg(target_os = "windows")]
 fn apply_robrun_ifeo_cpu_priority() {
-    // 6 = ABOVE_NORMAL_PRIORITY_CLASS in Windows IFEO PerfOptions
+    // 6 = ABOVE_NORMAL_PRIORITY_CLASS, IoPriority = 3 (High I/O) — 0 OpenProcess, 100% AC-safe
     set_or_delete_reg_dword_hklm(IFEO_ROBRUN_SUBKEY, "CpuPriorityClass", Some(6));
+    set_or_delete_reg_dword_hklm(IFEO_ROBRUN_SUBKEY, "IoPriority", Some(3));
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -538,6 +539,7 @@ fn apply_robrun_ifeo_cpu_priority() {}
 #[cfg(target_os = "windows")]
 fn restore_robrun_ifeo_cpu_priority(key_existed: bool, prev_prio: Option<u32>) {
     set_or_delete_reg_dword_hklm(IFEO_ROBRUN_SUBKEY, "CpuPriorityClass", prev_prio);
+    set_or_delete_reg_dword_hklm(IFEO_ROBRUN_SUBKEY, "IoPriority", None);
     if !key_existed && prev_prio.is_none() {
         run_hidden(
             "reg.exe",
@@ -1070,20 +1072,20 @@ fn set_kernel_timer_resolution(enable: bool) {
 #[cfg(not(target_os = "windows"))]
 fn set_kernel_timer_resolution(_enable: bool) {}
 
-/// Sets `GetCurrentProcess()` priority class to `ABOVE_NORMAL_PRIORITY_CLASS` while SmartLag
-/// is active so realtime WireGuard TX/RX/Pacer threads are never starved by background apps,
+/// Elevates `GetCurrentProcess()` priority class to `HIGH_PRIORITY_CLASS` while SmartLag
+/// is active so OS scheduler hitches (e.g. 72ms spikes) NEVER preempt `smartlag-tx/rx/fec-tx`,
 /// restoring `NORMAL_PRIORITY_CLASS` cleanly on disable. Operates strictly on own process.
 #[cfg(target_os = "windows")]
-fn set_own_process_priority_class(above_normal: bool) {
+fn set_own_process_priority_class(elevated: bool) {
     const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
-    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> isize;
         fn SetPriorityClass(hProcess: isize, dwPriorityClass: u32) -> i32;
     }
-    let class = if above_normal {
-        ABOVE_NORMAL_PRIORITY_CLASS
+    let class = if elevated {
+        HIGH_PRIORITY_CLASS
     } else {
         NORMAL_PRIORITY_CLASS
     };
@@ -1093,7 +1095,15 @@ fn set_own_process_priority_class(above_normal: bool) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn set_own_process_priority_class(_above_normal: bool) {}
+fn set_own_process_priority_class(_elevated: bool) {}
+
+/// Re-asserts own-process `HIGH_PRIORITY_CLASS`, EcoQoS OFF, and 0.5ms kernel timer resolution
+/// whenever `AutoHealer v3` detects an OS scheduler hitch (`>= 18ms`) or verified battle rollback.
+pub fn reassert_realtime_kernel_priority() {
+    disable_own_process_power_throttling();
+    set_own_process_priority_class(true);
+    set_kernel_timer_resolution(true);
+}
 
 #[cfg(target_os = "windows")]
 fn query_tcpip_qos_do_not_use_nla() -> Option<String> {
