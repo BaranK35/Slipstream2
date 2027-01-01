@@ -14,7 +14,10 @@ use std::{
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::Path,
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc, Mutex,
+    },
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -178,6 +181,7 @@ pub struct WintunSession {
     if_index: u32,
     read_event: isize,
     send_lock: Mutex<()>,
+    current_mtu: AtomicU16,
 }
 
 unsafe impl Send for WintunSession {}
@@ -212,6 +216,7 @@ impl WintunSession {
         dll_path: &Path,
         tun_ip: Ipv4Addr,
         physical_if_index: u32,
+        mtu_bytes: u16,
     ) -> Result<Arc<Self>, String> {
         let dll = WintunDll::load(dll_path)?;
 
@@ -282,6 +287,7 @@ impl WintunSession {
 
         let read_event = unsafe { (dll.get_read_event)(session) };
 
+        let effective_mtu = mtu_bytes.clamp(1280, 1420);
         let handle = Arc::new(Self {
             dll,
             adapter,
@@ -290,10 +296,45 @@ impl WintunSession {
             if_index,
             read_event,
             send_lock: Mutex::new(()),
+            current_mtu: AtomicU16::new(effective_mtu),
         });
 
-        configure_wintun_interface(if_index, tun_ip, physical_if_index);
+        configure_wintun_interface(if_index, tun_ip, physical_if_index, effective_mtu);
         Ok(handle)
+    }
+
+    /// Updates Wintun IPv4 `NlMtuBytes` atomically only when switching between backbones with
+    /// different inner MTUs (e.g. `TR-VPS Özel` `1400` <-> `Cloudflare IST` `1280`).
+    pub fn set_mtu(&self, mtu_bytes: u16) {
+        let clamped = mtu_bytes.clamp(1280, 1420);
+        let prev = self.current_mtu.swap(clamped, Ordering::AcqRel);
+        if prev == clamped {
+            return;
+        }
+        let if_idx = self.if_index;
+        let ps = format!(
+            "Set-NetIPInterface -InterfaceIndex {if_idx} -AddressFamily IPv4 -NlMtuBytes {clamped} -ErrorAction SilentlyContinue"
+        );
+        let ok = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output_t()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = Command::new("netsh")
+                .args([
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "subinterface",
+                    &if_idx.to_string(),
+                    &format!("mtu={clamped}"),
+                    "store=active",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output_t();
+        }
     }
 
     #[inline]
@@ -384,7 +425,12 @@ impl WintunSession {
 ///   to `tun_ip`).
 /// - Verifies actual resulting IPv4, `NlMtuBytes == 1280`, and `InterfaceMetric == 500` before
 ///   reporting success so the `netsh` fallback genuinely runs if NetTCPIP cmdlets fail.
-fn configure_wintun_interface(tun_if_index: u32, tun_ip: Ipv4Addr, physical_if_index: u32) {
+fn configure_wintun_interface(
+    tun_if_index: u32,
+    tun_ip: Ipv4Addr,
+    physical_if_index: u32,
+    mtu_bytes: u16,
+) {
     let tun_ip_str = tun_ip.to_string();
     let phys_cmd = if physical_if_index != 0 {
         format!(
@@ -394,9 +440,9 @@ fn configure_wintun_interface(tun_if_index: u32, tun_ip: Ipv4Addr, physical_if_i
         String::new()
     };
 
-    // CRITICAL: NlMtuBytes MUST be 1280 (never 1380) to match Cloudflare WARP / TR-VPS WG inner MTU.
+    // Match active backbone's verified inner MTU (`1400` for TR-VPS Özel, `1280` for Cloudflare WARP).
     let ps_script = format!(
-        "Set-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -Dhcp Disabled -NlMtuBytes 1280 -DadTransmits 0 -WeakHostReceive Enabled -WeakHostSend Enabled -AutomaticMetric Disabled -InterfaceMetric 500 -ErrorAction SilentlyContinue; \
+        "Set-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -Dhcp Disabled -NlMtuBytes {mtu_bytes} -DadTransmits 0 -WeakHostReceive Enabled -WeakHostSend Enabled -AutomaticMetric Disabled -InterfaceMetric 500 -ErrorAction SilentlyContinue; \
          {phys_cmd}\
          $existing = @(Get-NetIPAddress -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -ErrorAction SilentlyContinue); \
          $match = $existing | Where-Object {{ $_.IPAddress -eq '{tun_ip_str}' -and $_.PrefixLength -eq 24 }}; \
@@ -404,10 +450,10 @@ fn configure_wintun_interface(tun_if_index: u32, tun_ip: Ipv4Addr, physical_if_i
            Remove-NetIPAddress -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -Confirm:$false -ErrorAction SilentlyContinue; \
            New-NetIPAddress -InterfaceIndex {tun_if_index} -IPAddress '{tun_ip_str}' -PrefixLength 24 -SkipAsSource $false -ErrorAction SilentlyContinue | Out-Null; \
          }}; \
-         Set-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -NlMtuBytes 1280 -AutomaticMetric Disabled -InterfaceMetric 500 -ErrorAction SilentlyContinue; \
+         Set-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -NlMtuBytes {mtu_bytes} -AutomaticMetric Disabled -InterfaceMetric 500 -ErrorAction SilentlyContinue; \
          $ipOk = @(Get-NetIPAddress -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {{ $_.IPAddress -eq '{tun_ip_str}' -and $_.PrefixLength -eq 24 }}).Count -ge 1; \
          $ifCfg = Get-NetIPInterface -InterfaceIndex {tun_if_index} -AddressFamily IPv4 -ErrorAction SilentlyContinue; \
-         $mtuOk = ($null -ne $ifCfg) -and ($ifCfg.NlMtu -eq 1280); \
+         $mtuOk = ($null -ne $ifCfg) -and ($ifCfg.NlMtu -eq {mtu_bytes}); \
          $metricOk = ($null -ne $ifCfg) -and ($ifCfg.InterfaceMetric -eq 500); \
          if (-not ($ipOk -and $mtuOk -and $metricOk)) {{ exit 1 }}"
     );
@@ -459,7 +505,7 @@ fn configure_wintun_interface(tun_if_index: u32, tun_ip: Ipv4Addr, physical_if_i
                 "set",
                 "subinterface",
                 &tun_if_index.to_string(),
-                "mtu=1280",
+                &format!("mtu={mtu_bytes}"),
                 "store=active",
             ])
             .creation_flags(CREATE_NO_WINDOW)

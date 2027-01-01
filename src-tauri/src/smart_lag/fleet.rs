@@ -7,11 +7,12 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     fs,
     net::{Ipv4Addr, SocketAddr, ToSocketAddrs},
     path::Path,
+    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -41,13 +42,236 @@ pub fn verified_extra_game_prefixes(game_name: &str) -> Vec<(Prefix24, Ipv4Addr)
             (Prefix24([185, 25, 182]), Ipv4Addr::new(185, 25, 182, 1)),    // EU West SDR
         ],
         "Roblox" => vec![
-            (Prefix24([128, 116, 21]), Ipv4Addr::new(128, 116, 21, 33)),   // Frankfurt EU
-            (Prefix24([128, 116, 44]), Ipv4Addr::new(128, 116, 44, 3)),    // Amsterdam/Frankfurt EU
-            (Prefix24([128, 116, 5]), Ipv4Addr::new(128, 116, 5, 3)),      // Paris EU
-            (Prefix24([128, 116, 123]), Ipv4Addr::new(128, 116, 123, 3)),  // London EU
+            (Prefix24([128, 116, 44]), Ipv4Addr::new(128, 116, 44, 3)),    // Frankfurt EU (verified ICMP)
+            (Prefix24([128, 116, 5]), Ipv4Addr::new(128, 116, 5, 3)),      // Frankfurt/Paris EU (verified ICMP)
+            (Prefix24([128, 116, 21]), Ipv4Addr::new(128, 116, 21, 3)),    // Amsterdam EU (verified ICMP)
+            (Prefix24([128, 116, 31]), Ipv4Addr::new(128, 116, 31, 3)),    // Warsaw EU (verified ICMP)
         ],
         _ => Vec::new(),
     }
+}
+
+/// Geographic datacenter classification for a live game server IPv4 address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerGeoInfo {
+    pub city: String,
+    pub country: String,
+    pub region_code: String,
+    pub is_eu: bool,
+    pub label_tr: String,
+    pub label_en: String,
+}
+
+/// For Roblox (`AS22697` `128.116.0.0/17`) game servers where host `.33`/`.x` blocks ICMP,
+/// returns the verified ICMP-responsive `.3` edge inside the same EU `/24` datacenter (if known).
+pub fn roblox_probe_edge_for_ip(ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    let [a, b, c, d] = ip.octets();
+    if a == 128 && b == 116 && matches!(c, 5 | 21 | 31 | 44) && d != 3 {
+        return Some(Ipv4Addr::new(128, 116, c, 3));
+    }
+    None
+}
+
+/// Instant (<1 µs) built-in datacenter classifier covering ROB RUN (GCore EU-0/US-0 + GCP Lobby),
+/// Roblox (`AS22697` `128.116.0.0/17` EU vs US/Asia), and Valve SDR EU clusters.
+pub fn classify_known_server_geo(ip: Ipv4Addr) -> Option<ServerGeoInfo> {
+    let [a, b, c, _] = ip.octets();
+
+    // ROB RUN GCore EU-0 (Luxembourg) vs US-0
+    if a == 178 && b == 107 {
+        if matches!(c, 10 | 11 | 12 | 15) {
+            return Some(ServerGeoInfo {
+                city: "Luxembourg".into(),
+                country: "LU".into(),
+                region_code: "EU-0".into(),
+                is_eu: true,
+                label_tr: "Lüksemburg (EU-0)".into(),
+                label_en: "Luxembourg (EU-0)".into(),
+            });
+        }
+        if matches!(c, 13 | 14) {
+            return Some(ServerGeoInfo {
+                city: "United States".into(),
+                country: "US".into(),
+                region_code: "US-0".into(),
+                is_eu: false,
+                label_tr: "ABD (US-0 · Yüksek Ping)".into(),
+                label_en: "United States (US-0 · High Ping)".into(),
+            });
+        }
+    }
+
+    // ROB RUN GCP EU Lobby / Center servers
+    if STATIC_CENTER_PREFIXES.contains(&[a, b, c]) {
+        return Some(ServerGeoInfo {
+            city: "Belgium".into(),
+            country: "BE".into(),
+            region_code: "EU-Lobby".into(),
+            is_eu: true,
+            label_tr: "Avrupa Lobi (EU)".into(),
+            label_en: "Europe Lobby (EU)".into(),
+        });
+    }
+
+    // Roblox AS22697 (128.116.0.0/17) authoritative EU vs Non-EU datacenter mapping
+    if a == 128 && b == 116 && c < 128 {
+        let entry: Option<(&str, &str, &str, bool, &str, &str)> = match c {
+            5 | 8 | 44 => Some(("Frankfurt", "DE", "EU", true, "Frankfurt (EU)", "Frankfurt (EU)")),
+            13 | 21 | 48 => Some(("Amsterdam", "NL", "EU", true, "Amsterdam (EU)", "Amsterdam (EU)")),
+            2 | 31 | 124 => Some(("Warsaw", "PL", "EU", true, "Varşova (EU)", "Warsaw (EU)")),
+            22 | 97 => Some(("Paris", "FR", "EU", true, "Paris (EU)", "Paris (EU)")),
+            35 | 72 | 119 | 123 => Some(("London", "GB", "EU", true, "Londra (EU)", "London (EU)")),
+            30 => Some(("New York", "US", "US-East", false, "New York (ABD-Doğu)", "New York (US-East)")),
+            53 | 74..=78 | 102 => Some(("Ashburn", "US", "US-East", false, "Ashburn (ABD-Doğu)", "Ashburn (US-East)")),
+            63 => Some(("Los Angeles", "US", "US-West", false, "Los Angeles (ABD-Batı)", "Los Angeles (US-West)")),
+            95 => Some(("San Jose", "US", "US-West", false, "San Jose (ABD-Batı)", "San Jose (US-West)")),
+            45 => Some(("United States", "US", "US", false, "ABD (Yüksek Ping)", "United States (High Ping)")),
+            33 => Some(("Asia-Pacific", "AP", "APAC", false, "Asya-Pasifik (Yüksek Ping)", "Asia-Pacific (High Ping)")),
+            _ => None,
+        };
+        if let Some((city, country, region_code, is_eu, label_tr, label_en)) = entry {
+            return Some(ServerGeoInfo {
+                city: city.into(),
+                country: country.into(),
+                region_code: region_code.into(),
+                is_eu,
+                label_tr: label_tr.into(),
+                label_en: label_en.into(),
+            });
+        }
+    }
+
+    // Valve SDR EU clusters
+    if (a == 155 && b == 133 && matches!(c, 226 | 227))
+        || (a == 146 && b == 66 && c == 155)
+        || (a == 185 && b == 25 && c == 182)
+    {
+        let (city, country, tr, en) = if a == 146 {
+            ("Vienna", "AT", "Viyana (EU)", "Vienna (EU)")
+        } else {
+            ("Frankfurt", "DE", "Frankfurt (EU)", "Frankfurt (EU)")
+        };
+        return Some(ServerGeoInfo {
+            city: city.into(),
+            country: country.into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: tr.into(),
+            label_en: en.into(),
+        });
+    }
+
+    None
+}
+
+#[derive(Clone, Debug)]
+enum GeoCacheState {
+    Pending,
+    Resolved(Option<ServerGeoInfo>),
+}
+
+static DYNAMIC_GEO_CACHE: OnceLock<Mutex<HashMap<Prefix24, GeoCacheState>>> = OnceLock::new();
+
+fn is_european_country_or_continent(continent_code: &str, country_code: &str) -> bool {
+    if continent_code.eq_ignore_ascii_case("EU") {
+        return true;
+    }
+    matches!(
+        country_code.to_ascii_uppercase().as_str(),
+        "TR" | "DE" | "NL" | "LU" | "FR" | "GB" | "PL" | "AT" | "CH" | "BE"
+            | "IT" | "ES" | "SE" | "NO" | "DK" | "FI" | "CZ" | "RO" | "BG"
+            | "GR" | "HU" | "SK" | "IE" | "PT" | "RS" | "HR" | "UA"
+    )
+}
+
+/// Returns cached or static `ServerGeoInfo` in <1 µs without blocking. If `ip` is a public IPv4
+/// not in the static catalog, spawns ONE background lookup (`ipwho.is/{ip}`, 2.2s timeout) and
+/// caches the result per `/24` so subsequent 2.5s UI ticks immediately show real City & Region.
+pub fn lookup_or_queue_server_geo(ip: Ipv4Addr) -> Option<ServerGeoInfo> {
+    if ip.is_unspecified() || ip.is_private() || ip.is_loopback() || ip.is_link_local() {
+        return None;
+    }
+    if let Some(known) = classify_known_server_geo(ip) {
+        return Some(known);
+    }
+    let pref = Prefix24::from_ip(ip);
+    let cache = DYNAMIC_GEO_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let should_spawn = {
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        match g.get(&pref) {
+            Some(GeoCacheState::Resolved(info)) => return info.clone(),
+            Some(GeoCacheState::Pending) => false,
+            None => {
+                if g.len() > 256 {
+                    g.clear();
+                }
+                g.insert(pref, GeoCacheState::Pending);
+                true
+            }
+        }
+    };
+    if should_spawn {
+        let _ = std::thread::Builder::new()
+            .name("smartlag-geoip".into())
+            .spawn(move || {
+                let resolved = fetch_server_geo_blocking(ip);
+                let cache = DYNAMIC_GEO_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+                g.insert(pref, GeoCacheState::Resolved(resolved));
+            });
+    }
+    None
+}
+
+fn fetch_server_geo_blocking(ip: Ipv4Addr) -> Option<ServerGeoInfo> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("Slipstream-GeoRadar/1.0")
+        .connect_timeout(Duration::from_millis(1500))
+        .timeout(Duration::from_millis(2200))
+        .no_proxy()
+        .build()
+        .ok()?;
+    let url = format!("https://ipwho.is/{ip}");
+    let resp = client.get(&url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().ok()?;
+    if json.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+    }
+    let city = json.get("city").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let country = json.get("country_code").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let continent = json.get("continent_code").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if city.is_empty() && country.is_empty() {
+        return None;
+    }
+    let is_eu = is_european_country_or_continent(&continent, &country);
+    let region_code = if is_eu {
+        "EU".to_string()
+    } else if continent.eq_ignore_ascii_case("NA") {
+        "US/NA".to_string()
+    } else if continent.eq_ignore_ascii_case("AS") || continent.eq_ignore_ascii_case("OC") {
+        "APAC".to_string()
+    } else if !continent.is_empty() {
+        continent.to_uppercase()
+    } else {
+        country.to_uppercase()
+    };
+    let place = if !city.is_empty() { city.clone() } else { country.clone() };
+    let label = if is_eu {
+        format!("{place} (EU)")
+    } else {
+        format!("{place} ({region_code})")
+    };
+    Some(ServerGeoInfo {
+        city,
+        country,
+        region_code,
+        is_eu,
+        label_tr: label.clone(),
+        label_en: label,
+    })
 }
 
 /// Verified US-0 / Non-EU direct game server `/24` prefixes that sit inside
@@ -96,6 +320,18 @@ const STATIC_RELAY_PREFIXES: &[([u8; 3], [u8; 4])] = &[
     ([5, 189, 205], [5, 189, 205, 10]),
     ([83, 229, 25], [83, 229, 25, 10]),
 ];
+
+/// Returns `true` if `ip` belongs to ANY of ROB RUN / Kefir's 30 direct-routed infrastructure
+/// `/24` subnets (`21` GCP `prod-game-center-*` account/inventory/profile subnets such as
+/// `34.34.177.122:36007` + `9` EdgeCenter HTTPS/relay subnets such as `5.188.179.236:443`).
+/// Used by `BgUploadShaper` (Layer 5) so direct inventory/loot/auth traffic is NEVER shaped!
+#[inline]
+pub fn is_kefir_direct_infra_ip(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let pref = [a, b, c];
+    STATIC_CENTER_PREFIXES.contains(&pref)
+        || STATIC_RELAY_PREFIXES.iter().any(|(rp, _)| *rp == pref)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubnetRole {
@@ -572,9 +808,25 @@ mod tests {
         assert_eq!(Prefix24([178, 107, 12]).to_cidr_string(), "178.107.12.0/24");
         assert_eq!(Prefix24([178, 107, 12]).network_ip(), Ipv4Addr::new(178, 107, 12, 0));
 
-        // Verify Roblox extra prefixes strictly exclude US-West 128.116.95.0/24 and include EU 128.116.21.0/24
+        // Verify Roblox extra prefixes strictly exclude US-West 128.116.95.0/24 and include EU 128.116.21.0/24 (.3 edge)
         let rbx = verified_extra_game_prefixes("Roblox");
         assert!(rbx.iter().all(|(p, _)| p.0 != [128, 116, 95]));
-        assert!(rbx.iter().any(|(p, _)| p.0 == [128, 116, 21]));
+        assert!(rbx.iter().any(|(p, ip)| p.0 == [128, 116, 21] && *ip == Ipv4Addr::new(128, 116, 21, 3)));
+        assert!(rbx.iter().any(|(p, ip)| p.0 == [128, 116, 31] && *ip == Ipv4Addr::new(128, 116, 31, 3)));
+
+        // Verify live Game Server Geo classifier accurately detects Roblox LA/NY US vs EU & ROB RUN EU-0/US-0
+        let la = classify_known_server_geo(Ipv4Addr::new(128, 116, 63, 33)).unwrap();
+        assert!(!la.is_eu);
+        assert!(la.label_tr.contains("Los Angeles"));
+        let ny = classify_known_server_geo(Ipv4Addr::new(128, 116, 30, 33)).unwrap();
+        assert!(!ny.is_eu);
+        assert!(ny.label_tr.contains("New York"));
+        let fra = classify_known_server_geo(Ipv4Addr::new(128, 116, 44, 33)).unwrap();
+        assert!(fra.is_eu);
+        assert!(fra.label_tr.contains("Frankfurt"));
+        assert_eq!(roblox_probe_edge_for_ip(Ipv4Addr::new(128, 116, 44, 33)), Some(Ipv4Addr::new(128, 116, 44, 3)));
+        let rr_eu = classify_known_server_geo(Ipv4Addr::new(178, 107, 10, 211)).unwrap();
+        assert!(rr_eu.is_eu);
+        assert!(rr_eu.label_tr.contains("EU-0"));
     }
 }

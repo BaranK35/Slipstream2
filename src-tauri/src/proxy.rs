@@ -941,15 +941,36 @@ pub struct DohBenchmarkResult {
     pub latency: Option<u64>,
 }
 
-/// Benchmarks all supported DoH DNS providers via direct low-level TCP handshake.
+/// Benchmarks all supported DoH DNS providers using 3-round median TCP:443 handshake latency
+/// (after an unmeasured warmup connect) so a single jitter spike never picks a slower resolver.
 pub async fn benchmark_doh_providers() -> Vec<DohBenchmarkResult> {
     async fn probe(id: &'static str, name: &'static str, addr_str: &'static str) -> DohBenchmarkResult {
         let ping = match addr_str.parse::<SocketAddr>() {
             Ok(addr) => {
-                let start = Instant::now();
-                match tokio::time::timeout(Duration::from_millis(1500), tokio::net::TcpStream::connect(addr)).await {
-                    Ok(Ok(_)) => Some(start.elapsed().as_millis() as u64),
-                    _ => None,
+                // Warmup handshake (unmeasured) to eliminate cold ARP/NAT delay
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(900),
+                    tokio::net::TcpStream::connect(addr),
+                )
+                .await;
+
+                let mut samples: Vec<u64> = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    let start = Instant::now();
+                    if let Ok(Ok(_)) = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        tokio::net::TcpStream::connect(addr),
+                    )
+                    .await
+                    {
+                        samples.push((start.elapsed().as_millis() as u64).max(1));
+                    }
+                }
+                if samples.is_empty() {
+                    None
+                } else {
+                    samples.sort_unstable();
+                    Some(samples[samples.len() / 2])
                 }
             }
             Err(_) => None,

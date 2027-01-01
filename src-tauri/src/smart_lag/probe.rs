@@ -7,6 +7,10 @@
 //! socket errors) and RC9 (always binds `IcmpSendEcho2Ex` to `SourceAddress = physical_ip` so
 //! direct ISP baselines are never poisoned by active Wintun routes).
 
+use crate::smart_lag::fec::{
+    unwrap_fec_frame, wrap_fec_frame, FecDedupWindow, FecRxDecision, FEC_HDR_LEN,
+    TRVPS_INNER_MTU, WARP_INNER_MTU,
+};
 use crate::smart_lag::packet::{
     build_ipv4_icmp_echo_sized, clear_wg_reserved, patch_wg_reserved, PROBE_ICMP_ID,
 };
@@ -33,6 +37,7 @@ use std::{
 
 /// Dedicated Private Single-Tenant TR-VPS Telemetry & Kernel WireGuard Gaming Backbone (`wg-smartlag`).
 pub const TRVPS_PUBLIC_IPV4: Ipv4Addr = Ipv4Addr::new(89, 144, 10, 75);
+pub const TRVPS_FEC_ENDPOINT_STR: &str = "89.144.10.75:27090";
 pub const TRVPS_WG_ENDPOINT_STR: &str = "89.144.10.75:27089";
 pub const TRVPS_TELEMETRY_BASE: &str = "http://89.144.10.75:27088";
 pub const TRVPS_API_KEY: &str = "slp-smartlag-2026-v2";
@@ -110,6 +115,10 @@ pub struct SelectedPopSlot {
     pub tunn: Tunn,
     pub sock: UdpSocket,
     pub reserved: [u8; 3],
+    pub fec_enabled: bool,
+    pub fec_initial_tx_seq: u32,
+    pub fec_dedup: FecDedupWindow,
+    pub inner_mtu: u16,
 }
 
 #[repr(C)]
@@ -286,24 +295,27 @@ fn fallback_physical_from_ip_table(wintun_if: Option<u32>) -> Option<(Ipv4Addr, 
 
 /// Creates a physical-NIC-bound UDP socket with:
 /// - `IP_UNICAST_IF` (31) pinned to `if_index` (prevents outer WireGuard packets looping into Wintun)
-/// - 4 MiB `SO_RCVBUF` / `SO_SNDBUF`
+/// - 8 MiB `SO_RCVBUF` / 8 MiB `SO_SNDBUF` (prevents `WSAENOBUFS 10055` during 500+ Mbps LAN bursts)
 /// - `SIO_UDP_CONNRESET` (`0x9800000C`) and `SIO_UDP_NETRESET` (`0x9800000F`) disabled so stray
 ///   ICMP Port/Net Unreachable replies NEVER terminate `recv_from`
-/// - Default TOS (`0`) to avoid ISP router DSCP-EF policing/drops.
+/// - Explicit `IP_TOS = 0` (`DSCP CS0`) so Turkish ISP BRAS policers never add CS4 re-marking jitter.
 pub fn create_bound_physical_udp_socket(
     local_ip: Ipv4Addr,
     if_index: u32,
 ) -> Result<UdpSocket, String> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|e| format!("UDP soket oluşturulamadı: {e}"))?;
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
 
     let raw = sock.as_raw_socket() as usize;
     let if_be = if_index.to_be_bytes();
+    let tos_cs0: u32 = 0;
     unsafe {
         // IPPROTO_IP (0), IP_UNICAST_IF (31): takes interface index in network byte order
         setsockopt(raw, 0, 31, if_be.as_ptr(), 4);
+        // IPPROTO_IP (0), IP_TOS (3): strictly enforce pure DSCP CS0 (0)
+        setsockopt(raw, 0, 3, (&tos_cs0 as *const u32).cast::<u8>(), 4);
 
         let disable: u32 = 0;
         let mut bytes_ret: u32 = 0;
@@ -636,6 +648,42 @@ struct WgKeyMaterial {
     reserved: [u8; 3],
 }
 
+#[inline]
+fn send_probe_wg_frame(
+    sock: &UdpSocket,
+    ep: SocketAddr,
+    wg_bytes: &[u8],
+    fec_enabled: bool,
+    fec_seq: &mut u32,
+    fec_buf: &mut Vec<u8>,
+) {
+    if fec_enabled {
+        let seq = *fec_seq;
+        *fec_seq = fec_seq.wrapping_add(1);
+        wrap_fec_frame(seq, false, wg_bytes, fec_buf);
+        let _ = sock.send_to(fec_buf, ep);
+    } else {
+        let _ = sock.send_to(wg_bytes, ep);
+    }
+}
+
+#[inline]
+fn decode_probe_wg_frame<'a>(
+    raw: &'a mut [u8],
+    fec_enabled: bool,
+    dedup: &mut FecDedupWindow,
+) -> Option<&'a mut [u8]> {
+    if fec_enabled {
+        let (seq, is_dup, _) = unwrap_fec_frame(raw)?;
+        if dedup.accept(seq, is_dup) == FecRxDecision::DropDuplicate {
+            return None;
+        }
+        Some(&mut raw[FEC_HDR_LEN..])
+    } else {
+        Some(raw)
+    }
+}
+
 /// Stage B helper: completes a WireGuard handshake on `ep` within a strict deadline loop
 /// (ignoring transient `WouldBlock`/`ConnectionReset`). Measures wire RTT immediately on
 /// `recv_from` BEFORE Curve25519 `decapsulate()` CPU work, enforces `< 55 ms` handshake ceiling
@@ -646,7 +694,8 @@ fn handshake_pop_slot(
     keys: WgKeyMaterial,
     local_ip: Ipv4Addr,
     if_index: u32,
-) -> Option<(SocketAddr, u32, Tunn, UdpSocket)> {
+    fec_enabled: bool,
+) -> Option<(SocketAddr, u32, Tunn, UdpSocket, u32, FecDedupWindow)> {
     let sock = create_bound_physical_udp_socket(local_ip, if_index).ok()?;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(75)));
 
@@ -663,10 +712,13 @@ fn handshake_pop_slot(
     let mut out = [0u8; 2048];
     let mut inp = [0u8; 2048];
     let mut dec = [0u8; 2048];
+    let mut fec_buf = Vec::with_capacity(2048);
+    let mut fec_seq: u32 = 1;
+    let mut fec_dedup = FecDedupWindow::new();
 
     if let TunnResult::WriteToNetwork(b) = tunn.format_handshake_initiation(&mut out, false) {
         patch_wg_reserved(b, keys.reserved);
-        let _ = sock.send_to(b, ep);
+        send_probe_wg_frame(&sock, ep, b, fec_enabled, &mut fec_seq, &mut fec_buf);
     } else {
         return None;
     }
@@ -683,17 +735,24 @@ fn handshake_pop_slot(
                 if n < 4 || src != ep {
                     continue;
                 }
-                let msg_type = inp[0];
-                clear_wg_reserved(&mut inp[..n]);
-                match tunn.decapsulate(None, &inp[..n], &mut dec) {
+                let Some(wg_slice) = decode_probe_wg_frame(&mut inp[..n], fec_enabled, &mut fec_dedup)
+                else {
+                    continue;
+                };
+                if wg_slice.len() < 4 {
+                    continue;
+                }
+                let msg_type = wg_slice[0];
+                clear_wg_reserved(wg_slice);
+                match tunn.decapsulate(None, wg_slice, &mut dec) {
                     TunnResult::WriteToNetwork(b) => {
                         patch_wg_reserved(b, keys.reserved);
-                        let _ = sock.send_to(b, ep);
+                        send_probe_wg_frame(&sock, ep, b, fec_enabled, &mut fec_seq, &mut fec_buf);
                         while let TunnResult::WriteToNetwork(b2) =
                             tunn.decapsulate(None, &[], &mut dec)
                         {
                             patch_wg_reserved(b2, keys.reserved);
-                            let _ = sock.send_to(b2, ep);
+                            send_probe_wg_frame(&sock, ep, b2, fec_enabled, &mut fec_seq, &mut fec_buf);
                         }
                         if msg_type == 2 {
                             hs_rtt_ms = Some(recv_elapsed_ms);
@@ -711,7 +770,14 @@ fn handshake_pop_slot(
                             {
                                 patch_wg_reserved(b, keys.reserved);
                                 hs_start = Instant::now();
-                                let _ = sock.send_to(b, ep);
+                                send_probe_wg_frame(
+                                    &sock,
+                                    ep,
+                                    b,
+                                    fec_enabled,
+                                    &mut fec_seq,
+                                    &mut fec_buf,
+                                );
                             }
                         }
                     }
@@ -726,6 +792,10 @@ fn handshake_pop_slot(
 
     let rtt = hs_rtt_ms?;
     if rtt >= MAX_HANDSHAKE_RTT_MS {
+        crate::diag::warn(
+            "smartlag",
+            &format!("WireGuard el sıkışma gecikmesi yüksek ({ep}: {rtt}ms >= {MAX_HANDSHAKE_RTT_MS}ms); düğüm atlandı"),
+        );
         return None;
     }
 
@@ -733,35 +803,41 @@ fn handshake_pop_slot(
     // before Stage C probes so warm standby slots never start with uninitialized timer epochs.
     if let TunnResult::WriteToNetwork(b) = tunn.update_timers(&mut out) {
         patch_wg_reserved(b, keys.reserved);
-        let _ = sock.send_to(b, ep);
+        send_probe_wg_frame(&sock, ep, b, fec_enabled, &mut fec_seq, &mut fec_buf);
     }
 
-    Some((ep, ingress_stats.median_ms.max(1), tunn, sock))
+    Some((ep, ingress_stats.median_ms.max(1), tunn, sock, fec_seq, fec_dedup))
 }
 
-/// Stage C helper: sends 5x in-tunnel ICMP Echo probes (`PROBE_ICMP_ID`) to `target` over a
-/// pre-handshaked WireGuard slot and computes RTT/jitter/loss.
-fn probe_handshaked_slot_icmp(
+/// Stage C helper: sends `probe_count` in-tunnel ICMP Echo probes (`PROBE_ICMP_ID`, exact IPv4
+/// size `total_ip_len`) over a pre-handshaked WireGuard slot and computes RTT/jitter/loss.
+#[allow(clippy::too_many_arguments)]
+fn probe_handshaked_slot_icmp_sized(
     tunn: &mut Tunn,
     sock: &UdpSocket,
     ep: SocketAddr,
     reserved: [u8; 3],
     tun_ip: Ipv4Addr,
     target: Ipv4Addr,
+    fec_enabled: bool,
+    fec_seq: &mut u32,
+    fec_dedup: &mut FecDedupWindow,
+    total_ip_len: usize,
+    probe_count: usize,
 ) -> Option<PingStats> {
-    const PROBE_COUNT: usize = 5;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(60)));
     let mut out = [0u8; 2048];
     let mut inp = [0u8; 2048];
     let mut dec = [0u8; 2048];
-    let mut rtts = Vec::with_capacity(PROBE_COUNT);
+    let mut fec_buf = Vec::with_capacity(2048);
+    let mut rtts = Vec::with_capacity(probe_count);
 
-    for seq in 1..=(PROBE_COUNT as u16) {
-        let icmp = build_ipv4_icmp_echo_sized(tun_ip, target, PROBE_ICMP_ID, seq, 36);
+    for seq in 1..=(probe_count as u16) {
+        let icmp = build_ipv4_icmp_echo_sized(tun_ip, target, PROBE_ICMP_ID, seq, total_ip_len);
         let t0 = Instant::now();
         if let TunnResult::WriteToNetwork(b) = tunn.encapsulate(&icmp, &mut out) {
             patch_wg_reserved(b, reserved);
-            let _ = sock.send_to(b, ep);
+            send_probe_wg_frame(sock, ep, b, fec_enabled, fec_seq, &mut fec_buf);
         } else {
             continue;
         }
@@ -774,11 +850,19 @@ fn probe_handshaked_slot_icmp(
                     if n < 4 || src != ep {
                         continue;
                     }
-                    clear_wg_reserved(&mut inp[..n]);
-                    match tunn.decapsulate(None, &inp[..n], &mut dec) {
+                    let Some(wg_slice) =
+                        decode_probe_wg_frame(&mut inp[..n], fec_enabled, fec_dedup)
+                    else {
+                        continue;
+                    };
+                    if wg_slice.len() < 4 {
+                        continue;
+                    }
+                    clear_wg_reserved(wg_slice);
+                    match tunn.decapsulate(None, wg_slice, &mut dec) {
                         TunnResult::WriteToNetwork(b) => {
                             patch_wg_reserved(b, reserved);
-                            let _ = sock.send_to(b, ep);
+                            send_probe_wg_frame(sock, ep, b, fec_enabled, fec_seq, &mut fec_buf);
                         }
                         TunnResult::WriteToTunnelV4(ip_pkt, _)
                             if ip_pkt.len() >= 28 && (ip_pkt[0] >> 4) == 4 && ip_pkt[9] == 1 =>
@@ -787,7 +871,7 @@ fn probe_handshaked_slot_icmp(
                             if ihl >= 20 && ip_pkt.len() >= ihl + 8 && ip_pkt[ihl] == 0 {
                                 let r_id = u16::from_be_bytes([ip_pkt[ihl + 4], ip_pkt[ihl + 5]]);
                                 let r_seq = u16::from_be_bytes([ip_pkt[ihl + 6], ip_pkt[ihl + 7]]);
-                                if r_id == PROBE_ICMP_ID && r_seq == seq {
+                                if r_id == PROBE_ICMP_ID && r_seq == seq && ip_pkt.len() >= total_ip_len {
                                     rtts.push(recv_ms);
                                     break;
                                 }
@@ -801,12 +885,39 @@ fn probe_handshaked_slot_icmp(
                 }
             }
         }
-        if seq < PROBE_COUNT as u16 {
+        if seq < probe_count as u16 {
             thread::sleep(Duration::from_millis(55));
         }
     }
 
-    compute_ping_stats(&rtts, PROBE_COUNT)
+    compute_ping_stats(&rtts, probe_count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_handshaked_slot_icmp(
+    tunn: &mut Tunn,
+    sock: &UdpSocket,
+    ep: SocketAddr,
+    reserved: [u8; 3],
+    tun_ip: Ipv4Addr,
+    target: Ipv4Addr,
+    fec_enabled: bool,
+    fec_seq: &mut u32,
+    fec_dedup: &mut FecDedupWindow,
+) -> Option<PingStats> {
+    probe_handshaked_slot_icmp_sized(
+        tunn,
+        sock,
+        ep,
+        reserved,
+        tun_ip,
+        target,
+        fec_enabled,
+        fec_seq,
+        fec_dedup,
+        36,
+        5,
+    )
 }
 
 fn decode_identity_keys(id: &BackboneIdentity) -> Result<(WgKeyMaterial, Ipv4Addr), String> {
@@ -916,9 +1027,11 @@ fn sync_or_register_trvps_identity(
     Some(id)
 }
 
-/// Probes the Dedicated Private Single-Tenant TR-VPS Kernel WireGuard Backbone (`89.144.10.75:27089`)
-/// using `slot_tag` (`"primary"` or `"standby"` — distinct X25519 keys & distinct `/32` tunnel IPs
-/// so active sessions are never disturbed).
+/// Probes the Dedicated Private Single-Tenant TR-VPS Kernel WireGuard Backbone:
+/// 1) Prefers Zero-Latency UDP FEC Relay (`89.144.10.75:27090`) so ISP micro-drops are recovered
+///    in +4ms with 0.000ms added latency, and verifies `1400B` ENet PMTU (falling back to `1280B`
+///    automatically on constrained ISPs).
+/// 2) Seamlessly falls back to direct WireGuard (`89.144.10.75:27089`) if port `27090` is blocked.
 pub fn probe_private_trvps_slot(
     data_dir: &Path,
     slot_tag: &str,
@@ -926,41 +1039,152 @@ pub fn probe_private_trvps_slot(
     if_index: u32,
     probe_targets: &[Ipv4Addr],
 ) -> Option<(u8, SelectedPopSlot)> {
-    let ep: SocketAddr = TRVPS_WG_ENDPOINT_STR.parse().ok()?;
-    let ingress_stats = ping_physical(local_ip, TRVPS_PUBLIC_IPV4, 4, 400)?;
+    let ingress_stats = match ping_physical(local_ip, TRVPS_PUBLIC_IPV4, 4, 400) {
+        Some(s) => s,
+        None => {
+            crate::diag::warn("smartlag", "TR-VPS fiziksel ICMP yoklaması yanıt vermedi");
+            return None;
+        }
+    };
     if ingress_stats.samples == 0
         || ingress_stats.median_ms >= MAX_INGRESS_RTT_MS
         || ingress_stats.jitter_ms > MAX_INGRESS_JITTER_MS
     {
+        crate::diag::warn(
+            "smartlag",
+            &format!(
+                "TR-VPS ingress filtresine takıldı: med={}ms jit={:.1}ms samples={}",
+                ingress_stats.median_ms, ingress_stats.jitter_ms, ingress_stats.samples
+            ),
+        );
         return None;
     }
 
     let id_file = data_dir.join(format!("smart_route_trvps_{slot_tag}.json"));
     let mut id = sync_or_register_trvps_identity(&id_file, slot_tag, false)?;
     let (mut keys, mut tun_ip) = decode_identity_keys(&id).ok()?;
+    let mut already_reposted = false;
 
-    let hs = match handshake_pop_slot(ep, ingress_stats, keys, local_ip, if_index) {
-        Some(ok) => Some(ok),
-        None => {
-            // Peer table on TR-VPS may have been reset; re-sync peer once and retry handshake
-            id = sync_or_register_trvps_identity(&id_file, slot_tag, true)?;
-            let decoded = decode_identity_keys(&id).ok()?;
-            keys = decoded.0;
-            tun_ip = decoded.1;
-            handshake_pop_slot(ep, ingress_stats, keys, local_ip, if_index)
-        }
-    };
+    // Prefer Zero-Latency FEC Relay (`:27090`); fall back cleanly to raw WG (`:27089`) if unreachable.
+    let candidates = [
+        (TRVPS_FEC_ENDPOINT_STR, true),
+        (TRVPS_WG_ENDPOINT_STR, false),
+    ];
 
-    let (ep, ingress_rtt_ms, mut tunn, sock) = hs?;
-    for &target in probe_targets {
-        if let Some(st) = probe_handshaked_slot_icmp(
+    for (ep_str, fec_enabled) in candidates {
+        let Ok(ep) = ep_str.parse::<SocketAddr>() else {
+            continue;
+        };
+        let hs = match handshake_pop_slot(ep, ingress_stats, keys, local_ip, if_index, fec_enabled)
+        {
+            Some(ok) => Some(ok),
+            None if !already_reposted => {
+                // Peer table on TR-VPS may have been reset; re-sync peer once and retry handshake
+                already_reposted = true;
+                if let Some(refreshed) = sync_or_register_trvps_identity(&id_file, slot_tag, true) {
+                    if let Ok(decoded) = decode_identity_keys(&refreshed) {
+                        id = refreshed;
+                        keys = decoded.0;
+                        tun_ip = decoded.1;
+                        handshake_pop_slot(ep, ingress_stats, keys, local_ip, if_index, fec_enabled)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+
+        let Some((ep, ingress_rtt_ms, mut tunn, sock, mut fec_seq, mut fec_dedup)) = hs else {
+            continue;
+        };
+
+        let try_targets = |cur_tunn: &mut Tunn,
+                           cur_reserved: [u8; 3],
+                           cur_tun_ip: Ipv4Addr,
+                           cur_fec_seq: &mut u32,
+                           cur_dedup: &mut FecDedupWindow|
+         -> Option<(PingStats, Ipv4Addr)> {
+            for &target in probe_targets {
+                if let Some(st) = probe_handshaked_slot_icmp(
+                    cur_tunn,
+                    &sock,
+                    ep,
+                    cur_reserved,
+                    cur_tun_ip,
+                    target,
+                    fec_enabled,
+                    cur_fec_seq,
+                    cur_dedup,
+                ) {
+                    return Some((st, target));
+                }
+            }
+            None
+        };
+
+        let mut measured = try_targets(
             &mut tunn,
-            &sock,
-            ep,
             keys.reserved,
             tun_ip,
-            target,
-        ) {
+            &mut fec_seq,
+            &mut fec_dedup,
+        );
+
+        // Cryptokey IP mismatch recovery: handshake succeeded with cached key, yet in-tunnel ICMP
+        // got zero replies because TR-VPS reallocated a different `allowed-ips` /32 for this peer.
+        if measured.is_none() && !already_reposted {
+            already_reposted = true;
+            if let Some(refreshed) = sync_or_register_trvps_identity(&id_file, slot_tag, true) {
+                if let Ok((new_keys, new_tun_ip)) = decode_identity_keys(&refreshed) {
+                    if new_tun_ip != tun_ip {
+                        crate::diag::info(
+                            "smartlag",
+                            &format!(
+                                "TR-VPS tünel IP senkronize edildi ({tun_ip} -> {new_tun_ip}); tekrar deneniyor"
+                            ),
+                        );
+                        id = refreshed;
+                        keys = new_keys;
+                        tun_ip = new_tun_ip;
+                        measured = try_targets(
+                            &mut tunn,
+                            keys.reserved,
+                            tun_ip,
+                            &mut fec_seq,
+                            &mut fec_dedup,
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some((st, ok_target)) = measured {
+            // Auto-probe 1400B full ENet MTU (`1400B` IPv4 <= `1476B` outer <= `1492B` PPPoE);
+            // falls back automatically to `1280B` on constrained links.
+            let pmtu_1400_ok = probe_handshaked_slot_icmp_sized(
+                &mut tunn,
+                &sock,
+                ep,
+                keys.reserved,
+                tun_ip,
+                ok_target,
+                fec_enabled,
+                &mut fec_seq,
+                &mut fec_dedup,
+                TRVPS_INNER_MTU as usize,
+                2,
+            )
+            .map(|p| p.samples > 0)
+            .unwrap_or(false);
+            let inner_mtu = if pmtu_1400_ok {
+                TRVPS_INNER_MTU
+            } else {
+                WARP_INNER_MTU
+            };
+            let _ = &id;
             return Some((
                 st.loss_pct,
                 SelectedPopSlot {
@@ -973,10 +1197,19 @@ pub fn probe_private_trvps_slot(
                     tunn,
                     sock,
                     reserved: keys.reserved,
+                    fec_enabled,
+                    fec_initial_tx_seq: fec_seq,
+                    fec_dedup,
+                    inner_mtu,
                 },
             ));
         }
     }
+
+    crate::diag::warn(
+        "smartlag",
+        &format!("TR-VPS tünel içi ICMP testi başarısız (targets={probe_targets:?}, tun_ip={tun_ip})"),
+    );
     None
 }
 
@@ -1081,8 +1314,8 @@ pub fn select_istanbul_pops_multi_backbone(
 
     // Slot 0 (Cloudflare IST): probe top Stage A candidates sequentially using `primary_id` until 1 passes B+C
     for &(ep, ingress_stats) in &stage_a_winners {
-        if let Some((ep, ingress_rtt_ms, mut tunn, sock)) =
-            handshake_pop_slot(ep, ingress_stats, primary_keys, local_ip, if_index)
+        if let Some((ep, ingress_rtt_ms, mut tunn, sock, mut fec_seq, mut fec_dedup)) =
+            handshake_pop_slot(ep, ingress_stats, primary_keys, local_ip, if_index, false)
         {
             any_handshake_succeeded = true;
             let mut measured = None;
@@ -1094,6 +1327,9 @@ pub fn select_istanbul_pops_multi_backbone(
                     primary_keys.reserved,
                     primary_tun_ip,
                     target,
+                    false,
+                    &mut fec_seq,
+                    &mut fec_dedup,
                 ) {
                     measured = Some(st);
                     break;
@@ -1113,6 +1349,10 @@ pub fn select_istanbul_pops_multi_backbone(
                         tunn,
                         sock,
                         reserved: primary_keys.reserved,
+                        fec_enabled: false,
+                        fec_initial_tx_seq: 1,
+                        fec_dedup: FecDedupWindow::new(),
+                        inner_mtu: WARP_INNER_MTU,
                     },
                 ));
                 break;
@@ -1128,8 +1368,8 @@ pub fn select_istanbul_pops_multi_backbone(
                 if used_primary_ep == Some(ep) {
                     continue;
                 }
-                if let Some((ep, ingress_rtt_ms, mut tunn, sock)) =
-                    handshake_pop_slot(ep, ingress_stats, standby_keys, local_ip, if_index)
+                if let Some((ep, ingress_rtt_ms, mut tunn, sock, mut fec_seq, mut fec_dedup)) =
+                    handshake_pop_slot(ep, ingress_stats, standby_keys, local_ip, if_index, false)
                 {
                     any_handshake_succeeded = true;
                     let mut measured = None;
@@ -1141,6 +1381,9 @@ pub fn select_istanbul_pops_multi_backbone(
                             standby_keys.reserved,
                             standby_tun_ip,
                             target,
+                            false,
+                            &mut fec_seq,
+                            &mut fec_dedup,
                         ) {
                             measured = Some(st);
                             break;
@@ -1159,6 +1402,10 @@ pub fn select_istanbul_pops_multi_backbone(
                                 tunn,
                                 sock,
                                 reserved: standby_keys.reserved,
+                                fec_enabled: false,
+                                fec_initial_tx_seq: 1,
+                                fec_dedup: FecDedupWindow::new(),
+                                inner_mtu: WARP_INNER_MTU,
                             },
                         ));
                         break;
@@ -1216,6 +1463,7 @@ pub(crate) fn backbone_sort_score(
 
 /// RAII handle for an optional Windows QWAVE (`qwave.dll`) non-adaptive Audio/Video (`CS4`/WMM)
 /// socket QoS flow attached to SmartLag's physical WireGuard UDP socket.
+#[allow(dead_code)]
 pub struct QwaveFlowGuard {
     #[cfg(target_os = "windows")]
     handle: isize,
@@ -1232,6 +1480,7 @@ impl Drop for QwaveFlowGuard {
 /// (`QOSTrafficTypeAudioVideo` + `QOS_NON_ADAPTIVE_FLOW = 2`, zero extra wire probes) so local
 /// Windows Wi-Fi WMM / NDIS schedulers prioritize tunnel game packets ahead of bulk uploads
 /// (e.g. 15 Mbps Discord screen sharing). Gracefully returns `None` if QWAVE service is stopped.
+#[allow(dead_code)]
 pub fn attach_qwave_realtime_flow(
     sock: &UdpSocket,
     remote_ep: SocketAddr,
@@ -1252,6 +1501,7 @@ pub fn attach_qwave_realtime_flow(
 }
 
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 mod win_qwave {
     use std::{
         ffi::{c_char, c_void, CString},

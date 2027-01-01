@@ -60,6 +60,9 @@ pub struct NativeEngineConfig {
     pub hostlist: Vec<String>,
     pub custom_exes: Vec<String>,
     pub desync_params: DesyncParams,
+    /// Optional per-domain-suffix desync parameter overrides (e.g. `("roblox.com", params)`),
+    /// enabling multi-service optimal DPI strategies simultaneously in one engine.
+    pub domain_overrides: Vec<(String, DesyncParams)>,
     pub log_file: Option<PathBuf>,
     /// When true, runs as a priority-1000 sidecar alongside winws.exe:
     /// lets winws.exe handle static `hostlist` domains, while this worker handles
@@ -67,6 +70,36 @@ pub struct NativeEngineConfig {
     pub sidecar_mode: bool,
     /// Shared set of domains dynamically discovered as ISP-poisoned by `dns_shield`.
     pub dynamic_domains: Arc<RwLock<HashSet<String>>>,
+}
+
+/// Resolves the effective `DesyncParams` for `domain` using longest exact/dot-boundary suffix match
+/// against `overrides`, falling back cleanly to `default_params` when no override matches.
+pub fn resolve_domain_desync_params(
+    domain: &str,
+    overrides: &[(String, DesyncParams)],
+    default_params: &DesyncParams,
+) -> DesyncParams {
+    if overrides.is_empty() {
+        return default_params.clone();
+    }
+    let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut best_len = 0usize;
+    let mut best_params: Option<&DesyncParams> = None;
+    for (suffix, params) in overrides {
+        let s = suffix.trim().trim_end_matches('.');
+        if s.is_empty() {
+            continue;
+        }
+        let matched = clean == s
+            || (clean.len() > s.len()
+                && clean.ends_with(s)
+                && clean.as_bytes()[clean.len() - s.len() - 1] == b'.');
+        if matched && s.len() > best_len {
+            best_len = s.len();
+            best_params = Some(params);
+        }
+    }
+    best_params.cloned().unwrap_or_else(|| default_params.clone())
 }
 
 /// Protected unblocked domains (Steam, ROB RUN / Kefir, game CDNs, Epic Online Services / EAC,
@@ -157,6 +190,8 @@ pub struct NativeWorkerHandle {
     join_handle: Option<thread::JoinHandle<()>>,
     active_handle: Arc<Mutex<Option<Arc<WinDivertHandle>>>>,
     desync_params: Arc<RwLock<DesyncParams>>,
+    domain_overrides: Arc<RwLock<Vec<(String, DesyncParams)>>>,
+    passthrough_all: Arc<AtomicBool>,
     pub stats: Arc<EngineStats>,
 }
 
@@ -167,6 +202,19 @@ impl NativeWorkerHandle {
         if let Ok(mut w) = self.desync_params.write() {
             *w = params;
         }
+    }
+
+    /// Hot-swaps per-domain `DesyncParams` overrides in <1 µs in RAM without restarting WinDivert.
+    pub fn set_domain_overrides(&self, overrides: Vec<(String, DesyncParams)>) {
+        if let Ok(mut w) = self.domain_overrides.write() {
+            *w = overrides;
+        }
+    }
+
+    /// Temporarily puts the packet worker into pure passthrough mode (no DPI desync),
+    /// used strictly during the 1.5s direct-reachability diagnostic stage of the optimizer.
+    pub fn set_passthrough_all(&self, passthrough: bool) {
+        self.passthrough_all.store(passthrough, Ordering::SeqCst);
     }
 
     pub fn is_running(&self) -> bool {
@@ -198,6 +246,8 @@ impl NativeWorkerHandle {
             join_handle: None,
             active_handle: Arc::new(Mutex::new(None)),
             desync_params: Arc::new(RwLock::new(DesyncParams::default())),
+            domain_overrides: Arc::new(RwLock::new(Vec::new())),
+            passthrough_all: Arc::new(AtomicBool::new(false)),
             stats,
         }
     }
@@ -260,12 +310,16 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
     let stats = Arc::new(EngineStats::default());
     let active_handle = Arc::new(Mutex::new(Some(Arc::clone(&handle))));
     let live_desync_params = Arc::new(RwLock::new(config.desync_params.clone()));
+    let live_domain_overrides = Arc::new(RwLock::new(config.domain_overrides.clone()));
+    let passthrough_all = Arc::new(AtomicBool::new(false));
 
     let thread_stop = Arc::clone(&stop_signal);
     let thread_stats = Arc::clone(&stats);
     let thread_handle = Arc::clone(&handle);
     let thread_active_slot = Arc::clone(&active_handle);
     let thread_desync_params = Arc::clone(&live_desync_params);
+    let thread_domain_overrides = Arc::clone(&live_domain_overrides);
+    let thread_passthrough = Arc::clone(&passthrough_all);
 
     let join_handle = thread::Builder::new()
         .name("slipstream-native-engine".into())
@@ -532,47 +586,53 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
                             }
 
                             if let Some(domain) = matched_domain {
-                                if let Some(parsed) = parse_packet(raw) {
-                                    let active_params = thread_desync_params
-                                        .read()
-                                        .map(|g| g.clone())
-                                        .unwrap_or_else(|_| config.desync_params.clone());
-                                    let injected = apply_desync(
-                                        &parsed,
-                                        tls_info_holder.as_ref(),
-                                        http_info_holder.as_ref(),
-                                        &active_params,
-                                    );
+                                if !thread_passthrough.load(Ordering::Relaxed) {
+                                    if let Some(parsed) = parse_packet(raw) {
+                                        let fallback_params = thread_desync_params
+                                            .read()
+                                            .map(|g| g.clone())
+                                            .unwrap_or_else(|_| config.desync_params.clone());
+                                        let active_params = thread_domain_overrides
+                                            .read()
+                                            .map(|ov| resolve_domain_desync_params(&domain, &ov, &fallback_params))
+                                            .unwrap_or(fallback_params);
+                                        let injected = apply_desync(
+                                            &parsed,
+                                            tls_info_holder.as_ref(),
+                                            http_info_holder.as_ref(),
+                                            &active_params,
+                                        );
 
-                                    if !injected.is_empty() {
-                                        let mut send_addr = addr;
-                                        send_addr.set_impostor(true);
-                                        // build_packet() already computed exact IP/TCP checksums (including intentional badsum if requested);
-                                        // mark checksums valid so Windows NIC offload transmits our packets verbatim.
-                                        send_addr.set_ip_checksum(true);
-                                        send_addr.set_tcp_checksum(true);
-                                        send_addr.set_udp_checksum(true);
+                                        if !injected.is_empty() {
+                                            let mut send_addr = addr;
+                                            send_addr.set_impostor(true);
+                                            // build_packet() already computed exact IP/TCP checksums (including intentional badsum if requested);
+                                            // mark checksums valid so Windows NIC offload transmits our packets verbatim.
+                                            send_addr.set_ip_checksum(true);
+                                            send_addr.set_tcp_checksum(true);
+                                            send_addr.set_udp_checksum(true);
 
-                                        for pkt in injected {
-                                            let _ = thread_handle.send(&pkt, &send_addr);
+                                            for pkt in injected {
+                                                let _ = thread_handle.send(&pkt, &send_addr);
+                                            }
+
+                                            thread_stats.packets_desynced.fetch_add(1, Ordering::Relaxed);
+
+                                            if let (Some(w), true) = (
+                                                log_writer.as_mut(),
+                                                thread_stats.packets_desynced.load(Ordering::Relaxed) < 400,
+                                            ) {
+                                                let proto_tag = if is_tls { "TLS SNI" } else { "HTTP Host" };
+                                                let exe_tag = if is_custom_exe { " [Custom EXE Tunnel]" } else { "" };
+                                                let _ = writeln!(
+                                                    w,
+                                                    "[Slipstream Core] Desync applied -> {proto_tag}: {domain}{exe_tag} (Dst: {}:{})",
+                                                    parsed.ip.dst_ip(),
+                                                    parsed.tcp.dst_port
+                                                );
+                                            }
+                                            continue;
                                         }
-
-                                        thread_stats.packets_desynced.fetch_add(1, Ordering::Relaxed);
-
-                                        if let (Some(w), true) = (
-                                            log_writer.as_mut(),
-                                            thread_stats.packets_desynced.load(Ordering::Relaxed) < 400,
-                                        ) {
-                                            let proto_tag = if is_tls { "TLS SNI" } else { "HTTP Host" };
-                                            let exe_tag = if is_custom_exe { " [Custom EXE Tunnel]" } else { "" };
-                                            let _ = writeln!(
-                                                w,
-                                                "[Slipstream Core] Desync applied -> {proto_tag}: {domain}{exe_tag} (Dst: {}:{})",
-                                                parsed.ip.dst_ip(),
-                                                parsed.tcp.dst_port
-                                            );
-                                        }
-                                        continue;
                                     }
                                 }
                             }
@@ -635,6 +695,8 @@ pub fn start_native_engine(config: NativeEngineConfig) -> Result<NativeWorkerHan
         join_handle: Some(join_handle),
         active_handle,
         desync_params: live_desync_params,
+        domain_overrides: live_domain_overrides,
+        passthrough_all,
         stats,
     })
 }
@@ -675,6 +737,23 @@ mod tests {
         assert!(is_protected_game_exe("cs2.exe"));
         assert!(!is_protected_game_exe("Discord.exe"));
         assert!(!is_protected_game_exe("RobloxPlayerBeta.exe"));
+    }
+
+    #[test]
+    fn test_per_domain_desync_override_longest_suffix_match() {
+        let default_p = DesyncParams::from_flags(&["--dpi-desync=fake,split2", "--dpi-desync-ttl=4"]);
+        let rbx_p = DesyncParams::from_flags(&["--dpi-desync=fake,split2", "--dpi-desync-fooling=md5sig"]);
+        let specific_p = DesyncParams::from_flags(&["--dpi-desync=fake,split2", "--dpi-desync-fooling=badsum"]);
+        let overrides = vec![
+            ("roblox.com".into(), rbx_p.clone()),
+            ("gamejoin.roblox.com".into(), specific_p.clone()),
+        ];
+
+        assert_eq!(resolve_domain_desync_params("clientsettings.roblox.com", &overrides, &default_p), rbx_p);
+        assert_eq!(resolve_domain_desync_params("gamejoin.roblox.com", &overrides, &default_p), specific_p);
+        // Dot-boundary safety: `evilroblox.com` must NOT match `roblox.com`
+        assert_eq!(resolve_domain_desync_params("evilroblox.com", &overrides, &default_p), default_p);
+        assert_eq!(resolve_domain_desync_params("discord.com", &overrides, &default_p), default_p);
     }
 }
 

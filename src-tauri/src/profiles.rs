@@ -464,6 +464,7 @@ pub fn needs_voice(cfg: &Config) -> bool {
     enabled(cfg).any(|p| p.voice)
 }
 
+#[allow(dead_code)]
 pub fn probe_urls(cfg: &Config) -> Vec<String> {
     let mut v: Vec<String> = enabled(cfg).map(|p| p.probe.to_string()).take(2).collect();
     if v.is_empty() {

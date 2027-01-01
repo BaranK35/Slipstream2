@@ -94,6 +94,12 @@ pub struct MicroBucket {
     pub sched_hitch_ms: u16,
     pub avail_ram_mb: u32,
     pub mem_load_pct: u8,
+    #[serde(default)]
+    pub tx_iat_ms: u32,
+    #[serde(default)]
+    pub tx_err_delta: u16,
+    #[serde(default)]
+    pub fec_unrec_delta: u16,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -147,6 +153,17 @@ pub struct WindowDiagnosticsInput {
     pub min_avail_ram_mb: u32,
     pub max_mem_load_pct: u8,
     pub robrun_anomalies: Vec<GameLogAnomaly>,
+    pub wg_estimated_loss_pct: f32,
+    pub window_unrecovered_gaps: u64,
+    pub tx_send_errors: u64,
+    pub tx_send_last_os_err: i32,
+    pub fec_enabled: bool,
+    pub fec_recovered_rx: u64,
+    pub fec_reordered_rx: u64,
+    pub max_tx_pkt_bytes: u16,
+    pub max_rx_pkt_bytes: u16,
+    pub max_tx_iat_ms: u32,
+    pub active_inner_mtu: u16,
 }
 
 /// Pure 6-Layer Mathematical Root-Cause Attribution Engine (deterministic & unit-tested).
@@ -169,17 +186,26 @@ pub fn classify_incident(inp: &WindowDiagnosticsInput) -> ClassificationResult {
         || gw_spike >= GW_SPIKE_DELTA_MS
         || (inp.max_nic_kbps >= LAN_FLOOD_KBPS && (gw_spike >= 6 || inp.max_rx_gap_ms >= RX_MICRO_STUTTER_GAP_MS))
     {
-        return ClassificationResult {
-            root_cause_code: "LOCAL_MODEM_WIFI_OR_LAN_SATURATION".into(),
-            root_cause_tr: "Ev Modemi / Wi-Fi / Yerel Ağ (LAN) Doygunluğu".into(),
-            confidence_pct: 97,
-            summary_tr: format!(
+        let summary_tr = if inp.gw_probe_losses == 0 && gw_spike < 6 {
+            format!(
+                "Yerel ağda {:.1} Mbps yüksek arka plan trafiği algılandı (modem pingi {}ms sabit). Eşzamanlı indirme veya yüksek bit hızlı yayın akışı oyun paketlerinde boşluk oluşturdu.",
+                inp.max_nic_kbps as f32 / 1000.0,
+                inp.baseline_gw_ms
+            )
+        } else {
+            format!(
                 "Yerel modem/ağ geçidi pingi {}ms tabanından +{}ms sıçradı (kayıp: {}, LAN tepe hız: {:.1} Mbps). Paketler İSS'ye bile ulaşmadan ev modemi veya Wi-Fi kuyruğunda birikti.",
                 inp.baseline_gw_ms,
                 gw_spike,
                 inp.gw_probe_losses,
                 inp.max_nic_kbps as f32 / 1000.0
-            ),
+            )
+        };
+        return ClassificationResult {
+            root_cause_code: "LOCAL_MODEM_WIFI_OR_LAN_SATURATION".into(),
+            root_cause_tr: "Ev Modemi / Wi-Fi / Yerel Ağ (LAN) Doygunluğu".into(),
+            confidence_pct: 97,
+            summary_tr,
             recommended_fix_tr: "Wi-Fi yerine Ethernet kablosu kullanın, arka planda indirme/yükleme yapan uygulamayı durdurun ve modem QoS/SQM ayarını açın.".into(),
             should_promote_standby: false,
         };
@@ -315,20 +341,102 @@ pub fn classify_incident(inp: &WindowDiagnosticsInput) -> ClassificationResult {
         };
     }
 
-    // Layer 7: Nominal Manual Snapshot
+    // Layer 6b: Confirmed Unrecovered Wire Packet Loss or Socket TX Send Error
+    // Uses true per-window unrecovered FEC sequence gaps when FEC is active (never boringtun's
+    // 120s cumulative session ratio when FEC already recovered all packets in-order!).
+    let confirmed_wire_loss = if inp.fec_enabled {
+        inp.window_unrecovered_gaps > 0
+    } else {
+        inp.wg_estimated_loss_pct >= 0.05
+    };
+    if confirmed_wire_loss || inp.tx_send_errors > 0 {
+        let fec_note = if inp.fec_enabled {
+            format!(
+                " | FEC Kurtarılan: {} pkt (Sıralanan: {}, Kayıp: {})",
+                inp.fec_recovered_rx, inp.fec_reordered_rx, inp.window_unrecovered_gaps
+            )
+        } else {
+            format!(" | FEC Pasif (WG Kayıp: %{:.2})", inp.wg_estimated_loss_pct)
+        };
+        let os_err_note = if inp.tx_send_errors > 0 {
+            format!(
+                " | Soket TX Hatası: {} (Win32={})",
+                inp.tx_send_errors, inp.tx_send_last_os_err
+            )
+        } else {
+            String::new()
+        };
+        return ClassificationResult {
+            root_cause_code: "WIRE_PACKET_LOSS_MICRO_DROP".into(),
+            root_cause_tr: "Hat / Tünel Mikro Paket Kaybı (Rollback Tetikleyicisi)".into(),
+            confidence_pct: 95,
+            summary_tr: format!(
+                "Ping sabit ({}ms) görünse de pencerede doğrulanmış paket kaybı veya TX hatası saptandı (Maks RX boşluk: {}ms, Maks TX boşluk: {}ms, Maks paket: TX={}B/RX={}B, MTU={}){}{}.",
+                inp.max_game_ms.unwrap_or(inp.baseline_game_ms),
+                inp.max_rx_gap_ms,
+                inp.max_tx_iat_ms,
+                inp.max_tx_pkt_bytes,
+                inp.max_rx_pkt_bytes,
+                inp.active_inner_mtu,
+                os_err_note,
+                fec_note
+            ),
+            recommended_fix_tr: "Sıralı FEC mikro-resequencer (+3ms / 4.2ms), 8MB soket tamponu ve LSOv2 uyumlu Upload Kalkanı aktif; eşzamanlı ağır yüklemeleri azaltın.".into(),
+            should_promote_standby: false,
+        };
+    }
+
+    // Layer 6c (Layer 10): Upstream Client InputTimeBuffer (56ms) Starvation Detector
+    // Catches >58ms active battle TX gaps (e.g. post-loot sprint/jump input underrun) that
+    // previously masqueraded as NOMINAL_FLOW_SNAPSHOT!
+    if inp.max_tx_iat_ms >= 58 {
+        return ClassificationResult {
+            root_cause_code: "UPSTREAM_INPUT_BUFFER_STARVATION".into(),
+            root_cause_tr: "İstemci Girdi Tamponu Açlığı (TX > 56ms Rollback)".into(),
+            confidence_pct: 94,
+            summary_tr: format!(
+                "Aktif maç sırasında istemci->sunucu girdi paket aralığı {}ms değerine ulaştı (sunucu InputTimeBufferSize=56ms sınırını aştı; CPU: %{}, Oyun ping: {}ms, Maks RX boşluğu: {}ms).",
+                inp.max_tx_iat_ms,
+                inp.max_sys_cpu_pct,
+                inp.max_game_ms.unwrap_or(inp.baseline_game_ms),
+                inp.max_rx_gap_ms
+            ),
+            recommended_fix_tr: "Oyun CPU önceliği (ABOVE_NORMAL), LSOv2 alt-bölümleme ve sıfır kilitli tünel veri düzlemi devreye alındı; arka planda %100 CPU tüketen derleme/tarayıcı işlemlerini kapatın.".into(),
+            should_promote_standby: false,
+        };
+    }
+
+    // Layer 7: Nominal Manual Snapshot (with transparent micro-jitter & in-order FEC recovery disclosure)
+    let mut nominal_summary = format!(
+        "Son 30sn 100ms telemetride paket kaybı veya donma yok (Modem: {}ms, İSS: {}ms, Oyun: {}ms, Maks RX boşluğu: {}ms, Maks TX aralığı: {}ms, Maks TX/RX: {}B/{}B, MTU: {}, CPU: %{}, Boş RAM: {} MB).",
+        inp.max_gw_ms.unwrap_or(inp.baseline_gw_ms),
+        inp.max_isp_ms.unwrap_or(inp.baseline_isp_ms),
+        inp.max_game_ms.unwrap_or(inp.baseline_game_ms),
+        inp.max_rx_gap_ms,
+        inp.max_tx_iat_ms,
+        inp.max_tx_pkt_bytes,
+        inp.max_rx_pkt_bytes,
+        inp.active_inner_mtu,
+        inp.max_sys_cpu_pct,
+        inp.min_avail_ram_mb
+    );
+    if inp.fec_enabled && inp.fec_recovered_rx > 0 {
+        nominal_summary.push_str(&format!(
+            " [FEC Kalkanı {} kayıp paketi +3ms'de sıralı kurtardı]",
+            inp.fec_recovered_rx
+        ));
+    }
+    if inp.max_rx_gap_ms >= 68 {
+        nominal_summary.push_str(&format!(
+            " [Not: {}ms sunucu tick düzensizliği — Kefir ENet rollback eşiğine yakın]",
+            inp.max_rx_gap_ms
+        ));
+    }
     ClassificationResult {
         root_cause_code: "NOMINAL_FLOW_SNAPSHOT".into(),
         root_cause_tr: "Manuel Anlık Kayıt — Ağ ve Sistem Akıcı".into(),
         confidence_pct: 100,
-        summary_tr: format!(
-            "Son 30sn 100ms telemetride paket kaybı veya donma yok (Modem: {}ms, İSS: {}ms, Oyun: {}ms, Maks RX boşluğu: {}ms, CPU: %{}, Boş RAM: {} MB).",
-            inp.max_gw_ms.unwrap_or(inp.baseline_gw_ms),
-            inp.max_isp_ms.unwrap_or(inp.baseline_isp_ms),
-            inp.max_game_ms.unwrap_or(inp.baseline_game_ms),
-            inp.max_rx_gap_ms,
-            inp.max_sys_cpu_pct,
-            inp.min_avail_ram_mb
-        ),
+        summary_tr: nominal_summary,
         recommended_fix_tr: "Herhangi bir ağ veya sistem anomalisi saptanmadı; 6 katmanlı tam çekirdek telemetrisi incelenmek üzere TR-VPS'e yüklendi.".into(),
         should_promote_standby: false,
     }
@@ -371,6 +479,8 @@ struct MultiHopProbeState {
     latest_isp_ms: Option<u16>,
     latest_game_direct_ms: Option<u16>,
     latest_game_tun_ms: Option<u16>,
+    last_probed_target_prefix: Option<[u8; 3]>,
+    active_target_icmp_blocked: bool,
 
     gw_history: VecDeque<u16>,
     isp_history: VecDeque<u16>,
@@ -395,6 +505,8 @@ impl Default for MultiHopProbeState {
             latest_isp_ms: None,
             latest_game_direct_ms: None,
             latest_game_tun_ms: None,
+            last_probed_target_prefix: None,
+            active_target_icmp_blocked: false,
             gw_history: VecDeque::with_capacity(16),
             isp_history: VecDeque::with_capacity(16),
             game_direct_history: VecDeque::with_capacity(16),
@@ -453,7 +565,29 @@ struct LiveForensicExtras {
     wg_estimated_loss_pct: f32,
     wg_estimated_rtt_ms: Option<u32>,
     tx_send_errors: u64,
+    tx_send_last_os_err: i32,
     wintun_send_drops: u64,
+    fec_enabled: bool,
+    storm_mode: bool,
+    fec_recovered_rx: u64,
+    fec_reordered_rx: u64,
+    fec_unrecovered_gaps: u64,
+    fec_dups_suppressed_rx: u64,
+    max_tx_pkt_bytes: u16,
+    max_rx_pkt_bytes: u16,
+    max_tx_iat_ms: u32,
+    active_inner_mtu: u16,
+    recent_max_rx_gap_ms: u32,
+    recent_max_nic_tx_kbps: u32,
+    sustained_battle_flow: bool,
+    bg_shaper_active: bool,
+    bg_shaper_cap_kbps: u32,
+    bg_shaper_shaped_pkts: u64,
+    bg_shaper_drops: u64,
+    bg_shaper_bypassed_game_pkts: u64,
+    bg_shaper_lso_splits: u64,
+    auto_heal_count: u32,
+    last_auto_heal: Option<String>,
     top_processes: Vec<ProcessForensicRow>,
     bandwidth_hogs: Vec<BandwidthHogRow>,
 }
@@ -643,14 +777,30 @@ impl BlackboxRecorder {
                     // on tick 1 so initial baseline populates immediately), avoiding 1 Hz lock
                     // contention on `slot.tunn` from a Normal-priority thread.
                     let probe_tunnel_now = loop_idx == 1 || loop_idx.is_multiple_of(5);
-                    // Only treat tunnel ICMP timeout as a backbone failure if `target_ip` is known to
-                    // answer ICMP (EU-0 ROB RUN servers). Servers that block ICMP (e.g. Roblox) must
-                    // NEVER falsely accuse TR-VPS!
-                    let target_is_known_pingable = {
+                    // Probe the ACTUAL active game server IP honestly!
+                    // For Roblox EU `/24`s where `.33` blocks ICMP, fall back to the verified `.3` edge
+                    // in the SAME `/24` datacenter — NEVER substitute ROB RUN's Luxembourg `178.107.12.77`
+                    // as the displayed ping of a Roblox / CS2 / Valorant server!
+                    let target_is_robrun_eu = {
                         let [a, b, c, _] = target_ip.octets();
                         a == 178 && b == 107 && matches!(c, 10 | 11 | 12 | 15)
                     };
-                    let tun_probe_ip = if target_is_known_pingable {
+                    let active_is_other_game = {
+                        let g = pr_ctx.read().unwrap_or_else(|e| e.into_inner());
+                        g.detected_game
+                            .as_deref()
+                            .map(|name| !name.eq_ignore_ascii_case("ROB RUN"))
+                            .unwrap_or(false)
+                    };
+                    let game_probe_ip = if !target_ip.is_unspecified() {
+                        crate::smart_lag::fleet::roblox_probe_edge_for_ip(target_ip)
+                            .unwrap_or(target_ip)
+                    } else {
+                        Ipv4Addr::new(178, 107, 12, 77)
+                    };
+                    // Backbone liveness check uses ROB RUN EU-0 Luxembourg only when checking tunnel health
+                    // independently of ICMP-blocked game servers (prevents false TR-VPS failover).
+                    let backbone_health_ip = if target_is_robrun_eu {
                         target_ip
                     } else {
                         Ipv4Addr::new(178, 107, 12, 77)
@@ -673,7 +823,7 @@ impl BlackboxRecorder {
                         return;
                     }
                     let dir_game_res = if probe_direct_game {
-                        probe::ping_physical(physical_ip, tun_probe_ip, 1, 900)
+                        probe::ping_physical(physical_ip, game_probe_ip, 1, 900)
                             .filter(|st| st.samples > 0)
                             .map(|st| st.median_ms.min(9999) as u16)
                     } else {
@@ -682,17 +832,57 @@ impl BlackboxRecorder {
                     if pr_stop.load(Ordering::Acquire) {
                         return;
                     }
-                    let tun_res = if probe_tunnel_now {
+                    // Layer 3: Skip in-tunnel ICMP probe_in_tunnel() during active bidirectional
+                    // combat (< 1.5s TX+RX flow) once an initial tunnel RTT baseline exists!
+                    // Eliminates 100% of Normal-priority slot.tunn.lock() contention mid-fight.
+                    let existing_tun_baseline = {
+                        let p = pr_state.lock().unwrap_or_else(|e| e.into_inner());
+                        p.latest_game_tun_ms
+                    };
+                    let (tun_game_res, tun_backbone_res) = if probe_tunnel_now {
                         let dp_g = pr_dp.read().unwrap_or_else(|e| e.into_inner());
-                        dp_g.as_ref()
-                            .and_then(|dp| dp.probe_in_tunnel(tun_probe_ip, 32, 1, 900))
-                            .filter(|st| st.samples > 0)
-                            .map(|st| st.median_ms.min(9999) as u16)
+                        let combat_flowing = dp_g
+                            .as_ref()
+                            .is_some_and(|dp| dp.has_recent_bidirectional_flow(1_500));
+                        if combat_flowing && existing_tun_baseline.is_some() {
+                            (existing_tun_baseline, existing_tun_baseline)
+                        } else {
+                            let g_res = dp_g
+                                .as_ref()
+                                .and_then(|dp| dp.probe_in_tunnel(game_probe_ip, 32, 1, 900))
+                                .filter(|st| st.samples > 0)
+                                .map(|st| st.median_ms.min(9999) as u16);
+                            let b_res = if game_probe_ip == backbone_health_ip {
+                                g_res
+                            } else {
+                                dp_g.as_ref()
+                                    .and_then(|dp| {
+                                        dp.probe_in_tunnel(backbone_health_ip, 32, 1, 900)
+                                    })
+                                    .filter(|st| st.samples > 0)
+                                    .map(|st| st.median_ms.min(9999) as u16)
+                            };
+                            (g_res, b_res)
+                        }
                     } else {
-                        None
+                        (None, None)
                     };
 
                     let mut st = pr_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur_pref = [
+                        game_probe_ip.octets()[0],
+                        game_probe_ip.octets()[1],
+                        game_probe_ip.octets()[2],
+                    ];
+                    if st.last_probed_target_prefix != Some(cur_pref) {
+                        st.last_probed_target_prefix = Some(cur_pref);
+                        st.latest_game_direct_ms = None;
+                        st.latest_game_tun_ms = None;
+                        st.game_direct_history.clear();
+                        st.game_tun_history.clear();
+                        st.active_target_icmp_blocked = false;
+                    }
+
                     if gw_target.is_some() {
                         match gw_res {
                             Some(ms) => {
@@ -731,28 +921,45 @@ impl BlackboxRecorder {
                         }
                     }
 
-                    if let Some(ms) = dir_game_res {
-                        st.latest_game_direct_ms = Some(ms);
-                        if ms < 130 {
-                            if st.game_direct_history.len() >= 15 {
-                                st.game_direct_history.pop_front();
+                    if probe_direct_game {
+                        if let Some(ms) = dir_game_res {
+                            st.latest_game_direct_ms = Some(ms);
+                            st.active_target_icmp_blocked = false;
+                            if ms < 130 {
+                                if st.game_direct_history.len() >= 15 {
+                                    st.game_direct_history.pop_front();
+                                }
+                                st.game_direct_history.push_back(ms);
                             }
-                            st.game_direct_history.push_back(ms);
+                        } else if active_is_other_game && !target_is_robrun_eu {
+                            // Server blocks ICMP (e.g. Roblox US/Asia 128.116.63.33): NEVER display stale ROB RUN ping!
+                            st.latest_game_direct_ms = None;
+                            st.latest_game_tun_ms = None;
+                            st.active_target_icmp_blocked = true;
                         }
                     }
 
                     if probe_tunnel_now {
-                        match tun_res {
-                            Some(ms) => {
-                                st.latest_game_tun_ms = Some(ms);
+                        if let Some(ms) = tun_game_res {
+                            st.latest_game_tun_ms = Some(ms);
+                            st.active_target_icmp_blocked = false;
+                            if ms < 110 {
+                                if st.game_tun_history.len() >= 15 {
+                                    st.game_tun_history.pop_front();
+                                }
+                                st.game_tun_history.push_back(ms);
+                            }
+                        } else if active_is_other_game && !target_is_robrun_eu {
+                            st.latest_game_tun_ms = None;
+                            st.active_target_icmp_blocked = true;
+                        }
+
+                        // Tunnel liveness loss counters strictly track `tun_backbone_res` so ICMP-blocked
+                        // Roblox servers never falsely demote TR-VPS Özel.
+                        match tun_backbone_res {
+                            Some(_) => {
                                 st.consecutive_game_loss = 0;
                                 st.recent_game_losses = st.recent_game_losses.saturating_sub(1);
-                                if ms < 110 {
-                                    if st.game_tun_history.len() >= 15 {
-                                        st.game_tun_history.pop_front();
-                                    }
-                                    st.game_tun_history.push_back(ms);
-                                }
                             }
                             None => {
                                 let has_active_ep = {
@@ -804,11 +1011,17 @@ impl BlackboxRecorder {
                 let mut prev_etw_rx_pkts: u64 = 0;
                 let mut prev_etw_tx_bytes: u64 = 0;
                 let mut prev_etw_rx_bytes: u64 = 0;
+                let mut prev_tx_send_errors: u64 = 0;
+                let mut prev_fec_unrec: u64 = 0;
                 let mut prev_failovers: u64 = 0;
                 let mut recent_1s_tx: VecDeque<u32> = VecDeque::with_capacity(12);
                 let mut recent_1s_tun_tx: VecDeque<u32> = VecDeque::with_capacity(12);
+                let mut recent_2s_tun_rx: VecDeque<u32> = VecDeque::with_capacity(24);
                 let mut recent_2s_rx: VecDeque<u32> = VecDeque::with_capacity(24);
                 let mut recent_2s_micro_gaps: VecDeque<bool> = VecDeque::with_capacity(24);
+                let mut recent_2s_tx_starve: VecDeque<bool> = VecDeque::with_capacity(24);
+                let mut recent_1s_max_rx_gap: u32 = 0;
+                let mut recent_1s_max_nic_tx: u32 = 0;
                 let mut tun_tx_burst_start_ms: u64 = 0;
                 let mut last_tick = Instant::now();
                 let mut tick_idx: u64 = 0;
@@ -849,10 +1062,20 @@ impl BlackboxRecorder {
                     let d_tun_rx_p = micro.rx_packets.saturating_sub(prev_tun_rx_pkts) as u32;
                     let d_tun_tx_b = micro.tx_bytes.saturating_sub(prev_tun_tx_bytes);
                     let d_tun_rx_b = micro.rx_bytes.saturating_sub(prev_tun_rx_bytes);
+                    let d_tx_err = micro
+                        .tx_send_errors
+                        .saturating_sub(prev_tx_send_errors)
+                        .min(u16::MAX as u64) as u16;
+                    let d_fec_unrec = micro
+                        .fec_unrecovered_gaps
+                        .saturating_sub(prev_fec_unrec)
+                        .min(u16::MAX as u64) as u16;
                     prev_tun_tx_pkts = micro.tx_packets;
                     prev_tun_rx_pkts = micro.rx_packets;
                     prev_tun_tx_bytes = micro.tx_bytes;
                     prev_tun_rx_bytes = micro.rx_bytes;
+                    prev_tx_send_errors = micro.tx_send_errors;
+                    prev_fec_unrec = micro.fec_unrecovered_gaps;
 
                     // Compute Kernel ETW deltas (covers BOTH Tunnel AND Direct connections!)
                     let d_etw_tx_p = etw_snap.game_udp_tx_pkts.saturating_sub(prev_etw_tx_pkts) as u32;
@@ -884,11 +1107,19 @@ impl BlackboxRecorder {
                     }
                     recent_1s_tun_tx.push_back(d_tun_tx_p);
                     let tun_tx_pkts_last_1s: u32 = recent_1s_tun_tx.iter().sum();
+                    let active_tun_tx_ticks_1s: usize =
+                        recent_1s_tun_tx.iter().filter(|&&c| c > 0).count();
                     if tun_tx_pkts_last_1s == 0 {
                         tun_tx_burst_start_ms = 0;
                     } else if tun_tx_burst_start_ms == 0 {
                         tun_tx_burst_start_ms = micro.last_tx_ms.max(micro.elapsed_ms);
                     }
+
+                    if recent_2s_tun_rx.len() >= 20 {
+                        recent_2s_tun_rx.pop_front();
+                    }
+                    recent_2s_tun_rx.push_back(d_tun_rx_p);
+                    let tun_rx_pkts_last_2s: u32 = recent_2s_tun_rx.iter().sum();
 
                     if recent_2s_rx.len() >= 20 {
                         recent_2s_rx.pop_front();
@@ -900,11 +1131,20 @@ impl BlackboxRecorder {
                         sm_last_tx.store(started_t0.elapsed().as_millis() as u64, Ordering::Relaxed);
                     }
 
-                    // Sustained battle-flow guard: requires active match tickrate (>= 12 TX/s & >= 16 RX/2s)
-                    // so 5-6 Hz lobby heartbeats or loading screens NEVER trigger false stutter uploads,
-                    // while staying ultra-sensitive during real 20-64Hz gameplay!
-                    let sustained_battle_flow =
-                        tx_pkts_last_1s >= 12 && active_tx_ticks_1s >= 5 && rx_pkts_last_2s >= 16;
+                    // Layer 10: On Wintun-routed games (`tun_tx_pkts_last_1s > 0 || micro.tx_packets > 0`),
+                    // evaluate `sustained_battle_flow` strictly from real-time 100ms Wintun counters so
+                    // 1Hz batched ETW flushes NEVER false-arm battle detection during loading screens!
+                    let sustained_battle_flow = if tun_tx_pkts_last_1s > 0 || tun_rx_pkts_last_2s > 0
+                    {
+                        tun_tx_pkts_last_1s >= 12
+                            && active_tun_tx_ticks_1s >= 5
+                            && tun_rx_pkts_last_2s >= 16
+                    } else {
+                        tx_pkts_last_1s >= 12 && active_tx_ticks_1s >= 5 && rx_pkts_last_2s >= 16
+                    };
+                    crate::native_engine::process_tracker::set_combat_quiesce(
+                        sustained_battle_flow,
+                    );
 
                     // Strictly pass Wintun-only `tun_tx_pkts_last_1s` (NEVER ETW direct packet counts)
                     // and floor `last_rx_ms` at `tun_tx_burst_start_ms` so idle gaps between matches
@@ -931,6 +1171,8 @@ impl BlackboxRecorder {
                     } else {
                         0
                     };
+                    recent_1s_max_rx_gap = recent_1s_max_rx_gap.max(rx_gap_ms);
+                    recent_1s_max_nic_tx = recent_1s_max_nic_tx.max(sys_delta.nic_tx_kbps);
 
                     let mono_ms = started_t0.elapsed().as_millis() as u64;
                     let in_match_transition_grace = is_in_match_transition_grace(
@@ -948,6 +1190,17 @@ impl BlackboxRecorder {
                         rx_jitter_ms,
                     ));
                     let micro_stutter_hits_2s = recent_2s_micro_gaps.iter().filter(|&&f| f).count();
+
+                    let battle_tx_iat_ms = if !in_match_transition_grace && sustained_battle_flow {
+                        micro.peak_tx_iat_ms
+                    } else {
+                        0
+                    };
+                    if recent_2s_tx_starve.len() >= 20 {
+                        recent_2s_tx_starve.pop_front();
+                    }
+                    recent_2s_tx_starve.push_back(battle_tx_iat_ms >= 58);
+                    let tx_starve_hits_2s = recent_2s_tx_starve.iter().filter(|&&f| f).count();
 
                     let burst_q_kb = (micro.peak_burst_queue_bytes.div_ceil(1024)) as u32;
 
@@ -1001,6 +1254,9 @@ impl BlackboxRecorder {
                         sched_hitch_ms,
                         avail_ram_mb,
                         mem_load_pct,
+                        tx_iat_ms: battle_tx_iat_ms,
+                        tx_err_delta: d_tx_err,
+                        fec_unrec_delta: d_fec_unrec,
                     };
 
                     {
@@ -1043,7 +1299,23 @@ impl BlackboxRecorder {
                         ex.wg_estimated_loss_pct = micro.wg_estimated_loss_pct;
                         ex.wg_estimated_rtt_ms = micro.wg_estimated_rtt_ms;
                         ex.tx_send_errors = micro.tx_send_errors;
+                        ex.tx_send_last_os_err = micro.tx_send_last_os_err;
                         ex.wintun_send_drops = micro.wintun_send_drops;
+                        ex.fec_enabled = micro.fec_enabled;
+                        ex.storm_mode = micro.storm_mode;
+                        ex.fec_recovered_rx = micro.fec_recovered_rx;
+                        ex.fec_reordered_rx = micro.fec_reordered_rx;
+                        ex.fec_unrecovered_gaps = micro.fec_unrecovered_gaps;
+                        ex.fec_dups_suppressed_rx = micro.fec_dups_suppressed_rx;
+                        ex.max_tx_pkt_bytes = ex.max_tx_pkt_bytes.max(micro.max_tx_pkt_bytes);
+                        ex.max_rx_pkt_bytes = ex.max_rx_pkt_bytes.max(micro.max_rx_pkt_bytes);
+                        ex.max_tx_iat_ms = battle_tx_iat_ms;
+                        ex.active_inner_mtu = micro.active_inner_mtu;
+                        ex.recent_max_rx_gap_ms = recent_1s_max_rx_gap;
+                        ex.recent_max_nic_tx_kbps = recent_1s_max_nic_tx;
+                        ex.sustained_battle_flow = sustained_battle_flow;
+                        recent_1s_max_rx_gap = 0;
+                        recent_1s_max_nic_tx = 0;
                         ex.top_processes = top_procs;
                         ex.bandwidth_hogs = bw_hogs;
                     }
@@ -1119,6 +1391,16 @@ impl BlackboxRecorder {
                             "rx_jitter_microstutter".into(),
                             format!(
                                 "Son 2 saniyede {micro_stutter_hits_2s} kez mikro-takılma saptandı (RX boşluk={rx_gap_ms}ms, jitter={rx_jitter_ms}ms)"
+                            ),
+                        ));
+                    } else if !in_match_transition_grace
+                        && sustained_battle_flow
+                        && (battle_tx_iat_ms >= 68 || tx_starve_hits_2s >= 3)
+                    {
+                        auto_trigger = Some((
+                            "tx_input_starvation".into(),
+                            format!(
+                                "Aktif maç akışında istemci girdi paket aralığı {battle_tx_iat_ms}ms oldu (InputTimeBuffer 56ms aşıldı, hits={tx_starve_hits_2s})"
                             ),
                         ));
                     } else if game_active && burst_q_kb >= BURST_FLOOD_THRESHOLD_KB {
@@ -1330,14 +1612,99 @@ impl BlackboxRecorder {
         self.standby_promote_requested.swap(false, Ordering::AcqRel)
     }
 
-    /// Returns the latest 1Hz `(direct_game_ms, tunnel_game_ms)` probe readings so
-    /// `smart_lag/mod.rs` can update live RTT display without sending duplicate probes.
-    pub fn latest_probe_snapshot(&self) -> (Option<u32>, Option<u32>) {
+    /// Updates background upload shaper, 3x Storm-Shield, and AutoHealer state for forensic reports.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_shield_telemetry(
+        &self,
+        bg_shaper_active: bool,
+        bg_shaper_cap_kbps: u32,
+        bg_shaper_shaped_pkts: u64,
+        bg_shaper_drops: u64,
+        bg_shaper_bypassed_game_pkts: u64,
+        bg_shaper_lso_splits: u64,
+        storm_mode: bool,
+        auto_heal_count: u32,
+        last_auto_heal: Option<String>,
+    ) {
+        let mut ex = self.extras.lock().unwrap_or_else(|e| e.into_inner());
+        ex.bg_shaper_active = bg_shaper_active;
+        ex.bg_shaper_cap_kbps = bg_shaper_cap_kbps;
+        ex.bg_shaper_shaped_pkts = bg_shaper_shaped_pkts;
+        ex.bg_shaper_drops = bg_shaper_drops;
+        ex.bg_shaper_bypassed_game_pkts = bg_shaper_bypassed_game_pkts;
+        ex.bg_shaper_lso_splits = bg_shaper_lso_splits;
+        ex.storm_mode = storm_mode;
+        ex.auto_heal_count = auto_heal_count;
+        ex.last_auto_heal = last_auto_heal;
+    }
+
+    /// Returns live 1Hz signals for `AutoHealer`:
+    /// `(gw_losses, isp_losses, isp_spike_ms, recent_max_rx_gap_ms, recent_max_nic_tx_kbps, sustained_battle_flow)`.
+    pub fn latest_auto_heal_signals(&self) -> (u8, u8, u16, u32, u32, bool) {
+        let (gw_losses, isp_losses, isp_spike_ms) = {
+            let p = self.probes.lock().unwrap_or_else(|e| e.into_inner());
+            let spike = p
+                .latest_isp_ms
+                .map(|cur| cur.saturating_sub(p.baseline_isp()))
+                .unwrap_or(0);
+            (p.recent_gw_losses, p.recent_isp_losses, spike)
+        };
+        let (rx_gap, nic_tx, battle) = {
+            let ex = self.extras.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                ex.recent_max_rx_gap_ms,
+                ex.recent_max_nic_tx_kbps,
+                ex.sustained_battle_flow,
+            )
+        };
+        (gw_losses, isp_losses, isp_spike_ms, rx_gap, nic_tx, battle)
+    }
+
+    /// Returns the latest 1Hz `(direct_game_ms, tunnel_game_ms, active_target_icmp_blocked)`
+    /// probe readings so `smart_lag/mod.rs` can display honest per-game ping without leaking
+    /// ROB RUN's Luxembourg RTT into ICMP-blocked Roblox / multi-game servers.
+    pub fn latest_probe_snapshot(&self) -> (Option<u32>, Option<u32>, bool) {
         let p = self.probes.lock().unwrap_or_else(|e| e.into_inner());
         (
             p.latest_game_direct_ms.map(|v| v as u32),
             p.latest_game_tun_ms.map(|v| v as u32),
+            p.active_target_icmp_blocked,
         )
+    }
+
+    /// Generates an evidence-backed, contextual gameplay stutter tip from live ETW bandwidth hogs
+    /// and running overlays (e.g. concurrent 14 Mbps Discord stream or NVIDIA Overlay during ROB RUN).
+    pub fn heist_advisor_tip(&self, is_robrun: bool) -> Option<String> {
+        let ex = self.extras.lock().unwrap_or_else(|e| e.into_inner());
+        // Check if Discord or another app is pulling >8 Mbps concurrently while gaming
+        if let Some(hog) = ex
+            .bandwidth_hogs
+            .iter()
+            .find(|h| h.rx_kbps >= 8_000 || h.tx_kbps >= 4_000)
+        {
+            let mbps = (hog.rx_kbps.max(hog.tx_kbps)) as f32 / 1000.0;
+            let dir = if hog.tx_kbps >= 4_000 { "yükleme" } else { "yayın/indirme" };
+            return Some(format!(
+                "Arka planda {} ({:.1} Mbps {}) hattı yoğunlaştırıyor; soygun/maç sırasında kapatmanız mikro-takılmaları azaltır.",
+                hog.name, mbps, dir
+            ));
+        }
+        if is_robrun {
+            let has_nv_overlay = ex
+                .bandwidth_hogs
+                .iter()
+                .any(|h| h.name.to_ascii_lowercase().contains("overlay"))
+                || ex
+                    .top_processes
+                    .iter()
+                    .any(|p| p.name.to_ascii_lowercase().contains("overlay"));
+            if has_nv_overlay {
+                return Some(
+                    "ROB RUN ipucu: NVIDIA/Discord Overlay aktif görünüyor. Unity motoru soygunlarda yüksek fare polling (>1000Hz) ve overlay ile mikro-takılma yapabilir; 500–1000Hz fare ve kapalı overlay önerilir.".into()
+                );
+            }
+        }
+        None
     }
 
     /// Returns the most recently observed remote game UDP `(IPv4, port)` from Kernel ETW,
@@ -1395,6 +1762,7 @@ impl BlackboxRecorder {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        crate::native_engine::process_tracker::set_combat_quiesce(false);
         if let Ok(mut eg) = self.etw.lock() {
             if let Some(mut mon) = eg.take() {
                 mon.stop();
@@ -1561,6 +1929,83 @@ fn execute_incident_capture_and_upload(
         .map(|b| b.mem_load_pct)
         .max()
         .unwrap_or(0);
+    // Per-window accurate TX send errors, unrecovered FEC gaps & battle TX inter-arrival peak
+    let window_tx_send_errors: u64 = focus_slice.iter().map(|b| b.tx_err_delta as u64).sum();
+    let window_unrecovered_gaps: u64 = focus_slice.iter().map(|b| b.fec_unrec_delta as u64).sum();
+    let window_max_tx_iat_ms: u32 = focus_slice.iter().map(|b| b.tx_iat_ms).max().unwrap_or(0);
+
+    let (
+        etw_active,
+        etw_events_total,
+        etw_remote_ep,
+        etw_game_tcp_kb,
+        etw_other_kb,
+        etw_game_tcp_retrans,
+        etw_sys_tcp_retrans,
+        etw_game_net_fails,
+        wg_handshake_age_s,
+        wg_estimated_loss_pct,
+        wg_estimated_rtt_ms,
+        session_tx_send_errors,
+        tx_send_last_os_err,
+        wintun_send_drops,
+        fec_enabled,
+        storm_mode,
+        fec_recovered_rx,
+        fec_reordered_rx,
+        session_unrecovered_gaps,
+        fec_dups_suppressed_rx,
+        max_tx_pkt_bytes,
+        max_rx_pkt_bytes,
+        active_inner_mtu,
+        bg_shaper_active,
+        bg_shaper_cap_kbps,
+        bg_shaper_shaped_pkts,
+        bg_shaper_drops,
+        bg_shaper_bypassed_game_pkts,
+        bg_shaper_lso_splits,
+        auto_heal_count,
+        last_auto_heal,
+        top_procs,
+        bw_hogs,
+    ) = {
+        let ex = extras.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            ex.etw_active,
+            ex.etw_events_total,
+            ex.etw_remote_endpoint.clone(),
+            ex.etw_game_tcp_kb,
+            ex.etw_other_kb,
+            ex.etw_game_tcp_retrans,
+            ex.etw_sys_tcp_retrans,
+            ex.etw_game_net_fails,
+            ex.wg_handshake_age_s,
+            ex.wg_estimated_loss_pct,
+            ex.wg_estimated_rtt_ms,
+            ex.tx_send_errors,
+            ex.tx_send_last_os_err,
+            ex.wintun_send_drops,
+            ex.fec_enabled,
+            ex.storm_mode,
+            ex.fec_recovered_rx,
+            ex.fec_reordered_rx,
+            ex.fec_unrecovered_gaps,
+            ex.fec_dups_suppressed_rx,
+            ex.max_tx_pkt_bytes,
+            ex.max_rx_pkt_bytes,
+            ex.active_inner_mtu,
+            ex.bg_shaper_active,
+            ex.bg_shaper_cap_kbps,
+            ex.bg_shaper_shaped_pkts,
+            ex.bg_shaper_drops,
+            ex.bg_shaper_bypassed_game_pkts,
+            ex.bg_shaper_lso_splits,
+            ex.auto_heal_count,
+            ex.last_auto_heal.clone(),
+            ex.top_processes.clone(),
+            ex.bandwidth_hogs.clone(),
+        )
+    };
 
     let diag_input = WindowDiagnosticsInput {
         trigger: trigger.to_string(),
@@ -1588,6 +2033,17 @@ fn execute_incident_capture_and_upload(
         min_avail_ram_mb,
         max_mem_load_pct,
         robrun_anomalies: anomalies.clone(),
+        wg_estimated_loss_pct,
+        window_unrecovered_gaps,
+        tx_send_errors: window_tx_send_errors,
+        tx_send_last_os_err: if window_tx_send_errors > 0 { tx_send_last_os_err } else { 0 },
+        fec_enabled,
+        fec_recovered_rx,
+        fec_reordered_rx,
+        max_tx_pkt_bytes,
+        max_rx_pkt_bytes,
+        max_tx_iat_ms: window_max_tx_iat_ms,
+        active_inner_mtu,
     };
 
     let mut verdict = classify_incident(&diag_input);
@@ -1617,43 +2073,6 @@ fn execute_incident_capture_and_upload(
             g.standby_backbone_info.clone(),
             g.routes.clone(),
             g.recent_log_lines.clone(),
-        )
-    };
-
-    let (
-        etw_active,
-        etw_events_total,
-        etw_remote_ep,
-        etw_game_tcp_kb,
-        etw_other_kb,
-        etw_game_tcp_retrans,
-        etw_sys_tcp_retrans,
-        etw_game_net_fails,
-        wg_handshake_age_s,
-        wg_estimated_loss_pct,
-        wg_estimated_rtt_ms,
-        tx_send_errors,
-        wintun_send_drops,
-        top_procs,
-        bw_hogs,
-    ) = {
-        let ex = extras.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            ex.etw_active,
-            ex.etw_events_total,
-            ex.etw_remote_endpoint.clone(),
-            ex.etw_game_tcp_kb,
-            ex.etw_other_kb,
-            ex.etw_game_tcp_retrans,
-            ex.etw_sys_tcp_retrans,
-            ex.etw_game_net_fails,
-            ex.wg_handshake_age_s,
-            ex.wg_estimated_loss_pct,
-            ex.wg_estimated_rtt_ms,
-            ex.tx_send_errors,
-            ex.wintun_send_drops,
-            ex.top_processes.clone(),
-            ex.bandwidth_hogs.clone(),
         )
     };
 
@@ -1700,11 +2119,16 @@ fn execute_incident_capture_and_upload(
 
     txt.push_str("\n--- 1. MODEM / DONANIM / İSS / CPU ORTAMI ---\n");
     txt.push_str(&format!(
-        "ag_karti       : {} [{}] | Hız={}Mbps | MTU={} | ({})\n",
+        "ag_karti       : {} [{}] | Hız={}Mbps | MTU={} | IntMod={} | ({})\n",
         host_env.nic_alias,
         host_env.nic_media,
         host_env.nic_link_mbps,
         host_env.nic_mtu,
+        if host_env.nic_interrupt_moderation.is_empty() {
+            "Bilinmiyor"
+        } else {
+            &host_env.nic_interrupt_moderation
+        },
         host_env.nic_description
     ));
     if let Some(ref wf) = host_env.wifi_details {
@@ -1747,8 +2171,32 @@ fn execute_incident_capture_and_upload(
         total_udp_errors, total_nic_drops, total_tcp_retrans, etw_sys_tcp_retrans, etw_game_tcp_retrans, etw_game_tcp_kb, etw_game_net_fails
     ));
     txt.push_str(&format!(
-        "wg_tunel_saglik: handshake_yasi={:?}s | tahmini_kayip={:.2}% | wg_rtt={:?}ms | tx_send_err={} | wintun_drop={}\n",
-        wg_handshake_age_s, wg_estimated_loss_pct, wg_estimated_rtt_ms, tx_send_errors, wintun_send_drops
+        "wg_tunel_saglik: handshake_yasi={:?}s | tahmini_kayip={:.2}% | wg_rtt={:?}ms | tx_send_err={} (oturum={}, os_err={}) | wintun_drop={} | inner_mtu={}\n",
+        wg_handshake_age_s, wg_estimated_loss_pct, wg_estimated_rtt_ms, window_tx_send_errors, session_tx_send_errors, tx_send_last_os_err, wintun_send_drops, active_inner_mtu
+    ));
+    txt.push_str(&format!(
+        "fec_ve_boyut   : fec={} | storm_3x={} | fec_kurtarilan={} | fec_siralanan={} | fec_kayip={} (oturum={}) | fec_kopya_elendi={} | maks_tx_pkt={}B | maks_rx_pkt={}B | maks_battle_tx_iat={}ms\n",
+        if fec_enabled { "AKTIF" } else { "PASIF" },
+        if storm_mode { "AKTIF" } else { "PASIF" },
+        fec_recovered_rx,
+        fec_reordered_rx,
+        window_unrecovered_gaps,
+        session_unrecovered_gaps,
+        fec_dups_suppressed_rx,
+        max_tx_pkt_bytes,
+        max_rx_pkt_bytes,
+        window_max_tx_iat_ms
+    ));
+    txt.push_str(&format!(
+        "kalkan_koruma  : upload_kalkani={} (limit={:.1}Mbps, sekillenen={} pkt, lso_bolunen={} pkt, oyun_muaf={} pkt, asiri_engellenen={} pkt) | otonom_onarim={} | son_onarim={}\n",
+        if bg_shaper_active { "AKTIF" } else { "PASIF" },
+        bg_shaper_cap_kbps as f32 / 1000.0,
+        bg_shaper_shaped_pkts,
+        bg_shaper_lso_splits,
+        bg_shaper_bypassed_game_pkts,
+        bg_shaper_drops,
+        auto_heal_count,
+        last_auto_heal.as_deref().unwrap_or("-")
     ));
     txt.push_str(&format!(
         "yerel_pc       : CPU_maks=%{} (Oyun=%{}) | Frekans={}/{}MHz (Throttle={}) | OS_Hitch={}ms | Min_RAM={}MB (%{})\n",
@@ -1898,7 +2346,7 @@ fn execute_incident_capture_and_upload(
     );
 
     // 3) Upload structured JSON + full report_text to TR-VPS (`89.144.10.75:27088`)
-    let metrics_summary = serde_json::json!({
+    let mut metrics_summary = serde_json::json!({
         "baseline_gw_ms": base_gw,
         "max_gw_ms": max_gw_ms,
         "gw_probe_losses": gw_losses,
@@ -1923,12 +2371,42 @@ fn execute_incident_capture_and_upload(
         "min_avail_ram_mb": min_avail_ram_mb,
         "max_mem_load_pct": max_mem_load_pct,
         "etw_active": etw_active,
-        "wg_handshake_age_s": wg_handshake_age_s,
-        "wg_estimated_loss_pct": wg_estimated_loss_pct,
-        "wg_estimated_rtt_ms": wg_estimated_rtt_ms,
-        "tx_send_errors": tx_send_errors,
-        "wintun_send_drops": wintun_send_drops,
     });
+    if let Some(obj) = metrics_summary.as_object_mut() {
+        let extra_metrics = serde_json::json!({
+            "wg_handshake_age_s": wg_handshake_age_s,
+            "wg_estimated_loss_pct": wg_estimated_loss_pct,
+            "wg_estimated_rtt_ms": wg_estimated_rtt_ms,
+            "tx_send_errors": window_tx_send_errors,
+            "session_tx_send_errors": session_tx_send_errors,
+            "tx_send_last_os_err": tx_send_last_os_err,
+            "wintun_send_drops": wintun_send_drops,
+            "fec_enabled": fec_enabled,
+            "storm_mode": storm_mode,
+            "fec_recovered_rx": fec_recovered_rx,
+            "fec_reordered_rx": fec_reordered_rx,
+            "window_unrecovered_gaps": window_unrecovered_gaps,
+            "session_unrecovered_gaps": session_unrecovered_gaps,
+            "fec_dups_suppressed_rx": fec_dups_suppressed_rx,
+            "max_tx_pkt_bytes": max_tx_pkt_bytes,
+            "max_rx_pkt_bytes": max_rx_pkt_bytes,
+            "max_tx_iat_ms": window_max_tx_iat_ms,
+            "active_inner_mtu": active_inner_mtu,
+            "bg_shaper_active": bg_shaper_active,
+            "bg_shaper_cap_kbps": bg_shaper_cap_kbps,
+            "bg_shaper_shaped_pkts": bg_shaper_shaped_pkts,
+            "bg_shaper_drops": bg_shaper_drops,
+            "bg_shaper_bypassed_game_pkts": bg_shaper_bypassed_game_pkts,
+            "bg_shaper_lso_splits": bg_shaper_lso_splits,
+            "auto_heal_count": auto_heal_count,
+            "last_auto_heal": last_auto_heal,
+        });
+        if let Some(ext) = extra_metrics.as_object() {
+            for (k, v) in ext {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
     let trvps_payload = serde_json::json!({
         "schema_version": 3,
         "timestamp_utc": ts_utc,
@@ -2125,6 +2603,7 @@ fn build_discord_embed_payload(
     let color = match verdict.root_cause_code.as_str() {
         "NOMINAL_FLOW_SNAPSHOT" => 3_447_003,
         "GAME_SERVER_TICK_FREEZE_OR_BURST" => 16_753_920,
+        "WIRE_PACKET_LOSS_MICRO_DROP" => 15_105_570,
         "BACKBONE_NODE_ANOMALY" => 15_844_367,
         _ => 15_548_997,
     };
@@ -2355,6 +2834,7 @@ mod tests {
             min_avail_ram_mb: 16_000,
             max_mem_load_pct: 38,
             robrun_anomalies: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -2404,10 +2884,41 @@ mod tests {
         assert_eq!(r_srv.root_cause_code, "GAME_SERVER_TICK_FREEZE_OR_BURST");
         assert!(!r_srv.should_promote_standby);
 
-        // 7) Nominal Manual Snapshot
-        let clean = base_input();
+        // 7) Wire / Tunnel Micro Packet Loss (e.g. 0.24% loss causing ENet rollback with <120ms gap!)
+        let mut loss_case = base_input();
+        loss_case.wg_estimated_loss_pct = 0.24;
+        loss_case.tx_send_errors = 1;
+        loss_case.tx_send_last_os_err = 10035;
+        let r_loss = classify_incident(&loss_case);
+        assert_eq!(r_loss.root_cause_code, "WIRE_PACKET_LOSS_MICRO_DROP");
+        assert!(r_loss.summary_tr.contains("0.24"));
+        assert!(r_loss.summary_tr.contains("10035"));
+
+        // 7b) Stale 120s boringtun wg_estimated_loss_pct=0.26% when FEC recovered 100% in-window
+        //     (`window_unrecovered_gaps == 0`) MUST NOT false-positive as WIRE_PACKET_LOSS_MICRO_DROP!
+        let mut fec_clean_case = base_input();
+        fec_clean_case.fec_enabled = true;
+        fec_clean_case.fec_recovered_rx = 4;
+        fec_clean_case.fec_reordered_rx = 2;
+        fec_clean_case.window_unrecovered_gaps = 0;
+        fec_clean_case.wg_estimated_loss_pct = 0.26;
+        let r_fec_clean = classify_incident(&fec_clean_case);
+        assert_eq!(r_fec_clean.root_cause_code, "NOMINAL_FLOW_SNAPSHOT");
+
+        // 7c) Upstream Client InputTimeBuffer (56ms) Starvation (`max_tx_iat_ms >= 58ms`)
+        let mut tx_starve = base_input();
+        tx_starve.max_tx_iat_ms = 66;
+        let r_starve = classify_incident(&tx_starve);
+        assert_eq!(r_starve.root_cause_code, "UPSTREAM_INPUT_BUFFER_STARVATION");
+        assert!(r_starve.summary_tr.contains("66ms"));
+
+        // 8) Nominal Manual Snapshot (with transparent FEC recovery count when active)
+        let mut clean = base_input();
+        clean.fec_enabled = true;
+        clean.fec_recovered_rx = 7;
         let r_ok = classify_incident(&clean);
         assert_eq!(r_ok.root_cause_code, "NOMINAL_FLOW_SNAPSHOT");
+        assert!(r_ok.summary_tr.contains("7 kayıp paketi"));
     }
 
     #[test]

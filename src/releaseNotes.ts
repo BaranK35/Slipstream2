@@ -4,6 +4,74 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.9.4": {
+    tr: [
+      "Otonom Ağ Kartı Interrupt Moderation Koruma & İzleme Sistemi: Başlangıçta, bekleme modunda ve 60 saniyelik periyodik kontrollerde (<0.3ms salt-okunur Win32 kayıt kontrolü) aktif Ethernet/Wi-Fi kartınızın Interrupt Moderation ayarını otomatik denetler; özel Windows tweak paketleri veya sürücü güncellemeleri tarafından kapalı (Disabled) bırakılmışsa oyun içi geri atmayı (rollback) önlemek için anında Etkin (Enabled) yapar (aktif maçı asla bölmeden).",
+      "10 Katmanlı Çekirdek & Ağ Anti-Rollback Sistemi (İstemci + TR-VPS v3): Çift yönlü sıralı FEC mikro-resequencer (+3ms / 4.2ms, Win32 Yüksek Çözünürlüklü Zamanlayıcı), 4 akışlı kilitsiz FastNAT (~8ns), aktif maçta sıfır kilit çekişmesi, 8 MB soket tamponu ve saf DSCP CS0 ile ENet geri atma eşiğinin (<56ms) altında pürüzsüz paket akışı.",
+      "Oyun-PID Soket Muafiyeti + TCP LSOv2 Alt-Bölümleyici & Otonom Onarım v2: Upload Kalkanı tüm aktif oyun PID soketlerini ve 30 Kefir doğrudan alt ağını 0.0µs ile muaf tutar, 64KB LSOv2 TCP paketlerini <=1500B çerçevelere böler; eski 7 Mbps kilitli profilleri otomatik 18 Mbps'ye sıfırlar ve Ayarlar sekme çubuğu kaydırma çakışmasını giderir."
+    ],
+    en: [
+      "Autonomous NIC Interrupt Moderation Detection & Self-Healing Guard: Continuously verifies hardware Interrupt Moderation on the active NIC (<0.3ms native Win32 check on startup, standby, and every 60s); automatically restores Disabled adapters to Enabled to prevent ROB RUN ENet pacing rollbacks without ever interrupting an active match.",
+      "10-Layer Kernel & Network Anti-Rollback Architecture (Client + TR-VPS v3): Bidirectional in-order FEC micro-resequencer (+3ms / 4.2ms, Win32 High-Resolution Waitable Timer), lock-free 4-flow FastNAT (~8ns), zero-contention combat data plane, 8 MB UDP buffers, and clean DSCP CS0.",
+      "Game-PID Socket Exemption + TCP LSOv2 Sub-Segmenter & AutoHealer v2: Exempts all active game PID sockets and 30 Kefir direct subnets in 0.0us, splits 64KB LSOv2 TCP super-frames to <=1500B, resets legacy 7 Mbps profiles to 18 Mbps, and fixes Preferences subtab scroll overlap."
+    ]
+  },
+  "0.9.3": {
+    tr: [
+      "10 Katmanlı Çekirdek & Ağ Anti-Rollback Sistemi (Loot Sonrası Koşma/Zıplama Geri Atma Çözümü): Canlı 100ms telemetri ve ROB RUN ENet netcode analiziyle tespit edilen 56ms InputTimeBufferSize sınırı için 10 bağımsız çekirdek koruması aynı anda devreye alındı.",
+      "Çift Yönlü Sıralı FEC Mikro-Resequencer (+3ms / 4.2ms, İstemci + TR-VPS v3): Kayıp paket kurtarıldığında N+1 paketinden sonra gelip ENet tarafından 'eski paket' diye çöpe atılması kökten düzeltildi; her iki uçta da kurtarılan paketler %100 doğru sırayla teslim edilir ve Win32 Yüksek Çözünürlüklü Zamanlayıcı (<0.15ms) kullanılır.",
+      "Oyun-PID Soket Muafiyeti + 30 Kefir Alt Ağı Sıfır Gecikme + TCP LSOv2 Alt-Bölümleyici: Upload Kalkanı artık ROB RUN'ın doğrudan envanter/loot (34.34.177.x UDP, 5.188.179.x HTTPS) ve EOS sesli sohbet soketlerini %100 muaf tutar; arka plan uygulamalarının 64KB LSOv2 TCP süper-paketlerini <=1500B çerçevelere bölerek 57-73ms'lik tampon borcu donmalarını sıfırlar.",
+      "Kilitsiz FastNAT, Öncelik Terslenmesi Koruması & Cerrahi Otonom Onarım v2: Savaş sırasında tünel içi ICMP yoklamaları susturuldu, 4 akışlı atomik FastNAT (~8ns) eklendi, 7 Mbps'ye kilitlenen eski profil otomatik 18 Mbps'ye sıfırlandı, IFEO ABOVE_NORMAL oyun CPU önceliği (Anti-Cheat güvenli), TcpAckFrequency=1 (40ms gecikmeli ACK iptali), USO=disabled ve Ayarlar sekme çubuğu kaydırma çakışması düzeltmesi eklendi."
+    ],
+    en: [
+      "10-Layer Kernel & Network Anti-Rollback Architecture (Post-Loot Sprint/Jump Rollback Fix): Deployed 10 orthogonal kernel & data-plane protections tailored to ROB RUN's 56ms InputTimeBufferSize ENet netcode cliff.",
+      "Bidirectional In-Order FEC Micro-Resequencer (+3ms / 4.2ms, Client + TR-VPS Relay v3): Eliminates out-of-order FEC delivery where ENet unreliable-sequenced channels discarded recovered packets arriving after N+1, backed by Win32 High-Resolution Waitable Timers (<0.15ms) and Linux timerfd.",
+      "100% Game-PID Socket Bitset Exemption + 30 Kefir Direct Subnets + TCP LSOv2 Sub-Segmenter: Exempts all ROB RUN direct inventory/account UDP, HTTPS, and EOS voice sockets in 0.0us, and sub-segments 64KB Windows LSOv2 background TCP super-frames into <=1500B frames to eliminate 57-73ms token-bucket debt stalls.",
+      "Lock-Free FastNAT, Priority-Inversion Elimination & Surgical AutoHealer v2: Silences in-tunnel ICMP probes during active combat, adds ~8ns atomic FastNAT, resets poisoned v1 7 Mbps profiles to 18 Mbps with throughput-gated delta-loss rules, enables anti-cheat-safe IFEO ABOVE_NORMAL game scheduling, zero-flap NIC TcpAckFrequency=1 + USO=disabled, and fixes Preferences subtab scroll overlap."
+    ]
+  },
+  "0.9.2": {
+    tr: [
+      "Çekirdek Seviyesi Arka Plan Upload İzolasyon Kalkanı (Anti-Cheat Güvenli): Bilgisayardaki herhangi bir uygulama veya sistem servisi oyun sırasında 50–150 Mbps anlık yükleme patlaması yaptığında İSS upload sınırını (policer) tetikleyip oyun girdilerinin %14–%91 oranında düşmesine (geri atma / rollback) yol açması kökten engellendi. Özel Windows sürümlerinde (KernelOS/AtlasOS vb.) devre dışı olan pacer.sys yerine doğrudan imzalı WinDivert çekirdek sürücüsüyle yalnızca arka plan yüklemeleri 18 Mbps sınırında yumuşatılır; oyun, WireGuard/FEC, sesli sohbet, DNS ve indirme ACK paketleri sıfır gecikmeyle dokunulmadan geçer.",
+      "Otonom Kapalı Döngü Öz-Onarım & 3x FEC Fırtına Kalkanı: Hat üzerinde kayıp, İSS sıçraması veya soket tampon baskısı algılandığı an sistem otomatik olarak çift yönlü 3x FEC Fırtına Kalkanını (0ms + 4ms + 12ms — TR-VPS rölesi ile tam senkron) devreye alır, arka plan yükleme sınırını güvenli seviyeye daraltıp diske kaydeder (smart_lag_autotune.json) ve bir daha aynı takılmanın yaşanmasını önler.",
+      "WSAENOBUFS (10055) Soket Tampon Koruması: WireGuard dış soket tamponları 8MB RX / 4MB TX ile optimize edildi ve hem WouldBlock (10035) hem WSAENOBUFS (10055) hatalarında 3 kademeli mikro-beklemeli yeniden gönderim eklendi.",
+      "Pencere Bazlı Doğru Kara Kutu Telemetrisi: Kara Kutu artık önceki maçlardan kalan eski TX hatalarını veya yükleme ekranı aralıklarını taşımaz; yalnızca yakalanan pencereye ait gerçek TX hata/aralık verilerini ve aktif Upload Kalkanı / Fırtına Kalkanı / Otonom Onarım durumunu kaydeder."
+    ],
+    en: [
+      "Kernel-Mode Background-Only Outbound Upload Isolation Shield (100% Anti-Cheat Safe): Permanently eliminates ISP upload policer tail-drops (14%–91% packet loss and ENet input rollbacks) triggered by 50–150 Mbps background app upload bursts on gigabit NICs — works even on custom Windows builds (KernelOS/AtlasOS) where ms_pacer is disabled. Smoothly paces bulk background uploads via signed WinDivert (default 18 Mbps) while keeping games, WireGuard/FEC, voice, DNS, and download ACKs completely untouched at 0ms latency.",
+      "Autonomous Closed-Loop Self-Healer & Bidirectional 3x FEC Storm-Shield: Automatically detects micro-drops, ISP upload stress, or socket buffer pressure, escalates both client and TR-VPS FEC relay to 3x Storm-Shield (0ms / +4ms / +12ms), tightens and persists the safe background upload ceiling in smart_lag_autotune.json, and relaxes cleanly once the line stays drop-free.",
+      "WSAENOBUFS (10055) Socket Hardening: Tuned outer WireGuard UDP buffers to 8 MB RX / 4 MB TX and added 3-step micro-backoff retries for both WouldBlock (10035) and WSAENOBUFS (10055).",
+      "Per-Window Accurate Blackbox Telemetry: Fixed stale session-wide TX error / IAT carryover and added live Upload Shield, 3x Storm-Shield, and Auto-Heal status to Blackbox reports."
+    ]
+  },
+  "0.9.1": {
+    tr: [
+      "Sıfır Gecikmeli Çift-Kopya UDP FEC Paket Kurtarma Kalkanı (TR-VPS UDP 27090): Canlı kara kutu kayıtlarında tespit edilen %0.23-%0.26'lık tekil paket kayıplarını (ENet TickIndexRollback / yürürken geri atma ve tekrarlanan loot etkileşimlerinin ana ağ tetikleyicisi) engellemek için TR-VPS tarafında yerel C epoll FEC rölesi ve istemcide 0.0ms gecikmeli çift-kopya (+4ms kaydırmalı) 1024-bit tekilleştirme katmanı eklendi.",
+      "Dinamik MTU 1400 Tam Çerçeve Uyumluluğu (ROB RUN ENet 1400B): Wintun sanal arayüzü ve TR-VPS wg-smartlag MTU'su otomatik PMTU doğrulamasıyla 1400 byte'a yükseltildi (TCP MSS 1360); soygun ve kalabalık alanlardaki büyük ENet paketleri artık 1280B sınırında parçalanmadan/kırpılmadan tek seferde geçer.",
+      "16 MB Çekirdek Soket Tamponu & WouldBlock Kurtarma: Dış WireGuard UDP soket tamponları 4MB'den 16MB'ye çıkarıldı, geçici WSAEWOULDBLOCK hatalarında anlık yeniden gönderim eklendi ve gerçek Win32 hata kodları Kara Kutu raporuna işlendi.",
+      "Kara Kutu Kör Nokta Düzeltmesi: %0.05+ WireGuard kaybı, soket TX hatası veya 68ms+ tick düzensizliği varken artık 'sorun yok' denmez; FEC tarafından kurtarılan paket sayısı ve gerçek maks TX/RX paket boyutları canlı kaydedilir."
+    ],
+    en: [
+      "Zero-Latency Bidirectional UDP FEC Packet Recovery Shield (TR-VPS UDP 27090): Added a native C epoll FEC relay on TR-VPS and an O(1) 1024-bit deduplication + staggered +4ms redundant-copy engine on the client to eliminate the 0.23%-0.26% single-packet micro-drops that trigger ENet TickIndexRollback rubberbanding during crowded looting with 0.0ms added latency.",
+      "Dynamic MTU 1400 Full-Frame Alignment (ENet 1400B): Automatically probes and aligns both Wintun NlMtuBytes and TR-VPS wg-smartlag to 1400B (TCP MSS 1360, automatic 1280B fallback on constrained links) so large crowded-area ENet packets transmit unfragmented.",
+      "16 MB Physical UDP Socket Buffers & WouldBlock Retry: Upgraded outer WireGuard socket buffers from 4 MB to 16 MB, added single-yield retry on transient WSAEWOULDBLOCK errors, and captured exact Win32 OS error codes in Blackbox telemetry.",
+      "Blackbox Diagnostic Blind-Spot Fix: Never labels sessions with >=0.05% tunnel loss or TX send errors as nominal; now tracks max TX/RX packet bytes, TX IAT, exact OS error codes, and live FEC-recovered packet counts."
+    ]
+  },
+  "0.9.0": {
+    tr: [
+      "Oyun İçi Alt-Tab Yapan Güncelleme Bildirimi Tamamen Kaldırıldı: Masaüstünde odak çalan harici bildirim penceresi kökten silindi ve otomatik güncelleme artık Windows SHQueryUserNotificationState ile tam ekran oyunları/uygulamaları algılayıp asla bölmez.",
+      "Tek Butonlu Akıllı Çoklu Servis İSS, DNS & Strateji Motoru: İSS & Strateji sekmesindeki dağınık 3 buton tek bir akıllı analiz motorunda birleştirildi; 3 kaynaktan oylamalı İSS tespiti, 3 turlu en hızlı DoH DNS seçimi, servis bazlı erişim engeli matrisi (Discord, Roblox, Gofile ve özel uygulamalar) ve servis başına ayrı en hızlı strateji ataması eklendi.",
+      "Canlı Oyun Sunucusu Bölge Radarı & Gerçek Çoklu Oyun Ping Gösterimi: SmartLag artık Roblox ve diğer oyunlarda yanlışlıkla ROB RUN'ın EU-0 pingini göstermez; bağlanılan gerçek sunucu IP'sini, şehir/bölge bilgisini (ör. Frankfurt EU vs Los Angeles ABD-Batı) canlı tespit eder ve oyun sizi Avrupa dışı yüksek pingli sunucuya attığında anında uyarır.",
+      "ROB RUN Soygun & TR-VPS Çekirdek İyileştirmeleri: TR-VPS WireGuard MTU 1380'e yükseltildi, Türk Telekom hattında 2.2 kat daha yüksek jitter yarattığı A/B testiyle kanıtlanan DSCP CS4 temiz CS0'a alındı, fq_codel zamanlaması 3ms/50ms'ye daraltıldı ve soygun sırasında yoğun arka plan yayını/overlay tespit eden akıllı performans danışmanı eklendi."
+    ],
+    en: [
+      "100% Eliminated Fullscreen Game Alt-Tab from Update Notifications: Completely removed the focus-stealing floating update toast window and hardened silent auto-updates with Windows SHQueryUserNotificationState fullscreen detection.",
+      "Unified Single-Button Multi-Service ISP, DNS & Strategy Optimizer: Replaced the 3 separate auto buttons with one comprehensive 4-stage engine featuring 3-source consensus ISP detection, 3-round median DoH DNS benchmarking, per-service reachability/block diagnostics, and automatic per-service optimal DPI strategy overrides.",
+      "Live Multi-Game Server Region Radar & Honest Per-Game Ping: SmartLag no longer displays ROB RUN's Luxembourg ping while playing Roblox or other games; it identifies the real connected server IP, city/region (e.g. Frankfurt EU vs Los Angeles US-West), warns immediately on non-EU high-ping matchmaking, and accelerates verified ICMP-responsive EU game edges.",
+      "ROB RUN Heist & TR-VPS Kernel Hardening: Raised TR-VPS WireGuard MTU to 1380 (eliminating >1280B heist packet fragmentation drops), switched from ISP-policed DSCP CS4 to clean CS0 (2.2x lower jitter verified in live A/B testing), tightened fq_codel to 3ms/50ms, and added contextual in-app stutter advisor tips."
+    ]
+  },
   "0.8.2": {
     tr: [
       "Sıfır Paket Sıra Bozulması (Katı FIFO TX) & Bellek Sayfa Hatası Koruması: Giden Wintun paketlerinin boyuta göre yeniden sıralanarak aynı ENet oyun akışı ve IPv4 parçalarını bozması (TickIndexRollback / PacketLoss) tamamen kaldırıldı; arka planda bellek temizliği artık yalnızca msedgewebview2.exe alt süreçlerini kırpar ve slipstream.exe'nin 4MB Wintun halkalarını RAM'de tutar.",

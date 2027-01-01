@@ -1,6 +1,12 @@
 //! Desync strategies and ISP presets with dynamic remote strategy update capability.
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Strategy {
@@ -373,6 +379,7 @@ pub fn classify_isp_from_org(raw: &str) -> Option<(&'static str, &'static str)> 
         return None;
     }
     if lower.contains("as9121")
+        || lower.contains("as47331")
         || lower.contains("turk telekom")
         || lower.contains("turktelekom")
         || lower.contains("ttnet")
@@ -397,7 +404,10 @@ pub fn classify_isp_from_org(raw: &str) -> Option<(&'static str, &'static str)> 
     if lower.contains("as12735") || lower.contains("turknet") {
         return Some(("turknet", "TurkNet"));
     }
-    if lower.contains("turksat")
+    if lower.contains("as20978")
+        || lower.contains("as197328")
+        || lower.contains("as204714")
+        || lower.contains("turksat")
         || lower.contains("kablonet")
         || lower.contains("uydunet")
         || lower.contains("millenicom")
@@ -410,64 +420,128 @@ pub fn classify_isp_from_org(raw: &str) -> Option<(&'static str, &'static str)> 
     None
 }
 
-/// Auto-detects the user's ISP via public ASN/Org JSON endpoints (`ipinfo.io` -> `ipwho.is`)
-/// with strict 2.2s timeouts and `.no_proxy()` so local proxies never interfere.
+static ISP_CONSENSUS_CACHE: OnceLock<Mutex<Option<(Instant, DetectedIspInfo)>>> = OnceLock::new();
+const ISP_CACHE_TTL_SECS: u64 = 600;
+
+/// Resolves the deterministic majority ISP across multiple independent ASN lookup responses.
+/// Strongly prefers any specific Turkish ISP vote over generic `"other"` so transient fallback
+/// mismatches never flip a Türk Telekom / Superonline / Vodafone / TurkNet user to `"other"`.
+pub fn resolve_isp_consensus(votes: &[DetectedIspInfo]) -> Option<DetectedIspInfo> {
+    if votes.is_empty() {
+        return None;
+    }
+    let specific_exists = votes.iter().any(|v| v.isp_id != "other");
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for v in votes {
+        if specific_exists && v.isp_id == "other" {
+            continue;
+        }
+        *counts.entry(v.isp_id.as_str()).or_insert(0) += 1;
+    }
+    let winning_id = counts
+        .into_iter()
+        .max_by(|(id_a, cnt_a), (id_b, cnt_b)| {
+            cnt_a.cmp(cnt_b).then_with(|| id_b.cmp(id_a))
+        })
+        .map(|(id, _)| id)?;
+    votes.iter().find(|v| v.isp_id == winning_id).cloned()
+}
+
+/// Auto-detects the user's ISP via 3 independent ASN/Org endpoints IN PARALLEL
+/// (`ipinfo.io/json`, `ipwho.is/`, `ip-api.com/json`) with consensus voting and a 10-minute
+/// RAM cache so repeated runs NEVER randomly flip ISP.
 pub async fn detect_isp_online() -> Option<DetectedIspInfo> {
+    let cache = ISP_CONSENSUS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, info)) = g.as_ref() {
+            if ts.elapsed() < Duration::from_secs(ISP_CACHE_TTL_SECS) {
+                return Some(info.clone());
+            }
+        }
+    }
+
     let client = reqwest::Client::builder()
-        .user_agent("Slipstream-ISP-Detect/1.0")
-        .connect_timeout( std::time::Duration::from_millis(1500) )
-        .timeout( std::time::Duration::from_millis(2200) )
+        .user_agent("Slipstream-ISP-Detect/2.0")
+        .connect_timeout(Duration::from_millis(1800))
+        .timeout(Duration::from_millis(2600))
         .no_proxy()
         .build()
         .ok()?;
 
-    // 1) Primary: ipinfo.io/json ("org": "AS9121 Turk Telekomunikasyon Anonim Sirketi")
-    if let Ok(resp) = client.get("https://ipinfo.io/json").send().await {
-        if resp.status().is_success() {
-            if let Ok(json) = resp.json::<serde_json::Value>().await {
-                let org = json
-                    .get("org")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if let Some((id, name)) = classify_isp_from_org(&org) {
-                    return Some(DetectedIspInfo {
-                        isp_id: id.to_string(),
-                        isp_name: name.to_string(),
-                        org_raw: org,
-                    });
-                }
-            }
+    let c1 = client.clone();
+    let f1 = async move {
+        let resp = c1.get("https://ipinfo.io/json").send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
         }
-    }
+        let json = resp.json::<serde_json::Value>().await.ok()?;
+        let org = json.get("org").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let (id, name) = classify_isp_from_org(&org)?;
+        Some(DetectedIspInfo {
+            isp_id: id.to_string(),
+            isp_name: name.to_string(),
+            org_raw: org,
+        })
+    };
 
-    // 2) Fallback: ipwho.is ("connection": {"asn": 9121, "org": "...", "isp": "..."})
-    if let Ok(resp) = client.get("https://ipwho.is/").send().await {
-        if resp.status().is_success() {
-            if let Ok(json) = resp.json::<serde_json::Value>().await {
-                if let Some(conn) = json.get("connection") {
-                    let asn = conn.get("asn").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let org = conn.get("org").and_then(|v| v.as_str()).unwrap_or("");
-                    let isp_str = conn.get("isp").and_then(|v| v.as_str()).unwrap_or("");
-                    let combined = if asn > 0 {
-                        format!("AS{asn} {isp_str} {org}").trim().to_string()
-                    } else {
-                        format!("{isp_str} {org}").trim().to_string()
-                    };
-                    if let Some((id, name)) = classify_isp_from_org(&combined) {
-                        return Some(DetectedIspInfo {
-                            isp_id: id.to_string(),
-                            isp_name: name.to_string(),
-                            org_raw: combined,
-                        });
-                    }
-                }
-            }
+    let c2 = client.clone();
+    let f2 = async move {
+        let resp = c2.get("https://ipwho.is/").send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
         }
-    }
+        let json = resp.json::<serde_json::Value>().await.ok()?;
+        let conn = json.get("connection")?;
+        let asn = conn.get("asn").and_then(|v| v.as_u64()).unwrap_or(0);
+        let org = conn.get("org").and_then(|v| v.as_str()).unwrap_or("");
+        let isp_str = conn.get("isp").and_then(|v| v.as_str()).unwrap_or("");
+        let combined = if asn > 0 {
+            format!("AS{asn} {isp_str} {org}").trim().to_string()
+        } else {
+            format!("{isp_str} {org}").trim().to_string()
+        };
+        let (id, name) = classify_isp_from_org(&combined)?;
+        Some(DetectedIspInfo {
+            isp_id: id.to_string(),
+            isp_name: name.to_string(),
+            org_raw: combined,
+        })
+    };
 
-    None
+    let c3 = client.clone();
+    let f3 = async move {
+        let resp = c3
+            .get("http://ip-api.com/json/?fields=status,isp,org,as")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let json = resp.json::<serde_json::Value>().await.ok()?;
+        if json.get("status").and_then(|v| v.as_str()) != Some("success") {
+            return None;
+        }
+        let as_str = json.get("as").and_then(|v| v.as_str()).unwrap_or("");
+        let isp_str = json.get("isp").and_then(|v| v.as_str()).unwrap_or("");
+        let org = json.get("org").and_then(|v| v.as_str()).unwrap_or("");
+        let combined = format!("{as_str} {isp_str} {org}").trim().to_string();
+        let (id, name) = classify_isp_from_org(&combined)?;
+        Some(DetectedIspInfo {
+            isp_id: id.to_string(),
+            isp_name: name.to_string(),
+            org_raw: combined,
+        })
+    };
+
+    let (r1, r2, r3) = tokio::join!(f1, f2, f3);
+    let votes: Vec<DetectedIspInfo> = [r1, r2, r3].into_iter().flatten().collect();
+    let winner = resolve_isp_consensus(&votes)?;
+
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), winner.clone()));
+    }
+    Some(winner)
 }
 
 /// Deterministic complexity penalty (in ms) favoring clean, standards-compliant TTL/split
@@ -630,5 +704,15 @@ mod tests {
             score_strategy_samples_ms(&[91, 92, 93, 92], 3, "fake-split-seqovl");
         assert_eq!(med_fast, 92);
         assert!(score_fast < score_a);
+
+        // Multi-source ISP consensus voting never flips to "other" when specific Turkish ISP votes exist
+        let votes = vec![
+            DetectedIspInfo { isp_id: "other".into(), isp_name: "Diğer / Otomatik".into(), org_raw: "Generic".into() },
+            DetectedIspInfo { isp_id: "turk-telekom".into(), isp_name: "Türk Telekom".into(), org_raw: "AS9121 TTNet".into() },
+            DetectedIspInfo { isp_id: "turk-telekom".into(), isp_name: "Türk Telekom".into(), org_raw: "AS9121 Turk Telekom".into() },
+        ];
+        let win = resolve_isp_consensus(&votes).unwrap();
+        assert_eq!(win.isp_id, "turk-telekom");
+        assert_eq!(classify_isp_from_org("AS47331 TTNet A.S."), Some(("turk-telekom", "Türk Telekom")));
     }
 }

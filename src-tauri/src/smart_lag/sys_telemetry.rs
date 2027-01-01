@@ -113,6 +113,8 @@ pub struct HostEnvironmentSnapshot {
     pub nic_media: String, // "Ethernet" | "Wi-Fi" | "Bilinmiyor"
     pub nic_link_mbps: u64,
     pub nic_mtu: u32,
+    #[serde(default)]
+    pub nic_interrupt_moderation: String,
     pub wifi_details: Option<String>,
     pub cpu_current_mhz: u32,
     pub cpu_max_mhz: u32,
@@ -505,6 +507,9 @@ pub fn build_host_environment(
     cached_wifi: Option<&str>,
 ) -> HostEnvironmentSnapshot {
     let nic = query_nic_counters(physical_if_index).unwrap_or_default();
+    let int_mod = crate::smart_lag::tweaks::query_nic_interrupt_moderation(physical_if_index)
+        .as_str()
+        .to_string();
     let (cur_mhz, max_mhz, throttled) = query_cpu_frequency_info();
     let media = if nic.if_index == 0 {
         "Bilinmiyor".to_string()
@@ -522,6 +527,7 @@ pub fn build_host_environment(
         nic_media: media,
         nic_link_mbps: nic.link_speed_mbps,
         nic_mtu: nic.mtu,
+        nic_interrupt_moderation: int_mod,
         wifi_details: cached_wifi.map(|s| s.to_string()),
         cpu_current_mhz: cur_mhz,
         cpu_max_mhz: max_mhz,

@@ -1586,9 +1586,35 @@ async fn get_detected_active_apps(cfg: Config) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// Queries Windows Shell (`SHQueryUserNotificationState`) to detect whether the user is
+/// currently inside a fullscreen D3D/OpenGL/Vulkan game, fullscreen video, or presentation.
+/// Returns `true` for `QUNS_BUSY (2)`, `QUNS_RUNNING_D3D_FULL_SCREEN (3)`,
+/// `QUNS_PRESENTATION_MODE (4)`, and `QUNS_APP (6)` so auto-updates NEVER Alt-Tab the user.
+#[cfg(target_os = "windows")]
+fn is_fullscreen_or_busy_user_state() -> bool {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
+    }
+    let mut state: i32 = 0;
+    let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+    if hr != 0 {
+        return false;
+    }
+    matches!(state, 2 | 3 | 4 | 6)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_fullscreen_or_busy_user_state() -> bool {
+    false
+}
+
 #[tauri::command]
 async fn is_game_running() -> bool {
     tokio::task::spawn_blocking(|| {
+        if is_fullscreen_or_busy_user_state() {
+            return true;
+        }
         let procs = get_running_process_names();
         procs.iter().any(|p| {
             if apps::is_system_process(p) {
@@ -2254,36 +2280,26 @@ async fn apply_update(app: tauri::AppHandle, s: State<'_, AppState>, download_ur
 static LAST_NOTIFIED_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub fn notify_update_found(app: &tauri::AppHandle, dir: &PathBuf, info: &UpdateInfo, _is_cold_start: bool) {
+    // Emit strictly to the existing main window's passive in-app banner (ZERO floating toast
+    // windows, ZERO focus-stealing popups, ZERO fullscreen Alt-Tab risk during games!).
     let _ = app.emit("update_available", info.clone());
 
-    let should_notify = {
-        let mut last = LAST_NOTIFIED_VERSION.lock().unwrap();
+    {
+        let mut last = LAST_NOTIFIED_VERSION.lock().unwrap_or_else(|e| e.into_inner());
         if last.as_deref() != Some(&info.latest_version) {
             *last = Some(info.latest_version.clone());
-            true
-        } else {
-            false
         }
-    };
+    }
 
     let cfg = Config::load(dir);
-
-    if should_notify {
-        let msg = if cfg.auto_update {
-            format!("Slipstream v{} güncellemesi otomatik uygulanıyor...", info.latest_version)
-        } else {
-            format!("Yeni bir güncelleme mevcut (v{}). İncelemek veya güncellemek için tıklayın.", info.latest_version)
-        };
-        show_toast_notification(app.clone(), Some(msg));
-    }
 
     if cfg.auto_update && !info.download_url.is_empty() {
         let app_cl = app.clone();
         let dir_cl = dir.clone();
         let url = info.download_url.clone();
         tauri::async_runtime::spawn(async move {
-            let is_game = is_game_running().await;
-            if !is_game {
+            let is_game_or_fullscreen = is_game_running().await;
+            if !is_game_or_fullscreen {
                 let _ = execute_apply_update(app_cl, dir_cl, url).await;
             }
         });
@@ -2349,15 +2365,36 @@ pub fn start_live_sse_update_listener(app: tauri::AppHandle, dir: PathBuf) {
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
+pub struct ServiceOptimizeResult {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub direct_blocked: bool,
+    pub accessible: bool,
+    pub strategy_id: Option<String>,
+    pub strategy_name: Option<String>,
+    pub is_override: bool,
+    pub median_ms: Option<u64>,
+    pub jitter_ms: Option<u64>,
+}
+
+#[derive(serde::Serialize, Clone, Debug)]
 pub struct AutoTuneResponse {
     pub best_strategy: Option<String>,
     pub best_strategy_name: Option<String>,
     pub detected_isp: Option<String>,
     pub detected_isp_name: Option<String>,
+    pub detected_isp_org: Option<String>,
+    pub best_dns: Option<String>,
+    pub best_dns_name: Option<String>,
+    pub best_dns_ms: Option<u64>,
+    pub dns_results: Vec<proxy::DohBenchmarkResult>,
     pub median_ms: Option<u64>,
     pub jitter_ms: Option<u64>,
     pub passed_targets: usize,
     pub total_targets: usize,
+    pub service_results: Vec<ServiceOptimizeResult>,
+    pub service_strategies: std::collections::HashMap<String, String>,
 }
 
 #[tauri::command]
@@ -2372,15 +2409,17 @@ async fn probe_target_ttfb_ms(
     clean_host: &str,
     addr: SocketAddr,
     proxy_port: u16,
+    timeout_ms: u64,
 ) -> Result<u64, String> {
     let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    let connect_ms = (timeout_ms * 2 / 3).max(900);
     let client = if proxy_port > 0 {
         let proxy_url = format!("http://127.0.0.1:{proxy_port}");
         let proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| e.to_string())?;
         reqwest::Client::builder()
             .user_agent(ua)
-            .connect_timeout(Duration::from_millis(2200))
-            .timeout(Duration::from_millis(3600))
+            .connect_timeout(Duration::from_millis(connect_ms))
+            .timeout(Duration::from_millis(timeout_ms))
             .proxy(proxy)
             .pool_max_idle_per_host(0)
             .build()
@@ -2388,8 +2427,8 @@ async fn probe_target_ttfb_ms(
     } else {
         reqwest::Client::builder()
             .user_agent(ua)
-            .connect_timeout(Duration::from_millis(2200))
-            .timeout(Duration::from_millis(3600))
+            .connect_timeout(Duration::from_millis(connect_ms))
+            .timeout(Duration::from_millis(timeout_ms))
             .no_proxy()
             .pool_max_idle_per_host(0)
             .resolve(clean_host, addr)
@@ -2416,35 +2455,56 @@ async fn probe_target_ttfb_ms(
     }
 }
 
-/// Evaluates all pre-resolved targets in parallel for one active strategy configuration.
-async fn evaluate_strategy_round(
-    resolved_targets: &[(String, String, SocketAddr)],
-    proxy_port: u16,
-) -> (usize, Vec<u64>) {
-    let mut set = tokio::task::JoinSet::new();
-    for (url, host, addr) in resolved_targets.iter().cloned() {
-        set.spawn(async move { probe_target_ttfb_ms(&url, &host, addr, proxy_port).await });
-    }
-    let mut passed = 0usize;
-    let mut rtts = Vec::with_capacity(resolved_targets.len());
-    while let Some(res) = set.join_next().await {
-        if let Ok(Ok(ms)) = res {
-            passed += 1;
-            rtts.push(ms);
-        }
-    }
-    (passed, rtts)
+#[derive(Clone, Debug)]
+struct ResolvedServiceTarget {
+    id: String,
+    name: String,
+    url: String,
+    host: String,
+    addr: SocketAddr,
 }
 
-/// Deterministic 2-Stage Zero-Bias Auto-Tune Engine (`v0.8.0`):
-/// 1. Auto-detects the user's real ISP via ASN (`Türk Telekom`, `Superonline`, `Vodafone`, `TurkNet`).
-/// 2. Pre-resolves all target domains via DoH ONCE before timing starts (eliminating the cold-DNS
-///    penalty that previously penalized Strategy #1 by +200..450ms).
-/// 3. Starts the WinDivert worker ONCE and hot-swaps deduplicated `DesyncParams` in RAM (<1 µs,
-///    zero WinDivert driver restarts, zero `reg.exe`/`netsh` subprocess churn).
-/// 4. Runs Stage 1 parallel qualification across unique ISP candidates, then Stage 2 **3-round
-///    interleaved championship** (`A -> B -> C` × 3 rounds) scored by outlier-trimmed median TTFB +
-///    jitter + clean-evasion complexity tie-breaker so repeated runs always pick the exact fastest strategy.
+/// Evaluates all pre-resolved targets in parallel for one active strategy configuration,
+/// returning a per-service aligned `Vec<Option<u64>>` so every service's speed and pass rate
+/// are tracked independently.
+async fn evaluate_strategy_round_indexed(
+    resolved_targets: &[ResolvedServiceTarget],
+    proxy_port: u16,
+    timeout_ms: u64,
+) -> Vec<Option<u64>> {
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, tgt) in resolved_targets.iter().enumerate() {
+        let url = tgt.url.clone();
+        let host = tgt.host.clone();
+        let addr = tgt.addr;
+        set.spawn(async move {
+            (
+                idx,
+                probe_target_ttfb_ms(&url, &host, addr, proxy_port, timeout_ms)
+                    .await
+                    .ok(),
+            )
+        });
+    }
+    let mut out = vec![None; resolved_targets.len()];
+    while let Some(res) = set.join_next().await {
+        if let Ok((idx, ms_opt)) = res {
+            if idx < out.len() {
+                out[idx] = ms_opt;
+            }
+        }
+    }
+    out
+}
+
+/// Unified 4-Stage Single-Button Network Optimizer (`v0.9.0`):
+/// 1. **3-Source Consensus ISP Auto-Detection** (`ipinfo.io`, `ipwho.is`, `ip-api.com` + RAM cache).
+/// 2. **Multi-Sample DoH DNS Benchmark** (3-round median TCP:443 across Cloudflare/Google/Quad9/AdGuard/Yandex).
+/// 3. **Direct Baseline Reachability Audit** across every active platform (Discord, Roblox, Gofile,
+///    custom platforms/domains) to prove which services are blocked by the user's ISP right now.
+/// 4. **Multi-Strategy Per-Service Matrix + 3-Round Interleaved Championship + Automatic Per-Service
+///    Strategy Overrides** (`cfg.service_strategies`) hot-swapped in RAM (<1 µs) so Discord, Roblox,
+///    and custom sites each run on their provably fastest working bypass simultaneously!
 #[tauri::command]
 async fn autotune(
     app: tauri::AppHandle,
@@ -2453,50 +2513,148 @@ async fn autotune(
 ) -> Result<AutoTuneResponse, String> {
     let _guard = OP_LOCK.lock().await;
 
-    // 1. Automatic ASN-based ISP detection
+    // 1. Stage 1/4: 3-Source Consensus ISP Detection
+    let _ = app.emit(
+        "autotune",
+        "🌐 Aşama 1/4: 3 bağımsız kaynaktan İSS oylaması yapılıyor...",
+    );
     let mut detected_isp_id: Option<String> = None;
     let mut detected_isp_name: Option<String> = None;
+    let mut detected_isp_org: Option<String> = None;
     if let Some(det) = isp::detect_isp_online().await {
         let _ = app.emit(
             "autotune",
-            format!("🌐 İSS otomatik algılandı: {} ({})", det.isp_name, det.org_raw),
+            format!(
+                "🌐 İSS doğrulandı: {} ({})",
+                det.isp_name, det.org_raw
+            ),
         );
         if det.isp_id != "other" || cfg.isp.is_empty() {
             cfg.isp = det.isp_id.clone();
         }
         detected_isp_id = Some(det.isp_id);
         detected_isp_name = Some(det.isp_name);
+        detected_isp_org = Some(det.org_raw);
     }
 
-    // 2. Collect benchmark targets covering active user services
-    let mut raw_targets = Vec::new();
+    // 2. Stage 2/4: Multi-Sample DoH DNS Benchmark
+    let _ = app.emit(
+        "autotune",
+        "⚡ Aşama 2/4: 5 şifreli DoH DNS sağlayıcısı 3 turlu hız testinden geçiriliyor...",
+    );
+    let dns_results = proxy::benchmark_doh_providers().await;
+    let best_dns_entry = dns_results
+        .iter()
+        .filter(|d| d.latency.is_some())
+        .min_by_key(|d| d.latency.unwrap_or(u64::MAX))
+        .cloned();
+    let (best_dns, best_dns_name, best_dns_ms) = if let Some(ref bd) = best_dns_entry {
+        cfg.doh_provider = bd.provider.clone();
+        let _ = app.emit(
+            "autotune",
+            format!(
+                "🛡️ En hızlı DoH DNS seçildi: {} ({}ms medyan)",
+                bd.name,
+                bd.latency.unwrap_or(0)
+            ),
+        );
+        (
+            Some(bd.provider.clone()),
+            Some(bd.name.clone()),
+            bd.latency,
+        )
+    } else {
+        (None, None, None)
+    };
+
+    // 3. Stage 3/4: Collect every active platform & pre-resolve IPs ONCE via DoH
+    let mut raw_specs: Vec<(String, String, String)> = Vec::new(); // (id, name, url)
     if cfg.enabled_apps.iter().any(|a| a == "discord") {
-        raw_targets.push("https://discord.com/api/v9/experiments".to_string());
-        raw_targets.push("https://gateway.discord.gg".to_string());
+        raw_specs.push((
+            "discord".into(),
+            "Discord".into(),
+            "https://discord.com/api/v9/experiments".into(),
+        ));
     }
     if cfg.enabled_apps.iter().any(|a| a == "roblox") {
-        raw_targets.push("https://clientsettings.roblox.com/v2/client-version/WindowsPlayer".to_string());
+        raw_specs.push((
+            "roblox".into(),
+            "Roblox".into(),
+            "https://clientsettings.roblox.com/v2/client-version/WindowsPlayer".into(),
+        ));
     }
-    if cfg.enabled_apps.iter().any(|a| a == "youtube") {
-        raw_targets.push("https://www.youtube.com".to_string());
-    }
-    if cfg.enabled_apps.iter().any(|a| a == "x") {
-        raw_targets.push("https://x.com".to_string());
-    }
-    for u in profiles::probe_urls(&cfg) {
-        if !raw_targets.contains(&u) && raw_targets.len() < 5 {
-            raw_targets.push(u);
+    for plat in &cfg.custom_platforms {
+        if !cfg.enabled_apps.iter().any(|a| a == &plat.id) {
+            continue;
+        }
+        if raw_specs.iter().any(|(id, _, _)| id == &plat.id) {
+            continue;
+        }
+        if let Some(dom) = plat
+            .domains
+            .iter()
+            .find(|d| !d.trim().is_empty() && !d.contains('*') && d.contains('.'))
+        {
+            let clean = dom
+                .trim()
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            if !clean.is_empty() {
+                raw_specs.push((
+                    plat.id.clone(),
+                    plat.name.clone(),
+                    format!("https://{clean}"),
+                ));
+            }
         }
     }
-    if raw_targets.is_empty() {
-        raw_targets.push("https://discord.com/api/v9/experiments".to_string());
+    if cfg.enabled_apps.iter().any(|a| a == "youtube") {
+        raw_specs.push(("youtube".into(), "YouTube".into(), "https://www.youtube.com".into()));
     }
-    raw_targets.truncate(4);
+    if cfg.enabled_apps.iter().any(|a| a == "x") {
+        raw_specs.push(("x".into(), "X (Twitter)".into(), "https://x.com".into()));
+    }
+    if let Some(custom_dom) = cfg
+        .custom_domains
+        .iter()
+        .find(|d| !d.trim().is_empty() && d.contains('.'))
+    {
+        let clean = custom_dom
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if !clean.is_empty() && raw_specs.len() < 6 {
+            raw_specs.push((
+                format!("domain_{clean}"),
+                clean.to_string(),
+                format!("https://{clean}"),
+            ));
+        }
+    }
+    if raw_specs.is_empty() {
+        raw_specs.push((
+            "discord".into(),
+            "Discord".into(),
+            "https://discord.com/api/v9/experiments".into(),
+        ));
+    }
+    raw_specs.truncate(6);
 
-    // 3. Pre-resolve all target IPs via DoH ONCE before timing any strategy (zero cold-DNS bias!)
-    let _ = app.emit("autotune", "🔍 Hedef sunucu IP adresleri DoH üzerinden ön-çözümleniyor...");
-    let mut resolved_targets: Vec<(String, String, SocketAddr)> = Vec::with_capacity(raw_targets.len());
-    for url in &raw_targets {
+    let _ = app.emit(
+        "autotune",
+        format!(
+            "🔍 Aşama 3/4: {} aktif servisin IP adresi çözümleniyor ve doğrudan erişim engeli denetleniyor...",
+            raw_specs.len()
+        ),
+    );
+    let mut resolved_targets: Vec<ResolvedServiceTarget> = Vec::with_capacity(raw_specs.len());
+    for (id, name, url) in &raw_specs {
         let host_part = url
             .trim_start_matches("https://")
             .trim_start_matches("http://")
@@ -2508,11 +2666,20 @@ async fn autotune(
             continue;
         }
         if let Ok(ip) = proxy::resolve_doh(&clean_host).await {
-            resolved_targets.push((url.clone(), clean_host, SocketAddr::new(IpAddr::V4(ip), 443)));
+            resolved_targets.push(ResolvedServiceTarget {
+                id: id.clone(),
+                name: name.clone(),
+                url: url.clone(),
+                host: clean_host,
+                addr: SocketAddr::new(IpAddr::V4(ip), 443),
+            });
         }
     }
     if resolved_targets.is_empty() {
-        return Err("Hedef servislerin DNS adresleri çözümlenemedi. İnternet bağlantınızı kontrol edin.".into());
+        return Err(
+            "Hedef servislerin DNS adresleri çözümlenemedi. İnternet bağlantınızı kontrol edin."
+                .into(),
+        );
     }
 
     let total = resolved_targets.len();
@@ -2520,7 +2687,7 @@ async fn autotune(
     let ordered_ids = isp::order_with_updates(&cfg.isp, eng_dir);
     let all_strats = isp::get_all_strategies(eng_dir);
 
-    // 4. Deduplicate candidate strategies by actual `DesyncParams` (eliminates duplicate pseudo-aliases)
+    // Deduplicate candidate strategies by actual `DesyncParams`
     struct CandidateSpec {
         id: String,
         name: String,
@@ -2550,8 +2717,9 @@ async fn autotune(
         }
     }
 
-    // 5. Ensure engine worker is running ONCE (subsequent candidates hot-swap in RAM in <1 µs!)
+    // Ensure engine worker is running ONCE (subsequent candidates hot-swap in RAM in <1 µs!)
     cfg.strategy = unique_candidates.first().map(|c| c.id.clone());
+    cfg.service_strategies.clear();
     {
         let dir = s.dir.clone();
         let bin = s.bin.clone();
@@ -2563,6 +2731,8 @@ async fn autotune(
                 let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
                 if !eng.set_desync_params_live(native_cfg.desync_params.clone()) {
                     eng.start_worker(native_cfg)?;
+                } else {
+                    let _ = eng.set_domain_overrides_live(Vec::new());
                 }
                 ENGINE_IS_ON.store(true, Ordering::SeqCst);
             }
@@ -2572,36 +2742,80 @@ async fn autotune(
         .map_err(|e| e.to_string())??;
     }
 
-    let proxy_port = native_engine::user_proxy::active_proxy_port();
-    // Unmeasured ARP/route warmup probe so Candidate #1 has zero first-packet OS cold penalty
-    if let Some((u, h, a)) = resolved_targets.first() {
-        let _ = probe_target_ttfb_ms(u, h, *a, proxy_port).await;
+    // Direct baseline reachability audit (bypassing DPI desync cleanly for <= 1.8s)
+    {
+        let eng = s.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = eng.set_passthrough_all_live(true);
+    }
+    let direct_baseline = evaluate_strategy_round_indexed(&resolved_targets, 0, 1800).await;
+    {
+        let eng = s.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = eng.set_passthrough_all_live(false);
+    }
+    let direct_blocked_flags: Vec<bool> = direct_baseline.iter().map(|r| r.is_none()).collect();
+    let blocked_names: Vec<&str> = resolved_targets
+        .iter()
+        .zip(direct_blocked_flags.iter())
+        .filter(|(_, &blk)| blk)
+        .map(|(t, _)| t.name.as_str())
+        .collect();
+    if blocked_names.is_empty() {
+        let _ = app.emit(
+            "autotune",
+            "🔓 Doğrudan erişim kontrolü: Seçili servislerde anlık DPI engeli tespit edilmedi; en düşük gecikmeli strateji seçiliyor.",
+        );
+    } else {
+        let _ = app.emit(
+            "autotune",
+            format!(
+                "🚫 İSS DPI engeli tespit edilen servisler: {} — çoklu strateji matrisi başlatılıyor...",
+                blocked_names.join(", ")
+            ),
+        );
     }
 
+    let proxy_port = native_engine::user_proxy::active_proxy_port();
+    // Unmeasured warmup probe so Candidate #1 has zero first-packet OS cold penalty
+    if let Some(first_t) = resolved_targets.first() {
+        let _ = probe_target_ttfb_ms(&first_t.url, &first_t.host, first_t.addr, proxy_port, 2500).await;
+    }
+
+    // 4. Stage 4/4: Per-Service Multi-Strategy Qualification + 3-Round Interleaved Championship
     let _ = app.emit(
         "autotune",
         format!(
-            "🚀 Aşama 1/2: {} benzersiz strateji {} kritik serviste paralel hız testinden geçiriliyor...",
+            "🚀 Aşama 4/4: {} benzersiz strateji {} serviste ayrı ayrı ölçülüyor...",
             unique_candidates.len(),
             total
         ),
     );
 
-    struct Stage1Entry {
+    struct CandidateMatrix {
         idx: usize,
-        passed: usize,
-        samples: Vec<u64>,
+        passed_r1: usize,
+        per_service: Vec<Vec<u64>>,
+        all_samples: Vec<u64>,
         prelim_score: u64,
     }
-    let mut stage1_results: Vec<Stage1Entry> = Vec::with_capacity(unique_candidates.len());
+    let mut matrix: Vec<CandidateMatrix> = Vec::with_capacity(unique_candidates.len());
 
     for (idx, cand) in unique_candidates.iter().enumerate() {
         {
             let eng = s.engine.lock().unwrap_or_else(|e| e.into_inner());
             let _ = eng.set_desync_params_live(cand.params.clone());
         }
-        let (passed, rtts) = evaluate_strategy_round(&resolved_targets, proxy_port).await;
-        let (med, _jit, score) = isp::score_strategy_samples_ms(&rtts, cand.isp_rank, &cand.id);
+        let round_res = evaluate_strategy_round_indexed(&resolved_targets, proxy_port, 3400).await;
+        let mut per_service = vec![Vec::with_capacity(3); total];
+        let mut all_samples = Vec::with_capacity(total * 3);
+        let mut passed = 0usize;
+        for (svc_i, ms_opt) in round_res.into_iter().enumerate() {
+            if let Some(ms) = ms_opt {
+                passed += 1;
+                per_service[svc_i].push(ms);
+                all_samples.push(ms);
+            }
+        }
+        let (med, _jit, score) = isp::score_strategy_samples_ms(&all_samples, cand.isp_rank, &cand.id);
         let _ = app.emit(
             "autotune",
             format!(
@@ -2614,15 +2828,16 @@ async fn autotune(
                 }
             ),
         );
-        stage1_results.push(Stage1Entry {
+        matrix.push(CandidateMatrix {
             idx,
-            passed,
-            samples: rtts,
+            passed_r1: passed,
+            per_service,
+            all_samples,
             prelim_score: score,
         });
     }
 
-    let max_passed = stage1_results.iter().map(|r| r.passed).max().unwrap_or(0);
+    let max_passed = matrix.iter().map(|r| r.passed_r1).max().unwrap_or(0);
     if max_passed == 0 {
         let dir = s.dir.clone();
         let app_h = app.clone();
@@ -2637,77 +2852,199 @@ async fn autotune(
         .await
         .map_err(|e| e.to_string())?;
         let _ = app.emit("engine_state_changed", false);
+        let failed_services = resolved_targets
+            .iter()
+            .enumerate()
+            .map(|(i, t)| ServiceOptimizeResult {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                host: t.host.clone(),
+                direct_blocked: direct_blocked_flags.get(i).copied().unwrap_or(true),
+                accessible: false,
+                strategy_id: None,
+                strategy_name: None,
+                is_override: false,
+                median_ms: None,
+                jitter_ms: None,
+            })
+            .collect();
         return Ok(AutoTuneResponse {
             best_strategy: None,
             best_strategy_name: None,
             detected_isp: detected_isp_id,
             detected_isp_name,
+            detected_isp_org,
+            best_dns,
+            best_dns_name,
+            best_dns_ms,
+            dns_results,
             median_ms: None,
             jitter_ms: None,
             passed_targets: 0,
             total_targets: total,
+            service_results: failed_services,
+            service_strategies: std::collections::HashMap::new(),
         });
     }
 
-    // 6. Stage 2: Top 3 qualifiers enter a 3-Round Interleaved Championship Final
-    stage1_results.retain(|r| r.passed == max_passed);
-    stage1_results.sort_by_key(|r| r.prelim_score);
-    stage1_results.truncate(3);
+    // Select finalists: Top 3 global performers + any candidate that uniquely rescued or
+    // led a specific service (capped at 4 finalists so the 3-round championship finishes fast).
+    let mut global_order: Vec<usize> = (0..matrix.len()).collect();
+    global_order.sort_by(|&a, &b| {
+        matrix[b]
+            .passed_r1
+            .cmp(&matrix[a].passed_r1)
+            .then_with(|| matrix[a].prelim_score.cmp(&matrix[b].prelim_score))
+    });
+    let mut finalist_indices: Vec<usize> = global_order.iter().copied().take(3).collect();
+    for svc_i in 0..total {
+        if finalist_indices.len() >= 4 {
+            break;
+        }
+        if let Some((best_m_idx, _)) = matrix
+            .iter()
+            .enumerate()
+            .filter_map(|(m_i, m)| m.per_service[svc_i].first().map(|&ms| (m_i, ms)))
+            .min_by_key(|&(_, ms)| ms)
+        {
+            if !finalist_indices.contains(&best_m_idx) {
+                finalist_indices.push(best_m_idx);
+            }
+        }
+    }
 
-    if stage1_results.len() > 1 {
+    if finalist_indices.len() > 1 {
         let _ = app.emit(
             "autotune",
             format!(
-                "🏁 Aşama 2/2: En hızlı {} finalist arasında 3 turlu çapraz doğrulama yapılıyor...",
-                stage1_results.len()
+                "🏁 En iyi {} finalist arasında 3 turlu çapraz servis doğrulaması yapılıyor...",
+                finalist_indices.len()
             ),
         );
-        // 2 additional interleaved rounds (total 3 rounds = 3 * N TTFB samples per finalist!)
         for _round in 2..=3 {
-            for entry in &mut stage1_results {
-                let cand = &unique_candidates[entry.idx];
+            for &m_idx in &finalist_indices {
+                let cand = &unique_candidates[matrix[m_idx].idx];
                 {
                     let eng = s.engine.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = eng.set_desync_params_live(cand.params.clone());
                 }
-                let (passed, rtts) = evaluate_strategy_round(&resolved_targets, proxy_port).await;
-                if passed == max_passed {
-                    entry.samples.extend(rtts);
+                let round_res =
+                    evaluate_strategy_round_indexed(&resolved_targets, proxy_port, 3400).await;
+                for (svc_i, ms_opt) in round_res.into_iter().enumerate() {
+                    if let Some(ms) = ms_opt {
+                        matrix[m_idx].per_service[svc_i].push(ms);
+                        matrix[m_idx].all_samples.push(ms);
+                    }
                 }
             }
         }
     }
 
-    let mut best_choice: Option<(usize, u64, u64, u64)> = None; // (cand_idx, med, jit, composite)
-    for entry in &stage1_results {
+    // Pick global winning strategy across all finalists
+    let mut best_global: Option<(usize, usize, u64, u64, u64)> = None; // (m_idx, svcs_passed, med, jit, comp)
+    for &m_idx in &finalist_indices {
+        let entry = &matrix[m_idx];
         let cand = &unique_candidates[entry.idx];
-        let (med, jit, composite) =
-            isp::score_strategy_samples_ms(&entry.samples, cand.isp_rank, &cand.id);
+        let svcs_passed = entry.per_service.iter().filter(|v| !v.is_empty()).count();
+        let (med, jit, comp) =
+            isp::score_strategy_samples_ms(&entry.all_samples, cand.isp_rank, &cand.id);
         let _ = app.emit(
             "autotune",
             format!(
-                "📊 Final — {}: medyan {med}ms, jitter ±{jit}ms ({} örnek)",
+                "📊 Final — {}: {svcs_passed}/{total} servis, medyan {med}ms ±{jit}ms ({} ölçüm)",
                 cand.name,
-                entry.samples.len()
+                entry.all_samples.len()
             ),
         );
-        match best_choice {
-            None => best_choice = Some((entry.idx, med, jit, composite)),
-            Some((_, _, _, best_comp)) if composite < best_comp => {
-                best_choice = Some((entry.idx, med, jit, composite));
+        let is_better = match best_global {
+            None => true,
+            Some((_, best_svcs, _, _, best_comp)) => {
+                svcs_passed > best_svcs || (svcs_passed == best_svcs && comp < best_comp)
             }
-            _ => {}
+        };
+        if is_better {
+            best_global = Some((m_idx, svcs_passed, med, jit, comp));
         }
     }
 
-    let (win_idx, win_med, win_jit, _) = best_choice.unwrap();
-    let winner = &unique_candidates[win_idx];
-    cfg.strategy = Some(winner.id.clone());
+    let (win_m_idx, _, win_med, win_jit, _) = best_global.unwrap();
+    let winner = &unique_candidates[matrix[win_m_idx].idx];
 
-    // Apply winning strategy in-place + run post-start & persist ONCE
+    // Synthesize per-service optimal overrides:
+    // Assign a dedicated strategy for service `svc_i` whenever another finalist either:
+    // (a) rescues reliability (strictly more successful rounds than global winner on `svc_i`), OR
+    // (b) beats global winner's median TTFB on `svc_i` by >= 15ms with >= same pass count.
+    let mut service_strategies: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut service_results: Vec<ServiceOptimizeResult> = Vec::with_capacity(total);
+    let mut total_accessible = 0usize;
+
+    for (svc_i, tgt) in resolved_targets.iter().enumerate() {
+        let global_samples = &matrix[win_m_idx].per_service[svc_i];
+        let global_passes = global_samples.len();
+        let (g_med, g_jit, _) =
+            isp::score_strategy_samples_ms(global_samples, winner.isp_rank, &winner.id);
+
+        let mut chosen_m_idx = win_m_idx;
+        let mut chosen_passes = global_passes;
+        let mut chosen_med = g_med;
+        let mut chosen_jit = g_jit;
+        let mut is_override = false;
+
+        for &m_idx in &finalist_indices {
+            if m_idx == win_m_idx {
+                continue;
+            }
+            let samples = &matrix[m_idx].per_service[svc_i];
+            if samples.is_empty() {
+                continue;
+            }
+            let cand = &unique_candidates[matrix[m_idx].idx];
+            let (med, jit, _) = isp::score_strategy_samples_ms(samples, cand.isp_rank, &cand.id);
+            let rescues_reliability = samples.len() > chosen_passes;
+            let decisively_faster =
+                samples.len() >= chosen_passes && med.saturating_add(15) <= chosen_med;
+            if rescues_reliability || decisively_faster {
+                chosen_m_idx = m_idx;
+                chosen_passes = samples.len();
+                chosen_med = med;
+                chosen_jit = jit;
+                is_override = true;
+            }
+        }
+
+        let accessible = chosen_passes > 0;
+        if accessible {
+            total_accessible += 1;
+        }
+        let chosen_cand = &unique_candidates[matrix[chosen_m_idx].idx];
+        if accessible && is_override && !tgt.id.starts_with("domain_") {
+            service_strategies.insert(tgt.id.clone(), chosen_cand.id.clone());
+        }
+
+        service_results.push(ServiceOptimizeResult {
+            id: tgt.id.clone(),
+            name: tgt.name.clone(),
+            host: tgt.host.clone(),
+            direct_blocked: direct_blocked_flags.get(svc_i).copied().unwrap_or(false),
+            accessible,
+            strategy_id: accessible.then(|| chosen_cand.id.clone()),
+            strategy_name: accessible.then(|| chosen_cand.name.clone()),
+            is_override: accessible && is_override,
+            median_ms: accessible.then_some(chosen_med),
+            jitter_ms: accessible.then_some(chosen_jit),
+        });
+    }
+
+    cfg.strategy = Some(winner.id.clone());
+    cfg.service_strategies = service_strategies.clone();
+    let domain_overrides = engine::build_domain_overrides(&s.dir, &cfg);
+
+    // Apply winning global strategy + per-service domain overrides live in RAM + persist ONCE
     {
         let eng = s.engine.lock().unwrap_or_else(|e| e.into_inner());
         let _ = eng.set_desync_params_live(winner.params.clone());
+        let _ = eng.set_domain_overrides_live(domain_overrides);
     }
     {
         let dir = s.dir.clone();
@@ -2721,10 +3058,15 @@ async fn autotune(
     }
     supervisor::DESIRED_ON.store(true, Ordering::SeqCst);
 
+    let ov_note = if service_strategies.is_empty() {
+        String::new()
+    } else {
+        format!(" + {} servis özel strateji", service_strategies.len())
+    };
     let _ = app.emit(
         "autotune",
         format!(
-            "🏆 En hızlı kararlı strateji seçildi ve aktif edildi: {} ({max_passed}/{total} servis, {win_med}ms ±{win_jit}ms)",
+            "🏆 Tam analiz bitti: {} ({total_accessible}/{total} servis erişilebilir, {win_med}ms ±{win_jit}ms{ov_note})",
             winner.name
         ),
     );
@@ -2735,10 +3077,17 @@ async fn autotune(
         best_strategy_name: Some(winner.name.clone()),
         detected_isp: detected_isp_id,
         detected_isp_name,
+        detected_isp_org,
+        best_dns,
+        best_dns_name,
+        best_dns_ms,
+        dns_results,
         median_ms: Some(win_med),
         jitter_ms: Some(win_jit),
-        passed_targets: max_passed,
+        passed_targets: total_accessible,
         total_targets: total,
+        service_results,
+        service_strategies,
     })
 }
 
@@ -2885,43 +3234,22 @@ fn get_initial_toast_message() -> Option<String> {
     CURRENT_TOAST_MESSAGE.lock().unwrap().clone()
 }
 
+/// Intentionally does NOT create or display any floating always-on-top `"toast"` window!
+/// Floating WebviewWindows on Windows steal window focus on `.show()` and cause fullscreen
+/// games to Alt-Tab to Desktop. Update availability is surfaced strictly inside the passive
+/// main-window banner when the user opens Slipstream.
 #[tauri::command]
 fn show_toast_notification(app: tauri::AppHandle, message: Option<String>) {
-    let app_handle = app.clone();
-    let msg_clone = message.clone();
     if let Some(ref m) = message {
-        *CURRENT_TOAST_MESSAGE.lock().unwrap() = Some(m.clone());
+        if let Ok(mut g) = CURRENT_TOAST_MESSAGE.lock() {
+            *g = Some(m.clone());
+        }
     }
-
+    let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        // Destroy any legacy toast window if somehow present; never create or show one
         if let Some(toast_w) = app_handle.get_webview_window("toast") {
-            let _ = position_toast_bottom_right(&toast_w);
-            if let Some(ref msg) = msg_clone {
-                let _ = toast_w.emit("toast_message", msg.clone());
-            }
-            let _ = toast_w.show();
-            let _ = toast_w.set_always_on_top(true);
-        } else if let Ok(toast_w) = tauri::WebviewWindowBuilder::new(
-            &app_handle,
-            "toast",
-            tauri::WebviewUrl::App("index.html?toast=1".into()),
-        )
-        .title("Slipstream Bildirim")
-        .inner_size(360.0, 92.0)
-        .resizable(false)
-        .decorations(false)
-        .transparent(true)
-        .skip_taskbar(true)
-        .always_on_top(true)
-        .visible(false)
-        .build()
-        {
-            let _ = position_toast_bottom_right(&toast_w);
-            if let Some(ref msg) = msg_clone {
-                let _ = toast_w.emit("toast_message", msg.clone());
-            }
-            let _ = toast_w.show();
-            let _ = toast_w.set_always_on_top(true);
+            let _ = toast_w.destroy();
         }
     });
 }

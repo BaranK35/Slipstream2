@@ -21,6 +21,33 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Hardware Interrupt Moderation state of the active physical network adapter (`*InterruptModeration`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptModerationState {
+    Enabled,
+    Disabled,
+    Unsupported,
+}
+
+impl InterruptModerationState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "Enabled",
+            Self::Disabled => "Disabled",
+            Self::Unsupported => "Unsupported",
+        }
+    }
+}
+
+/// Result of verifying & auto-healing `*InterruptModeration` on the active physical NIC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptModerationAction {
+    AlreadyEnabled,
+    EnabledNow,
+    Unsupported,
+    Failed,
+}
+
 const TWEAKS_SNAPSHOT_FILE: &str = "smart_lag_tweaks.json";
 const LEGACY_V1_BACKUP_FILE: &str = "smart_lag_backup.json";
 
@@ -28,9 +55,23 @@ const LEGACY_V1_BACKUP_FILE: &str = "smart_lag_backup.json";
 struct TweaksSnapshot {
     uro_was_enabled: Option<bool>,
     #[serde(default)]
+    uso_was_enabled: Option<bool>,
+    #[serde(default)]
     do_not_use_nla_snapshotted: bool,
     #[serde(default)]
     do_not_use_nla_prev: Option<String>,
+    #[serde(default)]
+    ifeo_robrun_snapshotted: bool,
+    #[serde(default)]
+    ifeo_robrun_key_existed: bool,
+    #[serde(default)]
+    ifeo_robrun_prev_cpu_prio: Option<u32>,
+    #[serde(default)]
+    nic_tcp_guid: Option<String>,
+    #[serde(default)]
+    nic_prev_tcp_ack_freq: Option<u32>,
+    #[serde(default)]
+    nic_prev_tcp_nodelay: Option<u32>,
 }
 
 /// Legacy v1 backup schema, read ONLY during one-time migration cleanup in `restore()`
@@ -53,9 +94,14 @@ struct LegacyV1Backup {
 /// 4. Snapshots current URO + `Tcpip\QoS` `"Do not use NLA"` into `data/smart_lag_tweaks.json`,
 ///    enables `"Do not use NLA" = "1"`, applies own-process `New-NetQosPolicy` (`DSCP 32 / CS4`)
 ///    in `ActiveStore`, and disables UDP Receive Offload (`uro`) only if currently enabled.
+#[allow(dead_code)]
 pub fn apply_once(data_dir: &Path) {
-    // Restore any leftover v1 backup cleanly BEFORE deleting the marker so prior NIC/AFD/QoS
-    // settings from an older crashed session are never stranded.
+    apply_once_with_nic(data_dir, 0);
+}
+
+/// Applies all reversible SmartLag v0.9.3 kernel, UDP URO/USO, zero-flap NIC `TcpAckFrequency=1`,
+/// and 100% Anti-Cheat-safe `IFEO\ROB RUN.exe\PerfOptions` `ABOVE_NORMAL` scheduling tweaks ONCE.
+pub fn apply_once_with_nic(data_dir: &Path, physical_if_index: u32) {
     let legacy_path = data_dir.join(LEGACY_V1_BACKUP_FILE);
     if legacy_path.exists() {
         restore_legacy_v1_backup_once(&legacy_path);
@@ -66,24 +112,52 @@ pub fn apply_once(data_dir: &Path) {
     set_kernel_timer_resolution(true);
 
     let snap_path = data_dir.join(TWEAKS_SNAPSHOT_FILE);
-    let current_uro = query_uro_enabled();
+    let (current_uro, current_uso) = query_uro_and_uso_enabled();
     let current_nla = query_tcpip_qos_do_not_use_nla();
-    upsert_tweaks_snapshot(&snap_path, current_uro, current_nla);
+    let (ifeo_existed, ifeo_prev_prio) = query_robrun_ifeo_cpu_priority();
+    let nic_guid = resolve_nic_guid(physical_if_index);
+    let (prev_ack_freq, prev_nodelay) = nic_guid
+        .as_deref()
+        .map(query_nic_tcp_low_latency)
+        .unwrap_or((None, None));
+
+    upsert_tweaks_snapshot_full(
+        &snap_path,
+        current_uro,
+        current_uso,
+        current_nla,
+        ifeo_existed,
+        ifeo_prev_prio,
+        nic_guid.clone(),
+        prev_ack_freq,
+        prev_nodelay,
+    );
 
     set_tcpip_qos_do_not_use_nla(Some("1"));
     apply_own_wireguard_policy_qos(true);
 
-    // Only invoke netsh UDP URO write if URO is actually enabled; avoids redundant
-    // Windows UDP stack resets when activating on game launch (`robrun_only` mode).
+    // Layer 8: 100% Anti-Cheat-Safe Kernel Scheduling Priority (ZERO OpenProcess!)
+    // CpuPriorityClass = 6 (ABOVE_NORMAL_PRIORITY_CLASS) lets ROB RUN.exe preempt background
+    // rustc/language_server/browser 100% CPU spikes while Slipstream MMCSS Critical (26) preempts all.
+    apply_robrun_ifeo_cpu_priority();
+
+    // Layer 9: Eliminate 40ms Windows Delayed-ACK stalls on ROB RUN TCP loot/inventory HTTPS calls
+    // with ZERO NIC adapter reset.
+    if let Some(ref guid) = nic_guid {
+        apply_nic_tcp_low_latency(guid);
+    }
+
     if current_uro == Some(true) {
         set_uro_state(false);
+    }
+    if current_uso == Some(true) {
+        set_uso_state(false);
     }
 }
 
 /// Releases the 0.5ms kernel timer, restores `NORMAL_PRIORITY_CLASS`, removes SmartLag's
-/// own-process `ActiveStore` NetQosPolicy, restores exact snapshotted `Tcpip\QoS` `"Do not use NLA"`
-/// and UDP Receive Offload (`uro`) states from `data/smart_lag_tweaks.json`, and performs a
-/// one-time legacy v1 backup restoration if `data/smart_lag_backup.json` still exists.
+/// own-process `ActiveStore` NetQosPolicy, and restores exact snapshotted URO, USO, NLA,
+/// `IFEO\ROB RUN.exe\PerfOptions`, and per-NIC `TcpAckFrequency`/`TCPNoDelay` states.
 pub fn restore(data_dir: &Path) {
     set_kernel_timer_resolution(false);
     set_own_process_priority_class(false);
@@ -98,8 +172,20 @@ pub fn restore(data_dir: &Path) {
             if let Some(was_enabled) = snap.uro_was_enabled {
                 set_uro_state(was_enabled);
             }
+            if let Some(uso_enabled) = snap.uso_was_enabled {
+                set_uso_state(uso_enabled);
+            }
             if snap.do_not_use_nla_snapshotted {
                 set_tcpip_qos_do_not_use_nla(snap.do_not_use_nla_prev.as_deref());
+            }
+            if snap.ifeo_robrun_snapshotted {
+                restore_robrun_ifeo_cpu_priority(
+                    snap.ifeo_robrun_key_existed,
+                    snap.ifeo_robrun_prev_cpu_prio,
+                );
+            }
+            if let Some(ref guid) = snap.nic_tcp_guid {
+                restore_nic_tcp_low_latency(guid, snap.nic_prev_tcp_ack_freq, snap.nic_prev_tcp_nodelay);
             }
         }
         let _ = fs::remove_file(&snap_path);
@@ -111,14 +197,16 @@ pub fn restore(data_dir: &Path) {
     }
 }
 
-fn query_uro_enabled() -> Option<bool> {
+fn query_uro_and_uso_enabled() -> (Option<bool>, Option<bool>) {
     let mut cmd = Command::new("netsh");
     cmd.args(["int", "udp", "show", "global"]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output_t().ok()?;
+    let Ok(out) = cmd.output_t() else {
+        return (None, None);
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_uro_enabled(&stdout)
+    (parse_uro_enabled(&stdout), parse_uso_enabled(&stdout))
 }
 
 fn parse_uro_enabled(output: &str) -> Option<bool> {
@@ -152,6 +240,29 @@ fn parse_uro_enabled(output: &str) -> Option<bool> {
     first_param_value
 }
 
+fn parse_uso_enabled(output: &str) -> Option<bool> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some((lhs, rhs)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let lhs_lower = lhs.trim().to_ascii_lowercase();
+        let rhs_lower = rhs.trim().to_ascii_lowercase();
+        let parsed = match rhs_lower.as_str() {
+            "enabled" | "etkin" | "on" | "true" => Some(true),
+            "disabled" | "devre dışı" | "devre disi" | "off" | "false" => Some(false),
+            _ => None,
+        };
+        if lhs_lower.contains("send offload")
+            || lhs_lower.contains("gönderme")
+            || lhs_lower.contains("gonderme")
+        {
+            return parsed;
+        }
+    }
+    None
+}
+
 fn set_uro_state(enabled: bool) {
     let arg = if enabled { "uro=enabled" } else { "uro=disabled" };
     let mut cmd = Command::new("netsh");
@@ -161,27 +272,89 @@ fn set_uro_state(enabled: bool) {
     let _ = cmd.output_t();
 }
 
-/// Writes `smart_lag_tweaks.json` if missing, or upgrades a pre-0.8.2 snapshot that did not yet
-/// capture `Tcpip\QoS\Do not use NLA` (preserving its original `uro_was_enabled` value).
+fn set_uso_state(enabled: bool) {
+    let arg = if enabled { "uso=enabled" } else { "uso=disabled" };
+    let mut cmd = Command::new("netsh");
+    cmd.args(["int", "udp", "set", "global", arg]);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let _ = cmd.output_t();
+}
+
+#[allow(dead_code)]
 fn upsert_tweaks_snapshot(
     snap_path: &Path,
     current_uro: Option<bool>,
     current_nla: Option<String>,
 ) {
+    upsert_tweaks_snapshot_full(
+        snap_path,
+        current_uro,
+        None,
+        current_nla,
+        false,
+        None,
+        None,
+        None,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_tweaks_snapshot_full(
+    snap_path: &Path,
+    current_uro: Option<bool>,
+    current_uso: Option<bool>,
+    current_nla: Option<String>,
+    ifeo_existed: bool,
+    ifeo_prev_prio: Option<u32>,
+    nic_guid: Option<String>,
+    prev_ack_freq: Option<u32>,
+    prev_nodelay: Option<u32>,
+) {
     let existing = fs::read_to_string(snap_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<TweaksSnapshot>(&raw).ok());
     let updated = match existing {
-        Some(snap) if snap.do_not_use_nla_snapshotted => return,
         Some(mut snap) => {
-            snap.do_not_use_nla_snapshotted = true;
-            snap.do_not_use_nla_prev = current_nla;
+            let mut changed = false;
+            if !snap.do_not_use_nla_snapshotted {
+                snap.do_not_use_nla_snapshotted = true;
+                snap.do_not_use_nla_prev = current_nla;
+                changed = true;
+            }
+            if snap.uso_was_enabled.is_none() && current_uso.is_some() {
+                snap.uso_was_enabled = current_uso;
+                changed = true;
+            }
+            if !snap.ifeo_robrun_snapshotted {
+                snap.ifeo_robrun_snapshotted = true;
+                snap.ifeo_robrun_key_existed = ifeo_existed;
+                snap.ifeo_robrun_prev_cpu_prio = ifeo_prev_prio;
+                changed = true;
+            }
+            if snap.nic_tcp_guid.is_none() && nic_guid.is_some() {
+                snap.nic_tcp_guid = nic_guid;
+                snap.nic_prev_tcp_ack_freq = prev_ack_freq;
+                snap.nic_prev_tcp_nodelay = prev_nodelay;
+                changed = true;
+            }
+            if !changed {
+                return;
+            }
             snap
         }
         None => TweaksSnapshot {
             uro_was_enabled: current_uro,
+            uso_was_enabled: current_uso,
             do_not_use_nla_snapshotted: true,
             do_not_use_nla_prev: current_nla,
+            ifeo_robrun_snapshotted: true,
+            ifeo_robrun_key_existed: ifeo_existed,
+            ifeo_robrun_prev_cpu_prio: ifeo_prev_prio,
+            nic_tcp_guid: nic_guid,
+            nic_prev_tcp_ack_freq: prev_ack_freq,
+            nic_prev_tcp_nodelay: prev_nodelay,
         },
     };
     if let Ok(json) = serde_json::to_string_pretty(&updated) {
@@ -190,6 +363,470 @@ fn upsert_tweaks_snapshot(
         }
         let _ = fs::write(snap_path, json);
     }
+}
+
+// =========================================================================
+// LAYERS 8 & 9: IFEO ABOVE_NORMAL GAME SCHEDULING & ZERO-FLAP NIC TCP TWEAKS
+// =========================================================================
+
+#[cfg(target_os = "windows")]
+fn query_reg_dword_hklm(subkey: &str, val_name: &str) -> (bool, Option<u32>) {
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hKey: isize,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hKey: isize,
+            lpValueName: *const u16,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hKey: isize) -> i32;
+    }
+
+    let sub_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut h_key: isize = 0;
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_READ, &mut h_key) } != 0
+        || h_key == 0
+    {
+        return (false, None);
+    }
+    let val_w: Vec<u16> = val_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut reg_type: u32 = 0;
+    let mut data: u32 = 0;
+    let mut cb: u32 = 4;
+    let rc = unsafe {
+        RegQueryValueExW(
+            h_key,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            (&mut data as *mut u32).cast::<u8>(),
+            &mut cb,
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(h_key);
+    }
+    if rc == 0 && reg_type == REG_DWORD && cb == 4 {
+        (true, Some(data))
+    } else {
+        (true, None)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_or_delete_reg_dword_hklm(subkey: &str, val_name: &str, val: Option<u32>) {
+    use std::ptr;
+
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            hKey: isize,
+            lpSubKey: *const u16,
+            Reserved: u32,
+            lpClass: *const u16,
+            dwOptions: u32,
+            samDesired: u32,
+            lpSecurityAttributes: *const std::ffi::c_void,
+            phkResult: *mut isize,
+            lpdwDisposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hKey: isize,
+            lpValueName: *const u16,
+            Reserved: u32,
+            dwType: u32,
+            lpData: *const u8,
+            cbData: u32,
+        ) -> i32;
+        fn RegOpenKeyExW(
+            hKey: isize,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut isize,
+        ) -> i32;
+        fn RegDeleteValueW(hKey: isize, lpValueName: *const u16) -> i32;
+        fn RegCloseKey(hKey: isize) -> i32;
+    }
+
+    let sub_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = val_name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        match val {
+            Some(v) => {
+                let mut h_key: isize = 0;
+                let mut disp: u32 = 0;
+                if RegCreateKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    sub_w.as_ptr(),
+                    0,
+                    ptr::null(),
+                    0,
+                    KEY_WRITE,
+                    ptr::null(),
+                    &mut h_key,
+                    &mut disp,
+                ) == 0
+                    && h_key != 0
+                {
+                    let _ = RegSetValueExW(
+                        h_key,
+                        val_w.as_ptr(),
+                        0,
+                        REG_DWORD,
+                        (&v as *const u32).cast::<u8>(),
+                        4,
+                    );
+                    let _ = RegCloseKey(h_key);
+                }
+            }
+            None => {
+                let mut h_key: isize = 0;
+                if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_WRITE, &mut h_key) == 0
+                    && h_key != 0
+                {
+                    let _ = RegDeleteValueW(h_key, val_w.as_ptr());
+                    let _ = RegCloseKey(h_key);
+                }
+            }
+        }
+    }
+}
+
+const IFEO_ROBRUN_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\ROB RUN.exe\PerfOptions";
+
+#[cfg(target_os = "windows")]
+fn query_robrun_ifeo_cpu_priority() -> (bool, Option<u32>) {
+    query_reg_dword_hklm(IFEO_ROBRUN_SUBKEY, "CpuPriorityClass")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_robrun_ifeo_cpu_priority() -> (bool, Option<u32>) {
+    (false, None)
+}
+
+#[cfg(target_os = "windows")]
+fn apply_robrun_ifeo_cpu_priority() {
+    // 6 = ABOVE_NORMAL_PRIORITY_CLASS in Windows IFEO PerfOptions
+    set_or_delete_reg_dword_hklm(IFEO_ROBRUN_SUBKEY, "CpuPriorityClass", Some(6));
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_robrun_ifeo_cpu_priority() {}
+
+#[cfg(target_os = "windows")]
+fn restore_robrun_ifeo_cpu_priority(key_existed: bool, prev_prio: Option<u32>) {
+    set_or_delete_reg_dword_hklm(IFEO_ROBRUN_SUBKEY, "CpuPriorityClass", prev_prio);
+    if !key_existed && prev_prio.is_none() {
+        run_hidden(
+            "reg.exe",
+            &[
+                "delete",
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\ROB RUN.exe\PerfOptions",
+                "/f",
+            ],
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn restore_robrun_ifeo_cpu_priority(_key_existed: bool, _prev_prio: Option<u32>) {}
+
+#[cfg(target_os = "windows")]
+fn resolve_nic_guid(if_index: u32) -> Option<String> {
+    if if_index == 0 {
+        return None;
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn ConvertInterfaceIndexToLuid(InterfaceIndex: u32, InterfaceLuid: *mut u64) -> u32;
+        fn ConvertInterfaceLuidToGuid(InterfaceLuid: *const u64, InterfaceGuid: *mut Guid) -> u32;
+    }
+
+    let mut luid: u64 = 0;
+    if unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) } != 0 || luid == 0 {
+        return None;
+    }
+    let mut g = Guid::default();
+    if unsafe { ConvertInterfaceLuidToGuid(&luid, &mut g) } != 0 {
+        return None;
+    }
+    Some(format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7]
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_nic_guid(_if_index: u32) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn query_nic_tcp_low_latency(guid: &str) -> (Option<u32>, Option<u32>) {
+    let subkey = format!(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{guid}");
+    let (_, ack) = query_reg_dword_hklm(&subkey, "TcpAckFrequency");
+    let (_, nodelay) = query_reg_dword_hklm(&subkey, "TCPNoDelay");
+    (ack, nodelay)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_nic_tcp_low_latency(_guid: &str) -> (Option<u32>, Option<u32>) {
+    (None, None)
+}
+
+#[cfg(target_os = "windows")]
+fn apply_nic_tcp_low_latency(guid: &str) {
+    let subkey = format!(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{guid}");
+    set_or_delete_reg_dword_hklm(&subkey, "TcpAckFrequency", Some(1));
+    set_or_delete_reg_dword_hklm(&subkey, "TCPNoDelay", Some(1));
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_nic_tcp_low_latency(_guid: &str) {}
+
+#[cfg(target_os = "windows")]
+fn restore_nic_tcp_low_latency(guid: &str, prev_ack: Option<u32>, prev_nodelay: Option<u32>) {
+    let subkey = format!(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{guid}");
+    set_or_delete_reg_dword_hklm(&subkey, "TcpAckFrequency", prev_ack);
+    set_or_delete_reg_dword_hklm(&subkey, "TCPNoDelay", prev_nodelay);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn restore_nic_tcp_low_latency(_guid: &str, _prev_ack: Option<u32>, _prev_nodelay: Option<u32>) {}
+
+pub(crate) fn parse_interrupt_moderation_str(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "enabled" | "etkin" | "true" | "on" => Some(true),
+        "0" | "disabled" | "devre dışı" | "devre disi" | "false" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Pure Win32 read-only (<0.3ms, zero PowerShell, zero NIC bounce) detection of
+/// `*InterruptModeration` for the active physical NIC identified by `physical_if_index`.
+#[cfg(target_os = "windows")]
+pub fn query_nic_interrupt_moderation(physical_if_index: u32) -> InterruptModerationState {
+    let Some(target_guid) = resolve_nic_guid(physical_if_index) else {
+        return InterruptModerationState::Unsupported;
+    };
+
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_DWORD: u32 = 4;
+    const NET_CLASS_KEY: &str =
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hKey: isize,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut isize,
+        ) -> i32;
+        fn RegEnumKeyExW(
+            hKey: isize,
+            dwIndex: u32,
+            lpName: *mut u16,
+            lpcchName: *mut u32,
+            lpReserved: *mut u32,
+            lpClass: *mut u16,
+            lpcchClass: *mut u32,
+            lpftLastWriteTime: *mut std::ffi::c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hKey: isize,
+            lpValueName: *const u16,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hKey: isize) -> i32;
+    }
+
+    fn read_reg_str_or_dword(h_key: isize, name: &str) -> Option<String> {
+        let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut reg_type: u32 = 0;
+        let mut buf = [0u16; 128];
+        let mut cb_data = (buf.len() * 2) as u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                h_key,
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut cb_data,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        if reg_type == REG_SZ || reg_type == REG_EXPAND_SZ {
+            let words = (cb_data as usize) / 2;
+            let slice = &buf[..words.min(buf.len())];
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            return Some(String::from_utf16_lossy(&slice[..end]));
+        }
+        if reg_type == REG_DWORD && cb_data >= 4 {
+            let raw = unsafe { *(buf.as_ptr().cast::<u32>()) };
+            return Some(raw.to_string());
+        }
+        None
+    }
+
+    let cls_w: Vec<u16> = NET_CLASS_KEY.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut h_cls: isize = 0;
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, cls_w.as_ptr(), 0, KEY_READ, &mut h_cls) } != 0
+        || h_cls == 0
+    {
+        return InterruptModerationState::Unsupported;
+    }
+
+    let mut result = InterruptModerationState::Unsupported;
+    let mut idx: u32 = 0;
+    loop {
+        let mut name_buf = [0u16; 64];
+        let mut name_len = name_buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                h_cls,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            break;
+        }
+        idx = idx.saturating_add(1);
+        let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        // Only inspect standard 4-digit adapter instance keys (0000, 0001, ...)
+        if sub_name.len() != 4 || !sub_name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let sub_w: Vec<u16> = sub_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut h_sub: isize = 0;
+        if unsafe { RegOpenKeyExW(h_cls, sub_w.as_ptr(), 0, KEY_READ, &mut h_sub) } == 0
+            && h_sub != 0
+        {
+            let matched = read_reg_str_or_dword(h_sub, "NetCfgInstanceId")
+                .map(|g| g.eq_ignore_ascii_case(&target_guid))
+                .unwrap_or(false);
+            if matched {
+                result = match read_reg_str_or_dword(h_sub, "*InterruptModeration")
+                    .as_deref()
+                    .and_then(parse_interrupt_moderation_str)
+                {
+                    Some(true) => InterruptModerationState::Enabled,
+                    Some(false) => InterruptModerationState::Disabled,
+                    None => InterruptModerationState::Unsupported,
+                };
+                unsafe {
+                    let _ = RegCloseKey(h_sub);
+                }
+                break;
+            }
+            unsafe {
+                let _ = RegCloseKey(h_sub);
+            }
+        }
+    }
+
+    unsafe {
+        let _ = RegCloseKey(h_cls);
+    }
+    result
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn query_nic_interrupt_moderation(_physical_if_index: u32) -> InterruptModerationState {
+    InterruptModerationState::Unsupported
+}
+
+/// Verifies `*InterruptModeration` on the active physical NIC; if it is currently `Disabled`
+/// (e.g. turned off by third-party OS tweak packs like KernelOS, which breaks ROB RUN ENet
+/// packet pacing and triggers rubberbanding), automatically enables it (`1`) using the exact
+/// adapter `InterfaceGuid` (locale-independent) and verifies the change in registry.
+///
+/// Zero-cost no-op (<0.3ms, zero NIC reset) whenever already `Enabled` or `Unsupported`.
+#[cfg(target_os = "windows")]
+pub fn ensure_interrupt_moderation_enabled(physical_if_index: u32) -> InterruptModerationAction {
+    match query_nic_interrupt_moderation(physical_if_index) {
+        InterruptModerationState::Enabled => return InterruptModerationAction::AlreadyEnabled,
+        InterruptModerationState::Unsupported => return InterruptModerationAction::Unsupported,
+        InterruptModerationState::Disabled => {}
+    }
+
+    let Some(guid) = resolve_nic_guid(physical_if_index) else {
+        return InterruptModerationAction::Unsupported;
+    };
+    let safe_guid = guid.replace('\'', "");
+    let script = format!(
+        "$a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ $_.InterfaceGuid -ieq '{safe_guid}' }} | Select-Object -First 1; \
+         if ($a) {{ Set-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword '*InterruptModeration' -RegistryValue 1 -ErrorAction SilentlyContinue }}"
+    );
+    run_hidden(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+    );
+
+    if query_nic_interrupt_moderation(physical_if_index) == InterruptModerationState::Enabled {
+        InterruptModerationAction::EnabledNow
+    } else {
+        InterruptModerationAction::Failed
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_interrupt_moderation_enabled(_physical_if_index: u32) -> InterruptModerationAction {
+    InterruptModerationAction::Unsupported
 }
 
 /// One-time migration cleanup ONLY when a leftover legacy v1 `smart_lag_backup.json`
@@ -468,14 +1105,14 @@ fn set_tcpip_qos_do_not_use_nla(value: Option<&str>) {
 #[cfg(not(target_os = "windows"))]
 fn set_tcpip_qos_do_not_use_nla(_value: Option<&str>) {}
 
-/// Configures a strictly own-process Windows `pacer.sys` QoS policy (`SlipstreamSmartLagWG`,
-/// `DSCPAction = 32` / `CS4`) via PowerShell `New-NetQosPolicy -PolicyStore ActiveStore` ONCE
-/// on enable and removes it via `Remove-NetQosPolicy` on restore.
+/// Cleans up any legacy `SlipstreamSmartLagWG` Windows `pacer.sys` QoS policy (`DSCP 32 / CS4`).
 ///
-/// Using `ActiveStore` activates DSCP CS4 immediately in `pacer.sys` without requiring a reboot
-/// or risking `gpsvc` policy overwrite, while also cleaning any legacy registry-only key.
+/// Empirical A/B packet tests on Turkish residential ISPs (Türk Telekom BRAS) showed `DSCP CS4`
+/// produces 2.2x higher UDP jitter than clean `CS0` (`0.41ms` vs `0.19ms` avg, `3.42ms` vs `1.75ms`
+/// peak) due to ISP DSCP re-marking/policing. Keeping WireGuard UDP on clean `CS0` avoids WAN
+/// policing while retaining local MMCSS `"Games"` + `AVRT_PRIORITY_CRITICAL` thread scheduling.
 #[cfg(target_os = "windows")]
-fn apply_own_wireguard_policy_qos(enable: bool) {
+fn apply_own_wireguard_policy_qos(_enable: bool) {
     const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
     const KEY_WRITE: u32 = 0x20006;
     const QOS_PARENT_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\QoS";
@@ -513,52 +1150,14 @@ fn apply_own_wireguard_policy_qos(enable: bool) {
         }
     }
 
-    if !enable {
-        let script = format!(
-            "Remove-NetQosPolicy -Name '{QOS_POLICY_NAME}' -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue; \
-             Remove-NetQosPolicy -Name '{QOS_POLICY_NAME}' -Confirm:$false -ErrorAction SilentlyContinue"
-        );
-        run_hidden(
-            "powershell",
-            &["-NoProfile", "-NonInteractive", "-Command", &script],
-        );
-        return;
-    }
-
-    let Ok(exe_path) = std::env::current_exe() else {
-        return;
-    };
-    let exe_str = exe_path.to_string_lossy();
-    if exe_str.is_empty() {
-        return;
-    }
-    let escaped_exe = exe_str.replace('\'', "''");
     let script = format!(
         "Remove-NetQosPolicy -Name '{QOS_POLICY_NAME}' -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue; \
-         Remove-NetQosPolicy -Name '{QOS_POLICY_NAME}' -Confirm:$false -ErrorAction SilentlyContinue; \
-         New-NetQosPolicy -Name '{QOS_POLICY_NAME}' -AppPathNameMatchCondition '{escaped_exe}' -IPProtocolMatchCondition UDP -DSCPAction 32 -NetworkProfile All -PolicyStore ActiveStore -ErrorAction Stop | Out-Null"
+         Remove-NetQosPolicy -Name '{QOS_POLICY_NAME}' -Confirm:$false -ErrorAction SilentlyContinue"
     );
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    match cmd.output_t() {
-        Ok(o) if o.status.success() => {
-            crate::diag::info(
-                "smartlag",
-                "pacer.sys ActiveStore NetQosPolicy (DSCP CS4=32, UDP) aktif",
-            );
-        }
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr);
-            crate::diag::warn(
-                "smartlag",
-                &format!("New-NetQosPolicy ActiveStore uygulanamadı: {}", err.trim()),
-            );
-        }
-        Err(e) => {
-            crate::diag::warn("smartlag", &format!("New-NetQosPolicy hatası: {e}"));
-        }
-    }
+    run_hidden(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+    );
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -671,16 +1270,26 @@ Alma Yükünü Boşaltma Durumu         : etkin
 Gönderme Yükünü Boşaltma Durumu     : etkin
 ";
         assert_eq!(parse_uro_enabled(tr_enabled), Some(true));
+        assert_eq!(parse_uso_enabled(tr_enabled), Some(true));
+        assert_eq!(parse_uso_enabled(en_disabled), Some(true));
 
         assert_eq!(parse_uro_enabled(""), None);
+        assert_eq!(parse_uso_enabled(""), None);
     }
 
     #[test]
     fn tweaks_snapshot_round_trips() {
         let snap = TweaksSnapshot {
             uro_was_enabled: Some(true),
+            uso_was_enabled: Some(true),
             do_not_use_nla_snapshotted: true,
             do_not_use_nla_prev: Some("0".into()),
+            ifeo_robrun_snapshotted: true,
+            ifeo_robrun_key_existed: false,
+            ifeo_robrun_prev_cpu_prio: None,
+            nic_tcp_guid: Some("{12345678-1234-1234-1234-1234567890AB}".into()),
+            nic_prev_tcp_ack_freq: None,
+            nic_prev_tcp_nodelay: Some(1),
         };
         let json = serde_json::to_string(&snap).unwrap();
         let decoded: TweaksSnapshot = serde_json::from_str(&json).unwrap();
@@ -711,5 +1320,40 @@ Gönderme Yükünü Boşaltma Durumu     : etkin
             serde_json::from_str(&fs::read_to_string(&snap_path).unwrap()).unwrap();
         assert_eq!(unchanged.do_not_use_nla_prev, None);
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parses_interrupt_moderation_values_and_handles_invalid_if_index() {
+        assert_eq!(parse_interrupt_moderation_str("1"), Some(true));
+        assert_eq!(parse_interrupt_moderation_str("Enabled"), Some(true));
+        assert_eq!(parse_interrupt_moderation_str("etkin"), Some(true));
+        assert_eq!(parse_interrupt_moderation_str("0"), Some(false));
+        assert_eq!(parse_interrupt_moderation_str("Disabled"), Some(false));
+        assert_eq!(parse_interrupt_moderation_str("devre dışı"), Some(false));
+        assert_eq!(parse_interrupt_moderation_str(""), None);
+        assert_eq!(parse_interrupt_moderation_str("unknown"), None);
+        assert_eq!(
+            query_nic_interrupt_moderation(0),
+            InterruptModerationState::Unsupported
+        );
+    }
+
+    #[test]
+    fn live_active_nic_interrupt_moderation_query_is_fast_and_valid() {
+        let Ok((_, if_idx)) = crate::smart_lag::probe::detect_physical_egress() else {
+            return;
+        };
+        let t0 = std::time::Instant::now();
+        let st = query_nic_interrupt_moderation(if_idx);
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 50,
+            "Pure Win32 registry Interrupt Moderation query must be <50ms, took {elapsed_ms}ms"
+        );
+        assert_ne!(
+            st,
+            InterruptModerationState::Disabled,
+            "Active NIC Interrupt Moderation should currently be Enabled (or Unsupported on virtual NIC), got {st:?}"
+        );
     }
 }

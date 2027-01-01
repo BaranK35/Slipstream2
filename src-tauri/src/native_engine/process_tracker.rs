@@ -55,7 +55,17 @@ const AF_INET: u32 = 2;
 const AF_INET6: u32 = 23;
 const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
 const BG_POLL_INTERVAL_MS: u64 = 300;
+const BG_COMBAT_QUIESCE_POLL_MS: u64 = 1_500;
 const ASYNC_WAKE_MIN_GAP_MS: u64 = 50;
+
+static COMBAT_QUIESCE: AtomicBool = AtomicBool::new(false);
+
+/// Layer 8: Relaxes background TCP-table / process polling from 300ms -> 1500ms during active
+/// combat (`sustained_battle_flow`) so background kernel queries stay near-zero under 100% CPU.
+#[inline]
+pub fn set_combat_quiesce(active: bool) {
+    COMBAT_QUIESCE.store(active, Ordering::Relaxed);
+}
 
 #[link(name = "iphlpapi")]
 extern "system" {
@@ -143,9 +153,14 @@ impl ProcessTracker {
                             if !bg_wake_req.load(Ordering::Acquire)
                                 && !bg_stop.load(Ordering::Acquire)
                             {
+                                let poll_ms = if COMBAT_QUIESCE.load(Ordering::Relaxed) {
+                                    BG_COMBAT_QUIESCE_POLL_MS
+                                } else {
+                                    BG_POLL_INTERVAL_MS
+                                };
                                 let _ = cv.wait_timeout(
                                     guard,
-                                    Duration::from_millis(BG_POLL_INTERVAL_MS),
+                                    Duration::from_millis(poll_ms),
                                 );
                             }
                             bg_wake_req.store(false, Ordering::Release);

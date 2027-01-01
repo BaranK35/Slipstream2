@@ -24,22 +24,27 @@
 //!   sends a 90s in-tunnel keepalive probe on `standby` so warm standby stays rekeyed forever.
 
 use crate::smart_lag::{
+    fec::{
+        unwrap_fec_frame, wrap_fec_frame_with_flags, FecFastAction, FecResequencer,
+        FecStaggerPacer, FEC_FLAG_STORM, FEC_HDR_LEN, WARP_INNER_MTU,
+    },
     packet::{
         build_ipv4_icmp_echo_sized, clamp_tcp_mss, clear_wg_reserved, fragment_ipv4_packet,
-        ip_checksum, patch_wg_reserved, synthesize_icmp_frag_needed, Ipv4Reassembler, NatTable,
-        ReasmKey, INNER_MTU, PROBE_ICMP_ID, TCP_MSS_CLAMP,
+        ip_checksum, patch_wg_reserved, synthesize_icmp_frag_needed, FastNatCache,
+        Ipv4Reassembler, NatTable, ReasmKey, INNER_MTU, PROBE_ICMP_ID,
     },
-    probe::{attach_qwave_realtime_flow, compute_ping_stats, PingStats, QwaveFlowGuard, SelectedPopSlot},
+    probe::{compute_ping_stats, PingStats, SelectedPopSlot},
     wintun::WintunSession,
 };
 use boringtun::noise::{errors::WireGuardError, Tunn, TunnResult};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::{c_char, c_void, CString, OsStr},
+    io::ErrorKind,
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     os::windows::ffi::OsStrExt,
     sync::{
-        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering},
         Arc, Condvar, Mutex, OnceLock, RwLock,
     },
     thread::{self, JoinHandle},
@@ -135,7 +140,7 @@ fn load_avrt() -> Option<&'static AvrtFns> {
         .as_ref()
 }
 
-struct MmcssGuard(isize);
+pub(crate) struct MmcssGuard(isize);
 
 impl Drop for MmcssGuard {
     fn drop(&mut self) {
@@ -153,7 +158,7 @@ impl Drop for MmcssGuard {
 /// Elevates the calling data-plane thread to Windows MMCSS "Games" + `AVRT_PRIORITY_CRITICAL`
 /// (`KernelPrio = 26`). Order is critical: `SetThreadPriority(15)` runs BEFORE MMCSS because
 /// calling `SetThreadPriority` after MMCSS demotes `KernelPrio` from `24/26` back down to `15`.
-fn elevate_realtime_thread() -> MmcssGuard {
+pub(crate) fn elevate_realtime_thread() -> MmcssGuard {
     unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     }
@@ -196,10 +201,67 @@ pub struct DataPlaneMicroTelemetry {
     pub rx_jitter_ms: u16,
     pub auto_failovers: u64,
     pub tx_send_errors: u64,
+    pub tx_send_last_os_err: i32,
     pub wintun_send_drops: u64,
     pub wg_handshake_age_s: Option<u64>,
     pub wg_estimated_loss_pct: f32,
     pub wg_estimated_rtt_ms: Option<u32>,
+    pub fec_enabled: bool,
+    pub storm_mode: bool,
+    pub fec_recovered_rx: u64,
+    pub fec_reordered_rx: u64,
+    pub fec_unrecovered_gaps: u64,
+    pub fec_dups_suppressed_rx: u64,
+    pub max_tx_pkt_bytes: u16,
+    pub max_rx_pkt_bytes: u16,
+    pub peak_tx_iat_ms: u32,
+    pub active_inner_mtu: u16,
+}
+
+/// Lock-free 16-slot atomic `/24` prefix timestamp tracker replacing `Mutex<HashMap<[u8; 3], u64>>`.
+/// Packs `((p0 as u64) << 56) | ((p1 as u64) << 48) | ((p2 as u64) << 40) | (now_ms & 0xFF_FFFF_FFFF)`.
+struct AtomicPrefixTracker {
+    slots: [AtomicU64; 16],
+    rr: AtomicU32,
+}
+
+impl AtomicPrefixTracker {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicU64::new(0)),
+            rr: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn record(&self, prefix: [u8; 3], now_ms: u64) {
+        let tag = ((prefix[0] as u64) << 56)
+            | ((prefix[1] as u64) << 48)
+            | ((prefix[2] as u64) << 40);
+        let packed = tag | ((now_ms.max(1)) & 0xFF_FFFF_FFFF);
+        for s in &self.slots {
+            let cur = s.load(Ordering::Relaxed);
+            if cur != 0 && (cur & 0xFFFF_FF00_0000_0000) == tag {
+                s.store(packed, Ordering::Relaxed);
+                return;
+            }
+        }
+        let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) & 15;
+        self.slots[idx].store(packed, Ordering::Relaxed);
+    }
+
+    fn lookup(&self, prefix: [u8; 3]) -> Option<u64> {
+        let tag = ((prefix[0] as u64) << 56)
+            | ((prefix[1] as u64) << 48)
+            | ((prefix[2] as u64) << 40);
+        for s in &self.slots {
+            let cur = s.load(Ordering::Relaxed);
+            if cur != 0 && (cur & 0xFFFF_FF00_0000_0000) == tag {
+                return Some(cur & 0xFF_FFFF_FFFF);
+            }
+        }
+        None
+    }
 }
 
 struct PeerSlot {
@@ -209,8 +271,10 @@ struct PeerSlot {
     ingress_rtt_ms: u32,
     tunn: Mutex<Tunn>,
     sock: Arc<UdpSocket>,
-    _qwave: Option<QwaveFlowGuard>,
     reserved: [u8; 3],
+    fec_enabled: bool,
+    fec_tx_seq: AtomicU32,
+    inner_mtu: u16,
     last_rx_ms: AtomicU64,
     last_tx_ms: AtomicU64,
     retired: AtomicBool,
@@ -763,10 +827,12 @@ pub struct TunnelDataPlane {
     active_slot: Arc<RwLock<Option<Arc<PeerSlot>>>>,
     standby_slot: Arc<RwLock<Option<Arc<PeerSlot>>>>,
     nat: Arc<Mutex<NatTable>>,
+    fast_nat: Arc<FastNatCache>,
     probe_tracker: Arc<ProbeTracker>,
     probe_seq: AtomicU16,
-    prefix_last_tx: Arc<Mutex<HashMap<[u8; 3], u64>>>,
+    prefix_last_tx: Arc<AtomicPrefixTracker>,
     burst_absorber: Arc<InboundBurstAbsorber>,
+    fec_pacer: Arc<FecStaggerPacer>,
     packets_accelerated: Arc<AtomicU64>,
     blocked_non_eu_packets: Arc<AtomicU64>,
     burst_absorbed_packets: Arc<AtomicU64>,
@@ -776,6 +842,8 @@ pub struct TunnelDataPlane {
     rx_game_bytes: Arc<AtomicU64>,
     last_tx_elapsed_ms: Arc<AtomicU64>,
     last_rx_elapsed_ms: Arc<AtomicU64>,
+    prev_tx_us: Arc<AtomicU64>,
+    peak_tx_iat_ms: Arc<AtomicU32>,
     prev_rx_us: Arc<AtomicU64>,
     prev_rx_iat_us: Arc<AtomicU64>,
     rx_jitter_us_x16: Arc<AtomicU64>,
@@ -783,7 +851,15 @@ pub struct TunnelDataPlane {
     peak_burst_queue_bytes: Arc<AtomicU64>,
     auto_failovers: Arc<AtomicU64>,
     tx_send_errors: Arc<AtomicU64>,
+    tx_send_last_os_err: Arc<AtomicI32>,
     wintun_send_drops: Arc<AtomicU64>,
+    fec_recovered_rx: Arc<AtomicU64>,
+    fec_reordered_rx: Arc<AtomicU64>,
+    fec_unrecovered_gaps: Arc<AtomicU64>,
+    fec_dups_suppressed_rx: Arc<AtomicU64>,
+    storm_mode: Arc<AtomicBool>,
+    max_tx_pkt_bytes: Arc<AtomicU16>,
+    max_rx_pkt_bytes: Arc<AtomicU16>,
     primary_server_ip: Arc<AtomicU32>,
     /// Sentinel `u64::MAX` means no handshake yet.
     wg_handshake_age_s: Arc<AtomicU64>,
@@ -816,8 +892,9 @@ impl TunnelDataPlane {
         let active_slot: Arc<RwLock<Option<Arc<PeerSlot>>>> = Arc::new(RwLock::new(None));
         let standby_slot: Arc<RwLock<Option<Arc<PeerSlot>>>> = Arc::new(RwLock::new(None));
         let nat = Arc::new(Mutex::new(NatTable::new()));
+        let fast_nat = Arc::new(FastNatCache::new());
         let probe_tracker = Arc::new(ProbeTracker::new());
-        let prefix_last_tx = Arc::new(Mutex::new(HashMap::new()));
+        let prefix_last_tx = Arc::new(AtomicPrefixTracker::new());
         let packets_accelerated = Arc::new(AtomicU64::new(0));
         let blocked_non_eu_packets = Arc::new(AtomicU64::new(0));
         let burst_absorbed_packets = Arc::new(AtomicU64::new(0));
@@ -827,6 +904,8 @@ impl TunnelDataPlane {
         let rx_game_bytes = Arc::new(AtomicU64::new(0));
         let last_tx_elapsed_ms = Arc::new(AtomicU64::new(0));
         let last_rx_elapsed_ms = Arc::new(AtomicU64::new(0));
+        let prev_tx_us = Arc::new(AtomicU64::new(0));
+        let peak_tx_iat_ms = Arc::new(AtomicU32::new(0));
         let prev_rx_us = Arc::new(AtomicU64::new(0));
         let prev_rx_iat_us = Arc::new(AtomicU64::new(0));
         let rx_jitter_us_x16 = Arc::new(AtomicU64::new(0));
@@ -834,7 +913,15 @@ impl TunnelDataPlane {
         let peak_burst_queue_bytes = Arc::new(AtomicU64::new(0));
         let auto_failovers = Arc::new(AtomicU64::new(0));
         let tx_send_errors = Arc::new(AtomicU64::new(0));
+        let tx_send_last_os_err = Arc::new(AtomicI32::new(0));
         let wintun_send_drops = Arc::new(AtomicU64::new(0));
+        let fec_recovered_rx = Arc::new(AtomicU64::new(0));
+        let fec_reordered_rx = Arc::new(AtomicU64::new(0));
+        let fec_unrecovered_gaps = Arc::new(AtomicU64::new(0));
+        let fec_dups_suppressed_rx = Arc::new(AtomicU64::new(0));
+        let storm_mode = Arc::new(AtomicBool::new(false));
+        let max_tx_pkt_bytes = Arc::new(AtomicU16::new(0));
+        let max_rx_pkt_bytes = Arc::new(AtomicU16::new(0));
         let primary_server_ip = Arc::new(AtomicU32::new(0));
         let wg_handshake_age_s = Arc::new(AtomicU64::new(u64::MAX));
         let wg_estimated_loss_pct_x100 = Arc::new(AtomicU32::new(0));
@@ -845,6 +932,7 @@ impl TunnelDataPlane {
             Arc::clone(&peak_burst_queue_bytes),
             Arc::clone(&wintun_send_drops),
         ));
+        let fec_pacer = FecStaggerPacer::start(Arc::clone(&stop_flag));
 
         // 1) High-priority micro-burst shock-absorber pacer thread
         let pacer_absorber = Arc::clone(&burst_absorber);
@@ -862,10 +950,11 @@ impl TunnelDataPlane {
                 format!("Pacer thread başlatılamadı: {e}")
             })?;
 
-        // 2) TX thread: Wintun -> Strict FIFO -> Sinkhole -> PMTU 1280 -> MSS -> SNAT -> WG
+        // 2) TX thread: Wintun -> Strict FIFO -> Sinkhole -> Dynamic PMTU -> MSS -> Lock-Free FastNAT -> WG + FEC
         let tx_wintun = Arc::clone(&wintun);
         let tx_active = Arc::clone(&active_slot);
         let tx_nat = Arc::clone(&nat);
+        let tx_fast_nat = Arc::clone(&fast_nat);
         let tx_sinkhole = Arc::clone(&sinkhole_prefixes);
         let tx_last_map = Arc::clone(&prefix_last_tx);
         let tx_stop = Arc::clone(&stop_flag);
@@ -874,8 +963,15 @@ impl TunnelDataPlane {
         let tx_gp = Arc::clone(&tx_game_packets);
         let tx_gb = Arc::clone(&tx_game_bytes);
         let tx_last_el = Arc::clone(&last_tx_elapsed_ms);
+        let tx_prev_us = Arc::clone(&prev_tx_us);
+        let tx_peak_iat = Arc::clone(&peak_tx_iat_ms);
+        let tx_primary_ip = Arc::clone(&primary_server_ip);
+        let tx_max_bytes = Arc::clone(&max_tx_pkt_bytes);
         let tx_send_errs = Arc::clone(&tx_send_errors);
+        let tx_send_os_err = Arc::clone(&tx_send_last_os_err);
         let tx_wintun_drops = Arc::clone(&wintun_send_drops);
+        let tx_fec_pacer = Arc::clone(&fec_pacer);
+        let tx_storm_mode = Arc::clone(&storm_mode);
         let tx_thread = match thread::Builder::new().name("smartlag-tx".into()).spawn(move || {
             let _mmcss = elevate_realtime_thread();
             let read_ev = tx_wintun.read_wait_event();
@@ -942,26 +1038,47 @@ impl TunnelDataPlane {
                         continue;
                     }
 
-                    // Record per-/24 last TX timestamp (for Flow Pinning)
+                    // Lock-free per-/24 last TX timestamp (for Flow Pinning, 0 mutex locks!)
                     if last_recorded_prefix.0 != dst_prefix
                         || now_ms.saturating_sub(last_recorded_prefix.1) >= 100
                     {
                         last_recorded_prefix = (dst_prefix, now_ms);
-                        if let Ok(mut map) = tx_last_map.lock() {
-                            map.insert(dst_prefix, now_ms);
-                        }
+                        tx_last_map.record(dst_prefix, now_ms);
                     }
 
                     let Some(ref slot) = active_guard else {
                         continue;
                     };
 
-                    // PMTU 1280 Guard
-                    if pkt.len() > INNER_MTU {
+                    // Record TX packet size & battle-filtered inter-arrival peak (Layer 10:
+                    // strictly filter to primary_server_ip so region_user never masks battle TX gaps!)
+                    tx_max_bytes.fetch_max(pkt.len().min(u16::MAX as usize) as u16, Ordering::Relaxed);
+                    let pkt_dst_u32 = u32::from_be_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+                    let filter_ip = tx_primary_ip.load(Ordering::Relaxed);
+                    if filter_ip == 0 || pkt_dst_u32 == filter_ip {
+                        let tx_now_us = started_at.elapsed().as_micros() as u64;
+                        let prev_u = tx_prev_us.swap(tx_now_us, Ordering::Relaxed);
+                        if prev_u > 0 && tx_now_us > prev_u {
+                            let iat_us = tx_now_us - prev_u;
+                            if iat_us < 5_000_000 {
+                                tx_peak_iat.fetch_max(
+                                    (iat_us / 1_000).min(u32::MAX as u64) as u32,
+                                    Ordering::Relaxed,
+                                );
+                            }
+                        }
+                    }
+
+                    let slot_mtu = (slot.inner_mtu as usize).clamp(INNER_MTU, 1420);
+                    let slot_mss = slot_mtu.saturating_sub(40) as u16;
+
+                    // Dynamic PMTU Guard (`1400B` on TR-VPS Özel -> zero ENet fragmentation;
+                    // `1280B` on Cloudflare WARP)
+                    if pkt.len() > slot_mtu {
                         let df = (pkt[6] & 0x40) != 0;
                         if df {
                             if let Some(icmp) =
-                                synthesize_icmp_frag_needed(pkt, router_ip, INNER_MTU as u16)
+                                synthesize_icmp_frag_needed(pkt, router_ip, slot_mtu as u16)
                             {
                                 if !tx_wintun.send_ip_packet(&icmp) {
                                     tx_wintun_drops.fetch_add(1, Ordering::Relaxed);
@@ -969,9 +1086,9 @@ impl TunnelDataPlane {
                             }
                             continue;
                         }
-                        let frags = fragment_ipv4_packet(pkt, INNER_MTU);
+                        let frags = fragment_ipv4_packet(pkt, slot_mtu);
                         for mut frag in frags {
-                            clamp_tcp_mss(&mut frag, TCP_MSS_CLAMP);
+                            clamp_tcp_mss(&mut frag, slot_mss);
                             {
                                 let mut nat_g = tx_nat.lock().unwrap_or_else(|e| e.into_inner());
                                 nat_g.rewrite_outbound(&mut frag, slot.tun_ip);
@@ -983,6 +1100,9 @@ impl TunnelDataPlane {
                                 now_ms,
                                 &tx_accel,
                                 &tx_send_errs,
+                                &tx_send_os_err,
+                                &tx_fec_pacer,
+                                tx_storm_mode.load(Ordering::Relaxed),
                             ) {
                                 tx_gp.fetch_add(1, Ordering::Relaxed);
                                 tx_gb.fetch_add(frag.len() as u64, Ordering::Relaxed);
@@ -992,10 +1112,18 @@ impl TunnelDataPlane {
                         continue;
                     }
 
-                    clamp_tcp_mss(pkt, TCP_MSS_CLAMP);
-                    {
-                        let mut nat_g = tx_nat.lock().unwrap_or_else(|e| e.into_inner());
-                        nat_g.rewrite_outbound(pkt, slot.tun_ip);
+                    clamp_tcp_mss(pkt, slot_mss);
+                    if !tx_fast_nat.try_rewrite_outbound(pkt, slot.tun_ip, now_ms) {
+                        let meta = FastNatCache::inspect_unfragmented_outbound(pkt);
+                        {
+                            let mut nat_g = tx_nat.lock().unwrap_or_else(|e| e.into_inner());
+                            nat_g.rewrite_outbound(pkt, slot.tun_ip);
+                        }
+                        if let Some((orig_src, dst, pr, port)) = meta {
+                            if orig_src != slot.tun_ip {
+                                tx_fast_nat.record_outbound_flow(orig_src, dst, pr, port, now_ms);
+                            }
+                        }
                     }
                     if send_encapsulated_slot(
                         slot,
@@ -1004,6 +1132,9 @@ impl TunnelDataPlane {
                         now_ms,
                         &tx_accel,
                         &tx_send_errs,
+                        &tx_send_os_err,
+                        &tx_fec_pacer,
+                        tx_storm_mode.load(Ordering::Relaxed),
                     ) {
                         tx_gp.fetch_add(1, Ordering::Relaxed);
                         tx_gb.fetch_add(pkt.len() as u64, Ordering::Relaxed);
@@ -1018,6 +1149,7 @@ impl TunnelDataPlane {
                 unsafe {
                     SetEvent(stop_event);
                 }
+                fec_pacer.wake_and_join();
                 burst_absorber.wake_all();
                 let _ = pacer_thread.join();
                 unsafe {
@@ -1038,12 +1170,14 @@ impl TunnelDataPlane {
         let timer_wg_loss = Arc::clone(&wg_estimated_loss_pct_x100);
         let timer_wg_rtt = Arc::clone(&wg_estimated_rtt_ms);
         let timer_send_errs = Arc::clone(&tx_send_errors);
+        let timer_send_os_err = Arc::clone(&tx_send_last_os_err);
+        let timer_fec_pacer = Arc::clone(&fec_pacer);
+        let timer_storm_mode = Arc::clone(&storm_mode);
         let timer_thread = match thread::Builder::new()
             .name("smartlag-timer".into())
             .spawn(move || {
-                unsafe {
-                    SetThreadPriority(GetCurrentThread(), 2); // THREAD_PRIORITY_HIGHEST
-                }
+                // Layer 3: MMCSS Critical (KernelPrio 26) prevents priority inversion on slot.tunn.lock()!
+                let _mmcss = elevate_realtime_thread();
                 let mut timer_buf = vec![0u8; 2048];
                 let mut timer_ticks: u64 = 0;
                 let mut last_standby_keepalive_ms: u64 = 0;
@@ -1083,9 +1217,15 @@ impl TunnelDataPlane {
                             range
                         };
                         if let Some((start, end)) = send_range {
-                            if slot.sock.send_to(&timer_buf[start..end], slot.endpoint).is_err() {
-                                timer_send_errs.fetch_add(1, Ordering::Relaxed);
-                            }
+                            let _ = send_wg_to_slot(
+                                &slot,
+                                &timer_buf[start..end],
+                                true,
+                                timer_storm_mode.load(Ordering::Relaxed),
+                                &timer_fec_pacer,
+                                Some(&timer_send_errs),
+                                Some(&timer_send_os_err),
+                            );
                         }
                     }
 
@@ -1096,7 +1236,15 @@ impl TunnelDataPlane {
                                 handle_tunn_timer_step(&mut tg, &mut timer_buf, slot.reserved)
                             };
                             if let Some((start, end)) = send_range {
-                                let _ = slot.sock.send_to(&timer_buf[start..end], slot.endpoint);
+                                let _ = send_wg_to_slot(
+                                    &slot,
+                                    &timer_buf[start..end],
+                                    false,
+                                    false,
+                                    &timer_fec_pacer,
+                                    None,
+                                    None,
+                                );
                             }
 
                             // Send a 1-packet in-tunnel ICMP keepalive every ~90s on warm standby
@@ -1139,8 +1287,15 @@ impl TunnelDataPlane {
                                     }
                                 };
                                 if let Some((start, end)) = ka_range {
-                                    let _ =
-                                        slot.sock.send_to(&timer_buf[start..end], slot.endpoint);
+                                    let _ = send_wg_to_slot(
+                                        &slot,
+                                        &timer_buf[start..end],
+                                        false,
+                                        false,
+                                        &timer_fec_pacer,
+                                        None,
+                                        None,
+                                    );
                                 }
                             }
                         }
@@ -1153,6 +1308,7 @@ impl TunnelDataPlane {
                 unsafe {
                     SetEvent(stop_event);
                 }
+                fec_pacer.wake_and_join();
                 burst_absorber.wake_all();
                 let _ = tx_thread.join();
                 let _ = pacer_thread.join();
@@ -1172,10 +1328,12 @@ impl TunnelDataPlane {
             active_slot,
             standby_slot,
             nat,
+            fast_nat,
             probe_tracker,
             probe_seq: AtomicU16::new(100),
             prefix_last_tx,
             burst_absorber,
+            fec_pacer,
             packets_accelerated,
             blocked_non_eu_packets,
             burst_absorbed_packets,
@@ -1185,6 +1343,8 @@ impl TunnelDataPlane {
             rx_game_bytes,
             last_tx_elapsed_ms,
             last_rx_elapsed_ms,
+            prev_tx_us,
+            peak_tx_iat_ms,
             prev_rx_us,
             prev_rx_iat_us,
             rx_jitter_us_x16,
@@ -1192,7 +1352,15 @@ impl TunnelDataPlane {
             peak_burst_queue_bytes,
             auto_failovers,
             tx_send_errors,
+            tx_send_last_os_err,
             wintun_send_drops,
+            fec_recovered_rx,
+            fec_reordered_rx,
+            fec_unrecovered_gaps,
+            fec_dups_suppressed_rx,
+            storm_mode,
+            max_tx_pkt_bytes,
+            max_rx_pkt_bytes,
             primary_server_ip,
             wg_handshake_age_s,
             wg_estimated_loss_pct_x100,
@@ -1227,8 +1395,8 @@ impl TunnelDataPlane {
 
     fn spawn_peer_slot(&self, seed: SelectedPopSlot) -> Arc<PeerSlot> {
         let _ = seed.sock.set_read_timeout(Some(Duration::from_millis(25)));
-        let qwave = attach_qwave_realtime_flow(&seed.sock, seed.endpoint);
         let now_ms = self.elapsed_ms();
+        let mut fec_reseq = FecResequencer::from_dedup(seed.fec_dedup);
         let slot = Arc::new(PeerSlot {
             endpoint: seed.endpoint,
             tun_ip: seed.tun_ip,
@@ -1236,8 +1404,10 @@ impl TunnelDataPlane {
             ingress_rtt_ms: seed.ingress_rtt_ms,
             tunn: Mutex::new(seed.tunn),
             sock: Arc::new(seed.sock),
-            _qwave: qwave,
             reserved: seed.reserved,
+            fec_enabled: seed.fec_enabled,
+            fec_tx_seq: AtomicU32::new(seed.fec_initial_tx_seq.max(1)),
+            inner_mtu: seed.inner_mtu.clamp(WARP_INNER_MTU, 1420),
             last_rx_ms: AtomicU64::new(now_ms),
             last_tx_ms: AtomicU64::new(0),
             retired: AtomicBool::new(false),
@@ -1247,8 +1417,10 @@ impl TunnelDataPlane {
         let rx_slot = Arc::clone(&slot);
         let rx_stop = Arc::clone(&self.stop_flag);
         let rx_nat = Arc::clone(&self.nat);
+        let rx_fast_nat = Arc::clone(&self.fast_nat);
         let rx_probe = Arc::clone(&self.probe_tracker);
         let rx_absorber = Arc::clone(&self.burst_absorber);
+        let rx_fec_pacer = Arc::clone(&self.fec_pacer);
         let rx_accel = Arc::clone(&self.packets_accelerated);
         let rx_gp = Arc::clone(&self.rx_game_packets);
         let rx_gb = Arc::clone(&self.rx_game_bytes);
@@ -1257,8 +1429,15 @@ impl TunnelDataPlane {
         let rx_prev_iat = Arc::clone(&self.prev_rx_iat_us);
         let rx_jit16 = Arc::clone(&self.rx_jitter_us_x16);
         let rx_peak_iat = Arc::clone(&self.peak_rx_iat_ms);
+        let rx_max_bytes = Arc::clone(&self.max_rx_pkt_bytes);
+        let rx_fec_recov = Arc::clone(&self.fec_recovered_rx);
+        let rx_fec_reord = Arc::clone(&self.fec_reordered_rx);
+        let rx_fec_unrec = Arc::clone(&self.fec_unrecovered_gaps);
+        let rx_fec_dups = Arc::clone(&self.fec_dups_suppressed_rx);
         let rx_primary_ip = Arc::clone(&self.primary_server_ip);
         let rx_send_errs = Arc::clone(&self.tx_send_errors);
+        let rx_send_os_err = Arc::clone(&self.tx_send_last_os_err);
+        let rx_storm_mode = Arc::clone(&self.storm_mode);
         let started_at = self.started_at;
 
         if let Ok(jh) = thread::Builder::new()
@@ -1268,6 +1447,119 @@ impl TunnelDataPlane {
                 let mut net_buf = vec![0u8; 4096];
                 let mut dec_buf = vec![0u8; 4096];
                 let mut rx_pkt = Vec::with_capacity(2048);
+                let mut short_timeout_armed = false;
+                let mut prev_unrec_local: u64 = 0;
+                let rx_slot_mss = rx_slot.inner_mtu.saturating_sub(40);
+
+                // Inline helper processing a single in-order WireGuard payload through boringtun + FastNAT
+                #[allow(clippy::too_many_arguments)]
+                let process_wg_datagram = |wg_bytes: &mut [u8],
+                                           dec_buf: &mut [u8],
+                                           rx_pkt: &mut Vec<u8>,
+                                           rx_now_ms: u64| {
+                    if wg_bytes.len() < 4 {
+                        return;
+                    }
+                    clear_wg_reserved(wg_bytes);
+                    let mut first_input: Option<&[u8]> = Some(wg_bytes);
+
+                    loop {
+                        let is_first = first_input.is_some();
+                        let mut delivered_v4 = false;
+                        let mut continue_drain = false;
+                        let mut reply_range: Option<(usize, usize)> = None;
+                        {
+                            let base = dec_buf.as_ptr() as usize;
+                            let cap = dec_buf.len();
+                            let mut tg = rx_slot.tunn.lock().unwrap_or_else(|e| e.into_inner());
+                            let inp_slice = first_input.take().unwrap_or(&[]);
+                            match tg.decapsulate(None, inp_slice, dec_buf) {
+                                TunnResult::WriteToNetwork(b) => {
+                                    if !rx_slot.retired.load(Ordering::Acquire) {
+                                        patch_wg_reserved(b, rx_slot.reserved);
+                                        reply_range = Some(slice_range_from_base(base, cap, b));
+                                    }
+                                    rx_slot.last_rx_ms.store(rx_now_ms, Ordering::Relaxed);
+                                    continue_drain = true;
+                                }
+                                TunnResult::WriteToTunnelV4(ip_pkt, _) => {
+                                    rx_pkt.clear();
+                                    rx_pkt.extend_from_slice(ip_pkt);
+                                    rx_slot.last_rx_ms.store(rx_now_ms, Ordering::Relaxed);
+                                    delivered_v4 = true;
+                                }
+                                TunnResult::Done => {
+                                    if is_first {
+                                        rx_slot.last_rx_ms.store(rx_now_ms, Ordering::Relaxed);
+                                    }
+                                }
+                                TunnResult::WriteToTunnelV6(_, _) | TunnResult::Err(_) => {}
+                            }
+                        }
+
+                        if let Some((start, end)) = reply_range {
+                            let _ = send_wg_to_slot(
+                                &rx_slot,
+                                &dec_buf[start..end],
+                                true,
+                                rx_storm_mode.load(Ordering::Relaxed),
+                                &rx_fec_pacer,
+                                Some(&rx_send_errs),
+                                Some(&rx_send_os_err),
+                            );
+                        }
+
+                        if continue_drain {
+                            continue;
+                        }
+
+                        if delivered_v4 && !rx_probe.try_consume_inbound_icmp(rx_pkt) {
+                            let pkt_src_u32 = if rx_pkt.len() >= 20 {
+                                u32::from_be_bytes([rx_pkt[12], rx_pkt[13], rx_pkt[14], rx_pkt[15]])
+                            } else {
+                                0
+                            };
+                            if !rx_fast_nat.try_rewrite_inbound(rx_pkt) {
+                                let mut nat_g = rx_nat.lock().unwrap_or_else(|e| e.into_inner());
+                                nat_g.rewrite_inbound(rx_pkt);
+                            }
+                            clamp_tcp_mss(rx_pkt, rx_slot_mss);
+                            rx_max_bytes.fetch_max(
+                                rx_pkt.len().min(u16::MAX as usize) as u16,
+                                Ordering::Relaxed,
+                            );
+                            rx_accel.fetch_add(1, Ordering::Relaxed);
+                            rx_gp.fetch_add(1, Ordering::Relaxed);
+                            rx_gb.fetch_add(rx_pkt.len() as u64, Ordering::Relaxed);
+                            rx_last_el.store(rx_now_ms, Ordering::Relaxed);
+
+                            let filter_ip = rx_primary_ip.load(Ordering::Relaxed);
+                            if filter_ip == 0 || pkt_src_u32 == filter_ip {
+                                let rx_now_us = started_at.elapsed().as_micros() as u64;
+                                let prev_u = rx_prev_us.swap(rx_now_us, Ordering::Relaxed);
+                                if prev_u > 0 && rx_now_us > prev_u {
+                                    let iat_us = rx_now_us - prev_u;
+                                    if iat_us < 5_000_000 {
+                                        let iat_ms = (iat_us / 1_000).min(u32::MAX as u64) as u32;
+                                        rx_peak_iat.fetch_max(iat_ms, Ordering::Relaxed);
+                                        let pi = rx_prev_iat.swap(iat_us, Ordering::Relaxed);
+                                        if pi > 0 {
+                                            let diff = iat_us.abs_diff(pi);
+                                            let cur = rx_jit16.load(Ordering::Relaxed);
+                                            let next =
+                                                cur.saturating_sub(cur / 16).saturating_add(diff);
+                                            rx_jit16.store(next, Ordering::Relaxed);
+                                        }
+                                    } else {
+                                        rx_prev_iat.store(0, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            rx_absorber.deliver_or_absorb(rx_pkt);
+                        }
+                        break;
+                    }
+                };
 
                 while !rx_stop.load(Ordering::Acquire) {
                     let now_ms = started_at.elapsed().as_millis() as u64;
@@ -1283,118 +1575,109 @@ impl TunnelDataPlane {
                             if n < 4 {
                                 continue;
                             }
+                            let rx_now = Instant::now();
                             let rx_now_ms = started_at.elapsed().as_millis() as u64;
-                            clear_wg_reserved(&mut net_buf[..n]);
-                            let mut first_input: Option<&[u8]> = Some(&net_buf[..n]);
 
-                            loop {
-                                let is_first = first_input.is_some();
-                                let mut delivered_v4 = false;
-                                let mut continue_drain = false;
-                                let mut reply_range: Option<(usize, usize)> = None;
-                                {
-                                    let base = dec_buf.as_ptr() as usize;
-                                    let cap = dec_buf.len();
-                                    let mut tg =
-                                        rx_slot.tunn.lock().unwrap_or_else(|e| e.into_inner());
-                                    let inp_slice = first_input.take().unwrap_or(&[]);
-                                    match tg.decapsulate(None, inp_slice, &mut dec_buf) {
-                                        TunnResult::WriteToNetwork(b) => {
-                                            // Retired slots only drain in-flight game RX packets;
-                                            // never emit WG control/rekey frames that could stomp a
-                                            // newer slot reusing the same Cloudflare WARP identity.
-                                            if !rx_slot.retired.load(Ordering::Acquire) {
-                                                patch_wg_reserved(b, rx_slot.reserved);
-                                                reply_range =
-                                                    Some(slice_range_from_base(base, cap, b));
-                                            }
-                                            rx_slot.last_rx_ms.store(rx_now_ms, Ordering::Relaxed);
-                                            continue_drain = true;
-                                        }
-                                        TunnResult::WriteToTunnelV4(ip_pkt, _) => {
-                                            rx_pkt.clear();
-                                            rx_pkt.extend_from_slice(ip_pkt);
-                                            rx_slot.last_rx_ms.store(rx_now_ms, Ordering::Relaxed);
-                                            delivered_v4 = true;
-                                        }
-                                        TunnResult::Done => {
-                                            if is_first {
-                                                rx_slot
-                                                    .last_rx_ms
-                                                    .store(rx_now_ms, Ordering::Relaxed);
-                                            }
-                                        }
-                                        TunnResult::WriteToTunnelV6(_, _) | TunnResult::Err(_) => {}
-                                    }
-                                }
-
-                                // Send WG control/handshake response strictly AFTER dropping `slot.tunn.lock()`
-                                if let Some((start, end)) = reply_range {
-                                    if rx_slot
-                                        .sock
-                                        .send_to(&dec_buf[start..end], rx_slot.endpoint)
-                                        .is_err()
-                                    {
-                                        rx_send_errs.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-
-                                if continue_drain {
+                            if rx_slot.fec_enabled {
+                                let Some((fseq, is_dup, wg_payload)) =
+                                    unwrap_fec_frame(&net_buf[..n])
+                                else {
                                     continue;
-                                }
-
-                                if delivered_v4 && !rx_probe.try_consume_inbound_icmp(&rx_pkt) {
-                                    let pkt_src_u32 = if rx_pkt.len() >= 20 {
-                                        u32::from_be_bytes([
-                                            rx_pkt[12], rx_pkt[13], rx_pkt[14], rx_pkt[15],
-                                        ])
-                                    } else {
-                                        0
-                                    };
-                                    {
-                                        let mut nat_g =
-                                            rx_nat.lock().unwrap_or_else(|e| e.into_inner());
-                                        nat_g.rewrite_inbound(&mut rx_pkt);
+                                };
+                                match fec_reseq.feed(fseq, is_dup, wg_payload, rx_now) {
+                                    FecFastAction::DropDuplicate => {
+                                        rx_fec_dups.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    clamp_tcp_mss(&mut rx_pkt, TCP_MSS_CLAMP);
-                                    rx_accel.fetch_add(1, Ordering::Relaxed);
-                                    rx_gp.fetch_add(1, Ordering::Relaxed);
-                                    rx_gb.fetch_add(rx_pkt.len() as u64, Ordering::Relaxed);
-                                    rx_last_el.store(rx_now_ms, Ordering::Relaxed);
-
-                                    // Filter IAT & jitter strictly to primary game server IP when known
-                                    // so control/meta/region_user sockets never pollute battle jitter.
-                                    let filter_ip = rx_primary_ip.load(Ordering::Relaxed);
-                                    if filter_ip == 0 || pkt_src_u32 == filter_ip {
-                                        let rx_now_us = started_at.elapsed().as_micros() as u64;
-                                        let prev_u = rx_prev_us.swap(rx_now_us, Ordering::Relaxed);
-                                        if prev_u > 0 && rx_now_us > prev_u {
-                                            let iat_us = rx_now_us - prev_u;
-                                            if iat_us < 5_000_000 {
-                                                let iat_ms =
-                                                    (iat_us / 1_000).min(u32::MAX as u64) as u32;
-                                                rx_peak_iat.fetch_max(iat_ms, Ordering::Relaxed);
-                                                let pi = rx_prev_iat.swap(iat_us, Ordering::Relaxed);
-                                                if pi > 0 {
-                                                    let diff = iat_us.abs_diff(pi);
-                                                    let cur = rx_jit16.load(Ordering::Relaxed);
-                                                    let next = cur
-                                                        .saturating_sub(cur / 16)
-                                                        .saturating_add(diff);
-                                                    rx_jit16.store(next, Ordering::Relaxed);
-                                                }
-                                            } else {
-                                                rx_prev_iat.store(0, Ordering::Relaxed);
+                                    FecFastAction::DeliverImmediate { recovered } => {
+                                        if recovered {
+                                            rx_fec_recov.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        process_wg_datagram(
+                                            &mut net_buf[FEC_HDR_LEN..n],
+                                            &mut dec_buf,
+                                            &mut rx_pkt,
+                                            rx_now_ms,
+                                        );
+                                    }
+                                    FecFastAction::CheckReadyQueue => {
+                                        while let Some(mut ready_frame) = fec_reseq.pop_ready() {
+                                            if ready_frame.recovered {
+                                                rx_fec_recov.fetch_add(1, Ordering::Relaxed);
                                             }
+                                            if ready_frame.reordered {
+                                                rx_fec_reord.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            process_wg_datagram(
+                                                &mut ready_frame.data,
+                                                &mut dec_buf,
+                                                &mut rx_pkt,
+                                                rx_now_ms,
+                                            );
                                         }
                                     }
-                                    rx_absorber.deliver_or_absorb(&rx_pkt);
                                 }
-                                break;
+
+                                let cur_unrec = fec_reseq.unrecovered_gaps();
+                                if cur_unrec > prev_unrec_local {
+                                    rx_fec_unrec.fetch_add(
+                                        cur_unrec - prev_unrec_local,
+                                        Ordering::Relaxed,
+                                    );
+                                    prev_unrec_local = cur_unrec;
+                                }
+
+                                let has_pend = fec_reseq.has_pending();
+                                if has_pend != short_timeout_armed {
+                                    short_timeout_armed = has_pend;
+                                    let to_ms = if has_pend { 2 } else { 25 };
+                                    let _ = rx_slot
+                                        .sock
+                                        .set_read_timeout(Some(Duration::from_millis(to_ms)));
+                                }
+                            } else {
+                                process_wg_datagram(
+                                    &mut net_buf[..n],
+                                    &mut dec_buf,
+                                    &mut rx_pkt,
+                                    rx_now_ms,
+                                );
                             }
                         }
                         Err(_) => {
-                            // Never exit on transient WouldBlock / TimedOut / ConnectionReset
+                            // Flush any 4.2ms expired resequencer hold even during brief silence
+                            if rx_slot.fec_enabled && fec_reseq.has_pending() {
+                                if fec_reseq.flush_expired(Instant::now()) {
+                                    let rx_now_ms = started_at.elapsed().as_millis() as u64;
+                                    while let Some(mut ready_frame) = fec_reseq.pop_ready() {
+                                        if ready_frame.recovered {
+                                            rx_fec_recov.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        if ready_frame.reordered {
+                                            rx_fec_reord.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        process_wg_datagram(
+                                            &mut ready_frame.data,
+                                            &mut dec_buf,
+                                            &mut rx_pkt,
+                                            rx_now_ms,
+                                        );
+                                    }
+                                }
+                                let cur_unrec = fec_reseq.unrecovered_gaps();
+                                if cur_unrec > prev_unrec_local {
+                                    rx_fec_unrec.fetch_add(
+                                        cur_unrec - prev_unrec_local,
+                                        Ordering::Relaxed,
+                                    );
+                                    prev_unrec_local = cur_unrec;
+                                }
+                                if !fec_reseq.has_pending() && short_timeout_armed {
+                                    short_timeout_armed = false;
+                                    let _ = rx_slot
+                                        .sock
+                                        .set_read_timeout(Some(Duration::from_millis(25)));
+                                }
+                            }
                         }
                     }
                 }
@@ -1419,8 +1702,10 @@ impl TunnelDataPlane {
     /// previous standby) when `swap_immediately == true`, or installs it as warm `standby` when
     /// `swap_immediately == false`. Zero Wintun teardown!
     pub fn swap_or_set_standby(&self, new_seed: SelectedPopSlot, swap_immediately: bool) {
+        let new_mtu = new_seed.inner_mtu;
         let new_slot = self.spawn_peer_slot(new_seed);
         if swap_immediately {
+            self._wintun.set_mtu(new_mtu);
             let old_active = self
                 .active_slot
                 .write()
@@ -1453,8 +1738,10 @@ impl TunnelDataPlane {
     pub fn promote_standby_if_available(&self) -> Option<SocketAddr> {
         let sb = self.standby_slot.write().ok()?.take()?;
         let ep = sb.endpoint;
+        let sb_mtu = sb.inner_mtu;
         // Refresh RX grace timestamp so failover check doesn't immediately re-trigger
         sb.last_rx_ms.store(self.elapsed_ms(), Ordering::Release);
+        self._wintun.set_mtu(sb_mtu);
         let old_active = self
             .active_slot
             .write()
@@ -1527,13 +1814,54 @@ impl TunnelDataPlane {
             let sent_at = Instant::now();
             self.probe_tracker.register(seq, dst, total_ip_len, sent_at);
 
-            if icmp.len() > INNER_MTU {
-                for frag in fragment_ipv4_packet(&icmp, INNER_MTU) {
+            let slot_mtu = (slot.inner_mtu as usize).clamp(INNER_MTU, 1420);
+            if icmp.len() > slot_mtu {
+                for frag in fragment_ipv4_packet(&icmp, slot_mtu) {
                     let send_range = {
+                        // Layer 3: elevate calling thread to TIME_CRITICAL across slot.tunn.lock()
+                        // so a Normal-priority prober can NEVER priority-invert smartlag-tx!
+                        unsafe {
+                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                        }
                         let base = enc_buf.as_ptr() as usize;
                         let cap = enc_buf.len();
+                        let res = {
+                            let mut tg = slot.tunn.lock().unwrap_or_else(|e| e.into_inner());
+                            match tg.encapsulate(&frag, &mut enc_buf) {
+                                TunnResult::WriteToNetwork(b) => {
+                                    patch_wg_reserved(b, slot.reserved);
+                                    Some(slice_range_from_base(base, cap, b))
+                                }
+                                _ => None,
+                            }
+                        };
+                        unsafe {
+                            SetThreadPriority(GetCurrentThread(), 0);
+                        }
+                        res
+                    };
+                    if let Some((start, end)) = send_range {
+                        let _ = send_wg_to_slot(
+                            &slot,
+                            &enc_buf[start..end],
+                            false,
+                            false,
+                            &self.fec_pacer,
+                            Some(&self.tx_send_errors),
+                            Some(&self.tx_send_last_os_err),
+                        );
+                    }
+                }
+            } else {
+                let send_range = {
+                    unsafe {
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                    }
+                    let base = enc_buf.as_ptr() as usize;
+                    let cap = enc_buf.len();
+                    let res = {
                         let mut tg = slot.tunn.lock().unwrap_or_else(|e| e.into_inner());
-                        match tg.encapsulate(&frag, &mut enc_buf) {
+                        match tg.encapsulate(&icmp, &mut enc_buf) {
                             TunnResult::WriteToNetwork(b) => {
                                 patch_wg_reserved(b, slot.reserved);
                                 Some(slice_range_from_base(base, cap, b))
@@ -1541,29 +1869,21 @@ impl TunnelDataPlane {
                             _ => None,
                         }
                     };
-                    if let Some((start, end)) = send_range {
-                        if slot.sock.send_to(&enc_buf[start..end], slot.endpoint).is_err() {
-                            self.tx_send_errors.fetch_add(1, Ordering::Relaxed);
-                        }
+                    unsafe {
+                        SetThreadPriority(GetCurrentThread(), 0);
                     }
-                }
-            } else {
-                let send_range = {
-                    let base = enc_buf.as_ptr() as usize;
-                    let cap = enc_buf.len();
-                    let mut tg = slot.tunn.lock().unwrap_or_else(|e| e.into_inner());
-                    match tg.encapsulate(&icmp, &mut enc_buf) {
-                        TunnResult::WriteToNetwork(b) => {
-                            patch_wg_reserved(b, slot.reserved);
-                            Some(slice_range_from_base(base, cap, b))
-                        }
-                        _ => None,
-                    }
+                    res
                 };
                 if let Some((start, end)) = send_range {
-                    if slot.sock.send_to(&enc_buf[start..end], slot.endpoint).is_err() {
-                        self.tx_send_errors.fetch_add(1, Ordering::Relaxed);
-                    }
+                    let _ = send_wg_to_slot(
+                        &slot,
+                        &enc_buf[start..end],
+                        false,
+                        false,
+                        &self.fec_pacer,
+                        Some(&self.tx_send_errors),
+                        Some(&self.tx_send_last_os_err),
+                    );
                 }
             }
 
@@ -1579,11 +1899,23 @@ impl TunnelDataPlane {
     }
 
     /// Returns milliseconds elapsed since the last TX packet was sent to `prefix24` (used for
-    /// 30-second Flow Pinning).
+    /// 30-second Flow Pinning, lock-free).
     pub fn last_tx_age_ms(&self, prefix24: [u8; 3]) -> Option<u64> {
         let now = self.elapsed_ms();
-        let last = self.prefix_last_tx.lock().ok()?.get(&prefix24).copied()?;
+        let last = self.prefix_last_tx.lookup(prefix24)?;
         Some(now.saturating_sub(last))
+    }
+
+    /// Returns `true` when active bidirectional tunnel traffic occurred within `window_ms`,
+    /// allowing Blackbox to skip active `probe_in_tunnel` lock acquisitions during live combat!
+    pub fn has_recent_bidirectional_flow(&self, window_ms: u64) -> bool {
+        let now = self.elapsed_ms();
+        let ltx = self.last_tx_elapsed_ms.load(Ordering::Relaxed);
+        let lrx = self.last_rx_elapsed_ms.load(Ordering::Relaxed);
+        ltx > 0
+            && lrx > 0
+            && now.saturating_sub(ltx) <= window_ms
+            && now.saturating_sub(lrx) <= window_ms
     }
 
     pub fn active_endpoint(&self) -> Option<SocketAddr> {
@@ -1607,6 +1939,47 @@ impl TunnelDataPlane {
             .and_then(|g| g.as_ref().map(|s| s.provider))
     }
 
+    pub fn active_fec_enabled(&self) -> bool {
+        self.active_slot
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.fec_enabled))
+            .unwrap_or(false)
+    }
+
+    pub fn active_inner_mtu(&self) -> u16 {
+        self.active_slot
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.inner_mtu))
+            .unwrap_or(WARP_INNER_MTU)
+    }
+
+    pub fn fec_recovered_rx(&self) -> u64 {
+        self.fec_recovered_rx.load(Ordering::Relaxed)
+    }
+
+    pub fn set_storm_mode(&self, active: bool) {
+        self.storm_mode.store(active, Ordering::Relaxed);
+    }
+
+    pub fn is_storm_mode(&self) -> bool {
+        self.storm_mode.load(Ordering::Relaxed)
+    }
+
+    /// Non-destructive read-only snapshot for `AutoHealer` v2 — NEVER resets per-100ms peaks
+    /// consumed by `BlackboxRecorder::take_micro_telemetry()`.
+    /// Returns `(fec_enabled, fec_recovered_rx, fec_unrecovered_gaps, rx_game_packets, tx_send_errors)`.
+    pub fn peek_auto_heal_telemetry(&self) -> (bool, u64, u64, u64, u64) {
+        (
+            self.active_fec_enabled(),
+            self.fec_recovered_rx.load(Ordering::Relaxed),
+            self.fec_unrecovered_gaps.load(Ordering::Relaxed),
+            self.rx_game_packets.load(Ordering::Relaxed),
+            self.tx_send_errors.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn standby_provider_and_endpoint(&self) -> Option<(&'static str, SocketAddr)> {
         self.standby_slot
             .read()
@@ -1614,12 +1987,13 @@ impl TunnelDataPlane {
             .and_then(|g| g.as_ref().map(|s| (s.provider, s.endpoint)))
     }
 
-    /// Updates the primary game server IP used to filter RX IAT/jitter telemetry so control
-    /// or voice flows never mix into primary battle-server jitter measurements.
+    /// Updates the primary game server IP used to filter TX/RX IAT & jitter telemetry so control,
+    /// voice, or `region_user` flows never mask or pollute primary battle-server input/snapshot timing.
     pub fn set_primary_server_ip(&self, ip: Ipv4Addr) {
         let raw = u32::from(ip);
         let prev = self.primary_server_ip.swap(raw, Ordering::Relaxed);
         if prev != raw {
+            self.prev_tx_us.store(0, Ordering::Relaxed);
             self.prev_rx_us.store(0, Ordering::Relaxed);
             self.prev_rx_iat_us.store(0, Ordering::Relaxed);
             self.rx_jitter_us_x16.store(0, Ordering::Relaxed);
@@ -1646,11 +2020,22 @@ impl TunnelDataPlane {
             rx_jitter_ms: jit_ms,
             auto_failovers: self.auto_failovers.load(Ordering::Relaxed),
             tx_send_errors: self.tx_send_errors.load(Ordering::Relaxed),
+            tx_send_last_os_err: self.tx_send_last_os_err.load(Ordering::Relaxed),
             wintun_send_drops: self.wintun_send_drops.load(Ordering::Relaxed),
             wg_handshake_age_s: (raw_hs_age != u64::MAX).then_some(raw_hs_age),
             wg_estimated_loss_pct: (self.wg_estimated_loss_pct_x100.load(Ordering::Relaxed) as f32)
                 / 100.0,
             wg_estimated_rtt_ms: (raw_rtt != u32::MAX).then_some(raw_rtt),
+            fec_enabled: self.active_fec_enabled(),
+            storm_mode: self.storm_mode.load(Ordering::Relaxed),
+            fec_recovered_rx: self.fec_recovered_rx.load(Ordering::Relaxed),
+            fec_reordered_rx: self.fec_reordered_rx.load(Ordering::Relaxed),
+            fec_unrecovered_gaps: self.fec_unrecovered_gaps.load(Ordering::Relaxed),
+            fec_dups_suppressed_rx: self.fec_dups_suppressed_rx.load(Ordering::Relaxed),
+            max_tx_pkt_bytes: self.max_tx_pkt_bytes.load(Ordering::Relaxed),
+            max_rx_pkt_bytes: self.max_rx_pkt_bytes.load(Ordering::Relaxed),
+            peak_tx_iat_ms: self.peak_tx_iat_ms.swap(0, Ordering::Relaxed),
+            active_inner_mtu: self.active_inner_mtu(),
         }
     }
 
@@ -1701,6 +2086,7 @@ impl TunnelDataPlane {
         }
         self.burst_absorber.wake_all();
         self.probe_tracker.cv.notify_all();
+        self.fec_pacer.wake_and_join();
 
         let mut all_event_waiters_joined = true;
         if let Some(jh) = self.tx_thread.take() {
@@ -1800,7 +2186,96 @@ fn handle_tunn_timer_step(
     resolve_tunn_tx_range(tunn, outcome, buf, reserved)
 }
 
+/// Sends an encapsulated WireGuard datagram to `slot.endpoint`:
+/// - When `slot.fec_enabled` is true (TR-VPS UDP `27090`), wraps with the 8-byte Slipstream FEC
+///   header, transmits Copy #1 immediately (`0.000 ms` delay), and schedules staggered Copy #2
+///   (`+4 ms`) — plus Copy #3 (`+12 ms` for `<= 800B` frames) when `storm_mode` is active.
+///   Setting `FEC_FLAG_STORM` on Copy #1 also instructs TR-VPS `slipstream-fec-relay` v2 to
+///   engage 3x downstream protection automatically.
+/// - Retries up to 3 times on transient `ErrorKind::WouldBlock` (`10035`) AND Win32 `WSAENOBUFS`
+///   (`10055`) with micro-backoff (`yield -> 250us -> 500us`) before recording a real send error.
 #[inline]
+#[allow(clippy::too_many_arguments)]
+fn send_wg_to_slot(
+    slot: &PeerSlot,
+    wg_pkt: &[u8],
+    stagger_dup: bool,
+    storm_mode: bool,
+    fec_pacer: &FecStaggerPacer,
+    tx_send_errors: Option<&AtomicU64>,
+    tx_send_last_os_err: Option<&AtomicI32>,
+) -> bool {
+    const WSAENOBUFS: i32 = 10055;
+    let send_with_retry = |payload: &[u8]| -> Result<usize, std::io::Error> {
+        // Layer 3: ZERO thread::sleep() on realtime smartlag-tx! Use non-sleeping spin -> yield.
+        let mut last_err = None;
+        for attempt in 0..3u8 {
+            match slot.sock.send_to(payload, slot.endpoint) {
+                Ok(n) => return Ok(n),
+                Err(e)
+                    if attempt < 2
+                        && (e.kind() == ErrorKind::WouldBlock
+                            || e.raw_os_error() == Some(WSAENOBUFS)) =>
+                {
+                    if attempt == 0 {
+                        std::hint::spin_loop();
+                    } else {
+                        thread::yield_now();
+                    }
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::from(ErrorKind::WouldBlock)))
+    };
+
+    if slot.fec_enabled {
+        let seq = slot.fec_tx_seq.fetch_add(1, Ordering::Relaxed);
+        let primary_flags = if storm_mode { FEC_FLAG_STORM } else { 0 };
+        let mut frame = fec_pacer.alloc_frame();
+        wrap_fec_frame_with_flags(seq, primary_flags, wg_pkt, &mut frame);
+        let ok = match send_with_retry(&frame) {
+            Ok(_) => true,
+            Err(e) => {
+                if let Some(errs) = tx_send_errors {
+                    errs.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(os_err) = tx_send_last_os_err {
+                    os_err.store(e.raw_os_error().unwrap_or(-1), Ordering::Relaxed);
+                }
+                false
+            }
+        };
+        if stagger_dup {
+            fec_pacer.schedule_dup_with_storm(
+                Arc::clone(&slot.sock),
+                slot.endpoint,
+                frame,
+                storm_mode,
+            );
+        } else {
+            fec_pacer.recycle_frame(frame);
+        }
+        ok
+    } else {
+        match send_with_retry(wg_pkt) {
+            Ok(_) => true,
+            Err(e) => {
+                if let Some(errs) = tx_send_errors {
+                    errs.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(os_err) = tx_send_last_os_err {
+                    os_err.store(e.raw_os_error().unwrap_or(-1), Ordering::Relaxed);
+                }
+                false
+            }
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn send_encapsulated_slot(
     slot: &PeerSlot,
     ip_pkt: &[u8],
@@ -1808,6 +2283,9 @@ fn send_encapsulated_slot(
     now_ms: u64,
     packets_accelerated: &AtomicU64,
     tx_send_errors: &AtomicU64,
+    tx_send_last_os_err: &AtomicI32,
+    fec_pacer: &FecStaggerPacer,
+    storm_mode: bool,
 ) -> bool {
     let base = enc_buf.as_ptr() as usize;
     let cap = enc_buf.len();
@@ -1834,13 +2312,15 @@ fn send_encapsulated_slot(
         return false;
     };
     // Perform kernel UDP send_to syscall strictly AFTER dropping `slot.tunn.lock()`
-    let sent = match slot.sock.send_to(&enc_buf[start..end], slot.endpoint) {
-        Ok(_) => true,
-        Err(_) => {
-            tx_send_errors.fetch_add(1, Ordering::Relaxed);
-            false
-        }
-    };
+    let sent = send_wg_to_slot(
+        slot,
+        &enc_buf[start..end],
+        true,
+        storm_mode,
+        fec_pacer,
+        Some(tx_send_errors),
+        Some(tx_send_last_os_err),
+    );
     if sent && is_data_packet {
         slot.last_tx_ms.store(now_ms, Ordering::Relaxed);
         packets_accelerated.fetch_add(1, Ordering::Relaxed);

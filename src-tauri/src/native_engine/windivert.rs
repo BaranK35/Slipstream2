@@ -376,7 +376,7 @@ impl WinDivertApi {
         }))
     }
 
-    /// Opens a WinDivert handle.
+    /// Opens a WinDivert handle (automatically retries brief `1058`/`1072` driver unload races).
     pub fn open(
         self: &Arc<Self>,
         filter: &str,
@@ -385,9 +385,23 @@ impl WinDivertApi {
         flags: u64,
     ) -> Result<WinDivertHandle, String> {
         let c_filter = CString::new(filter).map_err(|e| format!("Geçersiz filtre dizesi: {e}"))?;
-        let handle = unsafe { (self.open_fn)(c_filter.as_ptr(), layer, priority, flags) };
+        let mut handle: isize = -1;
+        let mut code: u32 = 0;
+        for attempt in 0..4u32 {
+            handle = unsafe { (self.open_fn)(c_filter.as_ptr(), layer, priority, flags) };
+            if handle != 0 && handle != -1 {
+                break;
+            }
+            code = unsafe { GetLastError() };
+            // 1058 (ERROR_SERVICE_DISABLED) / 1072 (ERROR_SERVICE_MARKED_FOR_DELETE) occur briefly
+            // while WinDivert64.sys finishes unloading after another handle closed.
+            if matches!(code, 1058 | 1072) && attempt < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(200 * (attempt as u64 + 1)));
+                continue;
+            }
+            break;
+        }
         if handle == 0 || handle == -1 {
-            let code = unsafe { GetLastError() };
             if code == 2150760458 {
                 if let Some(ac) = crate::resilience::detect_blocking_anticheat() {
                     return Err(format!(

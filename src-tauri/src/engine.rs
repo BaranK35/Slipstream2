@@ -60,6 +60,11 @@ fn default_gofile_platform() -> CustomPlatform {
 pub struct Config {
     pub isp: String,
     pub strategy: Option<String>,
+    /// Optional per-service optimal strategy overrides (e.g. `"roblox" -> "fake-split-md5sig"`),
+    /// automatically populated by the unified multi-service optimizer whenever a specific platform
+    /// achieves higher reliability or strictly lower latency with a dedicated strategy.
+    #[serde(default)]
+    pub service_strategies: std::collections::HashMap<String, String>,
     pub enabled_apps: Vec<String>,
     #[serde(default)]
     pub custom_platforms: Vec<CustomPlatform>,
@@ -124,6 +129,7 @@ impl Default for Config {
         Self {
             isp: "turk-telekom".into(),
             strategy: Some("fake-split-ttl4".into()),
+            service_strategies: std::collections::HashMap::new(),
             enabled_apps: vec!["discord".into(), "roblox".into(), "gofile".into()],
             custom_platforms: vec![default_gofile_platform()],
             custom_domains: vec![],
@@ -1038,8 +1044,38 @@ pub struct EngineWorkerConfig {
     pub hostlist: Vec<String>,
     pub active_custom_exes: Vec<String>,
     pub desync_params: crate::native_engine::desync::DesyncParams,
+    pub domain_overrides: Vec<(String, crate::native_engine::desync::DesyncParams)>,
     pub doh_provider: String,
     pub log_file: PathBuf,
+}
+
+/// Maps `cfg.service_strategies` (`service_id -> strategy_id`) into `(domain_suffix, DesyncParams)`
+/// pairs for per-service optimal DPI desync inside `native_engine`.
+pub fn build_domain_overrides(
+    dir: &Path,
+    cfg: &Config,
+) -> Vec<(String, crate::native_engine::desync::DesyncParams)> {
+    let mut out = Vec::new();
+    for (svc_id, strat_id) in &cfg.service_strategies {
+        if !cfg.enabled_apps.iter().any(|a| a == svc_id) {
+            continue;
+        }
+        let flags = isp::resolve_strategy_tls(strat_id, Some(dir));
+        let params = crate::native_engine::desync::DesyncParams::from_flags(&flags);
+        if let Some(app) = profiles::APPS.iter().find(|a| a.id == svc_id) {
+            for &dom in app.domains {
+                out.push((dom.to_ascii_lowercase(), params.clone()));
+            }
+        } else if let Some(plat) = cfg.custom_platforms.iter().find(|p| &p.id == svc_id) {
+            for dom in &plat.domains {
+                let d = dom.trim().to_ascii_lowercase();
+                if !d.is_empty() {
+                    out.push((d, params.clone()));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Collects executable names strictly from currently enabled custom platforms. Browsers are excluded on purpose:
@@ -1102,6 +1138,32 @@ impl Engine {
         if let Some(ref w) = self.native_worker {
             if w.is_running() {
                 w.set_desync_params(params);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Hot-swaps per-domain `DesyncParams` overrides in RAM in <1 µs without restarting WinDivert.
+    pub fn set_domain_overrides_live(
+        &self,
+        overrides: Vec<(String, crate::native_engine::desync::DesyncParams)>,
+    ) -> bool {
+        if let Some(ref w) = self.native_worker {
+            if w.is_running() {
+                w.set_domain_overrides(overrides);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Temporarily switches the live worker into pure passthrough mode (used for the 1.5s
+    /// direct-reachability diagnostic stage inside the unified optimizer).
+    pub fn set_passthrough_all_live(&self, passthrough: bool) -> bool {
+        if let Some(ref w) = self.native_worker {
+            if w.is_running() {
+                w.set_passthrough_all(passthrough);
                 return true;
             }
         }
@@ -1203,6 +1265,7 @@ impl Engine {
         };
         let tls_flags = isp::resolve_strategy_tls(&strat_id, Some(dir));
         let desync_params = crate::native_engine::desync::DesyncParams::from_flags(&tls_flags);
+        let domain_overrides = build_domain_overrides(dir, cfg);
         let active_custom_exes = collect_active_custom_exes(cfg);
 
         Ok(EngineWorkerConfig {
@@ -1213,6 +1276,7 @@ impl Engine {
             hostlist: domains,
             active_custom_exes,
             desync_params,
+            domain_overrides,
             doh_provider: cfg.doh_provider.clone(),
             log_file: dir.join("native_engine.log"),
         })
@@ -1265,6 +1329,7 @@ impl Engine {
                 hostlist: cfg.hostlist.clone(),
                 custom_exes: cfg.active_custom_exes.clone(),
                 desync_params: cfg.desync_params.clone(),
+                domain_overrides: cfg.domain_overrides.clone(),
                 log_file: Some(cfg.log_file.clone()),
                 sidecar_mode: false,
                 dynamic_domains: Arc::clone(&dynamic_domains),

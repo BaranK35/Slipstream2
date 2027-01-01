@@ -30,6 +30,7 @@ type ScannedApp = {
 type Cfg = {
   isp: string;
   strategy: string | null;
+  service_strategies?: Record<string, string>;
   enabled_apps: string[];
   custom_platforms: CustomPlatform[];
   custom_domains: string[];
@@ -150,6 +151,19 @@ type BlackboxStatusView = {
   hotkey_hint: string;
 };
 
+type ServiceOptimizeResult = {
+  id: string;
+  name: string;
+  host: string;
+  direct_blocked: boolean;
+  accessible: boolean;
+  strategy_id: string | null;
+  strategy_name: string | null;
+  is_override: boolean;
+  median_ms: number | null;
+  jitter_ms: number | null;
+};
+
 type SmartLagStatus = {
   enabled: boolean;
   phase: string; // "off" | "standby" | "starting" | "active" | "direct-fallback" | "error"
@@ -170,9 +184,24 @@ type SmartLagStatus = {
   current_region: string | null;
   detected_game: string | null;
   active_server_ip: string | null;
+  server_region_label: string | null;
+  server_is_non_eu: boolean;
+  server_ping_icmp_blocked: boolean;
+  high_ping_warning: string | null;
+  heist_advisor_tip: string | null;
   routed_subnets_count: number;
   packets_accelerated: number;
   anti_stutter_active: boolean;
+  fec_active: boolean;
+  fec_recovered_packets: number;
+  active_mtu: number;
+  bg_shaper_active: boolean;
+  bg_shaper_cap_mbps: number;
+  bg_shaper_blocked_bursts: number;
+  storm_shield_active: boolean;
+  auto_heal_count: number;
+  last_auto_heal_action: string | null;
+  interrupt_mod_state: string;
   robrun_tip: boolean;
   routes: RouteView[];
   blackbox: BlackboxStatusView;
@@ -212,9 +241,24 @@ const DEFAULT_SMART_LAG_STATUS: SmartLagStatus = {
   current_region: null,
   detected_game: null,
   active_server_ip: null,
+  server_region_label: null,
+  server_is_non_eu: false,
+  server_ping_icmp_blocked: false,
+  high_ping_warning: null,
+  heist_advisor_tip: null,
   routed_subnets_count: 0,
   packets_accelerated: 0,
   anti_stutter_active: false,
+  fec_active: false,
+  fec_recovered_packets: 0,
+  active_mtu: 1280,
+  bg_shaper_active: false,
+  bg_shaper_cap_mbps: 18,
+  bg_shaper_blocked_bursts: 0,
+  storm_shield_active: false,
+  auto_heal_count: 0,
+  last_auto_heal_action: null,
+  interrupt_mod_state: "",
   robrun_tip: false,
   routes: [],
   blackbox: DEFAULT_BLACKBOX_STATUS,
@@ -238,8 +282,28 @@ function normalizeSmartLagStatus(raw: Partial<SmartLagStatus> | null | undefined
     ping_saved_ms: typeof raw.ping_saved_ms === "number" ? raw.ping_saved_ms : 0,
     routed_subnets_count: typeof raw.routed_subnets_count === "number" ? raw.routed_subnets_count : 0,
     packets_accelerated: typeof raw.packets_accelerated === "number" ? raw.packets_accelerated : 0,
+    fec_active: Boolean(raw.fec_active),
+    fec_recovered_packets: typeof raw.fec_recovered_packets === "number" ? raw.fec_recovered_packets : 0,
+    active_mtu: typeof raw.active_mtu === "number" && raw.active_mtu > 0 ? raw.active_mtu : 1280,
+    bg_shaper_active: Boolean(raw.bg_shaper_active),
+    bg_shaper_cap_mbps:
+      typeof raw.bg_shaper_cap_mbps === "number" && raw.bg_shaper_cap_mbps > 0
+        ? raw.bg_shaper_cap_mbps
+        : 18,
+    bg_shaper_blocked_bursts:
+      typeof raw.bg_shaper_blocked_bursts === "number" ? raw.bg_shaper_blocked_bursts : 0,
+    storm_shield_active: Boolean(raw.storm_shield_active),
+    auto_heal_count: typeof raw.auto_heal_count === "number" ? raw.auto_heal_count : 0,
+    last_auto_heal_action:
+      typeof raw.last_auto_heal_action === "string" ? raw.last_auto_heal_action : null,
+    interrupt_mod_state: typeof raw.interrupt_mod_state === "string" ? raw.interrupt_mod_state : "",
     swap_pending: Boolean(raw.swap_pending),
     eu_lock_active: typeof raw.eu_lock_active === "boolean" ? raw.eu_lock_active : true,
+    server_region_label: typeof raw.server_region_label === "string" ? raw.server_region_label : null,
+    server_is_non_eu: Boolean(raw.server_is_non_eu),
+    server_ping_icmp_blocked: Boolean(raw.server_ping_icmp_blocked),
+    high_ping_warning: typeof raw.high_ping_warning === "string" ? raw.high_ping_warning : null,
+    heist_advisor_tip: typeof raw.heist_advisor_tip === "string" ? raw.heist_advisor_tip : null,
     message: typeof raw.message === "string" ? raw.message : "",
   };
 }
@@ -342,7 +406,6 @@ export default function App() {
   const smartLagActionSeqRef = useRef(0);
 
   // Diagnostics & Benchmarks
-  const [benchmarkingDoh, setBenchmarkingDoh] = useState(false);
   const [dohBenchmarks, setDohBenchmarks] = useState<DohBenchmarkResult[]>([]);
   const [discordDiag, setDiscordDiag] = useState<DiscordDiagnosis | null>(null);
   const [repairingDiscord, setRepairingDiscord] = useState(false);
@@ -398,14 +461,19 @@ export default function App() {
   const logContainerRef = useRef<HTMLDivElement>(null);
   const contentScrollRef = useRef<HTMLDivElement>(null);
   const windowFrameRef = useRef<HTMLDivElement>(null);
-  const [detectingIsp, setDetectingIsp] = useState(false);
+  const [autoTuneStage, setAutoTuneStage] = useState<number>(0);
   const [autoTuneSummary, setAutoTuneSummary] = useState<{
     strategyName: string;
     ispName: string | null;
+    ispOrg: string | null;
+    bestDnsName: string | null;
+    bestDnsMs: number | null;
     medianMs: number | null;
     jitterMs: number | null;
     passedTargets: number;
     totalTargets: number;
+    serviceResults: ServiceOptimizeResult[];
+    overrideCount: number;
   } | null>(null);
   const prevNetworkKeyRef = useRef<string | null>(null);
   const skipNextAutoRestartRef = useRef<boolean>(false);
@@ -498,7 +566,7 @@ export default function App() {
   }, [isLangMenuOpen]);
 
   const getDisplayVersion = (rawVer?: string) => {
-    const v = (rawVer || "0.8.2").replace(/^v/, "");
+    const v = (rawVer || "0.9.0").replace(/^v/, "");
     const parts = v.split(/[.+]/);
     if (parts.length > 3) {
       return `${parts[0]}.${parts[1]}.${parts[2]}`;
@@ -620,15 +688,6 @@ export default function App() {
                     handleApplyUpdate(info.download_url, true);
                   }
                 }
-              } else if (!initialCfg.auto_update) {
-                // If auto_update is OFF, send system toast notification to notify user
-                const TOAST_SEEN_KEY = `slipstream_toast_seen_${info.latest_version}`;
-                if (!sessionStorage.getItem(TOAST_SEEN_KEY)) {
-                  sessionStorage.setItem(TOAST_SEEN_KEY, "1");
-                  invoke("show_toast_notification", {
-                    message: `Yeni bir güncelleme mevcut (v${info.latest_version}). Güncellemek için tıklayın.`
-                  }).catch(() => {});
-                }
               }
             }
           })
@@ -639,7 +698,12 @@ export default function App() {
     })();
 
     const unlistenAutotune = listen<string>("autotune", (e) => {
-      setLog((l) => [...l.slice(-40), e.payload]);
+      const msg = e.payload || "";
+      if (msg.includes("Aşama 1/4")) setAutoTuneStage(1);
+      else if (msg.includes("Aşama 2/4")) setAutoTuneStage(2);
+      else if (msg.includes("Aşama 3/4")) setAutoTuneStage(3);
+      else if (msg.includes("Aşama 4/4") || msg.includes("🏁") || msg.includes("🏆")) setAutoTuneStage(4);
+      setLog((l) => [...l.slice(-40), msg]);
     });
 
     const unlistenWatchdog = listen<string>("watchdog_recovery", (e) => {
@@ -737,14 +801,6 @@ export default function App() {
             const isGameActive = await invoke<boolean>("is_game_running").catch(() => false);
             if (!isGameActive) {
               handleApplyUpdate(info.download_url, true);
-            }
-          } else if (!autoUp) {
-            const TOAST_SEEN_KEY = `slipstream_toast_seen_${info.latest_version}`;
-            if (!sessionStorage.getItem(TOAST_SEEN_KEY)) {
-              sessionStorage.setItem(TOAST_SEEN_KEY, "1");
-              invoke("show_toast_notification", {
-                message: `Yeni bir güncelleme mevcut (v${info.latest_version}). Güncellemek için tıklayın.`
-              }).catch(() => {});
             }
           }
         }
@@ -1097,7 +1153,7 @@ export default function App() {
             <img src={logoSvg} alt="Slipstream" className="brand-logo" />
             <div className="status-indicator busy" />
             <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.8.2")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+            <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.9.0")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
           </div>
           <div className="window-controls">
             <button className="win-btn minimize" title={t.minimizeTitle} onClick={() => invoke("hide_window")}>
@@ -1295,30 +1351,6 @@ export default function App() {
     }
   }
 
-  async function handleBenchDoh() {
-    setBenchmarkingDoh(true);
-    setErr(null);
-    try {
-      const results = await invoke<DohBenchmarkResult[]>("bench_doh_providers");
-      setDohBenchmarks(results);
-      let fastest: DohBenchmarkResult | null = null;
-      for (const r of results) {
-        if (r.latency !== null) {
-          if (!fastest || (fastest.latency !== null && r.latency < fastest.latency)) {
-            fastest = r;
-          }
-        }
-      }
-      if (fastest) {
-        patch({ doh_provider: fastest.provider });
-        setSuccessMsg(t.suc_dnsSelected(fastest.name, fastest.latency!));
-      }
-    } catch (e) {
-      setErr(t.err_dnsFailed(String(e)));
-    }
-    setBenchmarkingDoh(false);
-  }
-
   async function handleRepairDiscord() {
     setRepairingDiscord(true);
     setErr(null);
@@ -1380,65 +1412,50 @@ export default function App() {
     }, 600);
   }
 
-  async function handleDetectIsp() {
-    if (detectingIsp || busy || !cfg) return;
-    setDetectingIsp(true);
-    setErr(null);
-    if (soundEnabled) playTone("click");
-    try {
-      const res = await invoke<{
-        isp_id: string;
-        isp_name: string;
-        org_raw: string;
-      } | null>("detect_user_isp");
-      if (res && res.isp_id) {
-        const recommendedStrat =
-          cat?.isps.find((i) => i.id === res.isp_id)?.order?.[0] || "fake-split-ttl4";
-        const stratName =
-          cat?.strategies.find((s) => s.id === recommendedStrat)?.name || recommendedStrat;
-        patch({ isp: res.isp_id, strategy: recommendedStrat });
-        setSuccessMsg(t.suc_ispChanged(res.isp_name, stratName));
-      } else {
-        setErr(
-          lang === "tr"
-            ? "İSS otomatik algılanamadı; lütfen listeden seçin veya En İyi Ayarı Bul'u çalıştırın."
-            : "Could not auto-detect ISP; please select from the list or run Auto-Tune."
-        );
-      }
-    } catch (e) {
-      setErr(String(e));
-    } finally {
-      setDetectingIsp(false);
-    }
-  }
-
   async function handleAutoTune() {
     if (busy || !cfg) return;
     setBusy(true);
     busyRef.current = true;
+    setAutoTuneStage(1);
     setErr(null);
     setSuccessMsg(null);
     setAutoTuneSummary(null);
     setLog([]);
-    setShowLog(true);
     try {
       const res = await invoke<{
         best_strategy: string | null;
         best_strategy_name: string | null;
         detected_isp: string | null;
         detected_isp_name: string | null;
+        detected_isp_org: string | null;
+        best_dns: string | null;
+        best_dns_name: string | null;
+        best_dns_ms: number | null;
+        dns_results: DohBenchmarkResult[];
         median_ms: number | null;
         jitter_ms: number | null;
         passed_targets: number;
         total_targets: number;
+        service_results: ServiceOptimizeResult[];
+        service_strategies: Record<string, string>;
       }>("autotune", { cfg });
 
+      if (Array.isArray(res?.dns_results) && res.dns_results.length > 0) {
+        setDohBenchmarks(res.dns_results);
+      }
+
       if (res && res.best_strategy) {
-        // Backend already applied & persisted the winning strategy cleanly; suppress duplicate 400ms auto-restart
+        // Backend already applied & persisted ISP + DoH + global & per-service strategies cleanly
         skipNextAutoRestartRef.current = true;
-        const nextPatch: Partial<Cfg> = { strategy: res.best_strategy };
+        const nextPatch: Partial<Cfg> = {
+          strategy: res.best_strategy,
+          service_strategies: res.service_strategies || {},
+        };
         if (res.detected_isp) {
           nextPatch.isp = res.detected_isp;
+        }
+        if (res.best_dns) {
+          nextPatch.doh_provider = res.best_dns;
         }
         patch(nextPatch);
         setOn(true);
@@ -1447,24 +1464,44 @@ export default function App() {
           res.best_strategy_name ||
           cat?.strategies.find((s) => s.id === res.best_strategy)?.name ||
           res.best_strategy;
+        const ovCount = Object.keys(res.service_strategies || {}).length;
         setAutoTuneSummary({
           strategyName: stratLabel,
           ispName: res.detected_isp_name,
+          ispOrg: res.detected_isp_org,
+          bestDnsName: res.best_dns_name,
+          bestDnsMs: res.best_dns_ms,
           medianMs: res.median_ms,
           jitterMs: res.jitter_ms,
           passedTargets: res.passed_targets,
           totalTargets: res.total_targets,
+          serviceResults: Array.isArray(res.service_results) ? res.service_results : [],
+          overrideCount: ovCount,
         });
         const suffix =
           res.median_ms !== null ? `${stratLabel} (${res.median_ms}ms)` : stratLabel;
         setSuccessMsg(t.suc_bestStrategy(suffix));
       } else {
+        setAutoTuneSummary({
+          strategyName: lang === "tr" ? "Uygun strateji bulunamadı" : "No working strategy found",
+          ispName: res?.detected_isp_name || null,
+          ispOrg: res?.detected_isp_org || null,
+          bestDnsName: res?.best_dns_name || null,
+          bestDnsMs: res?.best_dns_ms ?? null,
+          medianMs: null,
+          jitterMs: null,
+          passedTargets: 0,
+          totalTargets: res?.total_targets || 0,
+          serviceResults: Array.isArray(res?.service_results) ? res.service_results : [],
+          overrideCount: 0,
+        });
         setErr(t.suc_noStrategy);
       }
     } catch (e) {
       setErr(String(e));
     } finally {
       setBusy(false);
+      setAutoTuneStage(0);
       setTimeout(() => {
         busyRef.current = false;
       }, 500);
@@ -1909,7 +1946,7 @@ export default function App() {
           <img src={logoSvg} alt="Slipstream" className="brand-logo" />
           <div className={`status-indicator ${busy ? "busy" : on ? "active" : "inactive"}`} />
           <span className="brand-name" data-tauri-drag-region>{t.appName}</span>
-          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.8.2")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
+          <span className="version-pill" title={t.versionPrefix(updateInfo?.current_version || "0.9.0")}>v{getDisplayVersion(updateInfo?.current_version)}</span>
         </div>
         <div className="window-controls">
           <button
@@ -2047,6 +2084,47 @@ export default function App() {
           </button>
         </div>
       </div>
+
+      {/* Pinned Sub-tab Bar for Preferences (outside .content-scroll so it NEVER overlaps content mid-scroll!) */}
+      {activeTab === "preferences" && (
+        <div className="subtabs-header-wrap">
+          <div className="subtabs-bar">
+            <button
+              type="button"
+              className={`subtab-btn ${prefSubTab === "genel" ? "active" : ""}`}
+              onClick={() => {
+                if (soundEnabled) playTone("click");
+                setPrefSubTab("genel");
+                contentScrollRef.current?.scrollTo({ top: 0 });
+              }}
+            >
+              {t.generalSubTab}
+            </button>
+            <button
+              type="button"
+              className={`subtab-btn ${prefSubTab === "gelismis" ? "active" : ""}`}
+              onClick={() => {
+                if (soundEnabled) playTone("click");
+                setPrefSubTab("gelismis");
+                contentScrollRef.current?.scrollTo({ top: 0 });
+              }}
+            >
+              {t.advancedSubTab}
+            </button>
+            <button
+              type="button"
+              className={`subtab-btn ${prefSubTab === "kisisellestir" ? "active" : ""}`}
+              onClick={() => {
+                if (soundEnabled) playTone("click");
+                setPrefSubTab("kisisellestir");
+                contentScrollRef.current?.scrollTo({ top: 0 });
+              }}
+            >
+              {t.personalizeSubTab}
+            </button>
+          </div>
+        </div>
+      )}
 
       <div ref={contentScrollRef} className="content-scroll">
 
@@ -2277,118 +2355,167 @@ export default function App() {
           </section>
         )}
 
-        {/* TAB 2: SETTINGS & STRATEGY */}
+        {/* TAB 2: UNIFIED SMART NETWORK OPTIMIZER & MANUAL STRATEGY/DNS */}
         {activeTab === "settings" && (
-          <section className="tab-pane">
-            <div className="field-group">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                <label className="field-label" style={{ marginBottom: 0 }}>{t.ispLabel}</label>
-                <button
-                  type="button"
-                  className="tool-btn"
-                  style={{ flex: "none", padding: "3px 8px", fontSize: 10 }}
-                  onClick={handleDetectIsp}
-                  disabled={detectingIsp || busy}
-                  title={lang === "tr" ? "Bağlı olduğunuz İSS'yi ASN bilgisinden otomatik algıla" : "Auto-detect your ISP via ASN"}
-                >
-                  {detectingIsp
-                    ? (lang === "tr" ? "🌐 Algılanıyor..." : "🌐 Detecting...")
-                    : (lang === "tr" ? "🌐 İSS Otomatik Algıla" : "🌐 Auto-Detect ISP")}
-                </button>
+          <section className="tab-pane strategy-pane">
+            {/* Hero Unified Single-Button Optimizer Card */}
+            <div className="optimizer-hero-card">
+              <div className="optimizer-hero-top">
+                <div className="optimizer-hero-meta">
+                  <span className="optimizer-hero-title">
+                    ⚡ {lang === "tr" ? "Akıllı Çoklu Servis İSS & Strateji Motoru" : "Smart Multi-Service ISP & Strategy Engine"}
+                  </span>
+                  <span className="optimizer-hero-desc">
+                    {lang === "tr"
+                      ? "Tek tıkla İSS'nizi 3 kaynaktan doğrular, en hızlı DoH DNS'i bulur ve her uygulama için (Discord, Roblox, özel siteler) en düşük pingli bypass stratejisini otomatik atar."
+                      : "One click verifies your ISP via 3-source consensus, picks the fastest DoH DNS, and assigns the lowest-latency working bypass per service (Discord, Roblox, custom sites)."}
+                  </span>
+                </div>
               </div>
-              <select
-                className="select-input"
-                value={cfg.isp}
-                disabled={busy}
-                onChange={(e) => {
-                  const newIsp = e.target.value;
-                  const firstStrat = cat.isps.find((i) => i.id === newIsp)?.order?.[0] || "fake-split-ttl4";
-                  const stratName = cat.strategies.find((s) => s.id === firstStrat)?.name || firstStrat;
-                  patch({ isp: newIsp, strategy: firstStrat });
-                  const ispName = cat.isps.find((i) => i.id === newIsp)?.name || newIsp;
-                  setSuccessMsg(t.suc_ispChanged(ispName, stratName));
-                }}
-              >
-                {cat.isps.map((i) => (
-                  <option key={i.id} value={i.id}>
-                    {i.name}
-                  </option>
-                ))}
-              </select>
-            </div>
 
-            <div className="field-group">
-              <label className="field-label">{t.strategyLabel}</label>
-              <select
-                className="select-input"
-                value={effectiveStrategyId}
-                disabled={busy}
-                onChange={(e) => {
-                  const newStrat = e.target.value;
-                  patch({ strategy: newStrat });
-                  const stratName = cat.strategies.find((s) => s.id === newStrat)?.name || newStrat;
-                  setSuccessMsg(t.suc_strategyChanged(stratName));
-                }}
-              >
-                {cat.strategies.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-              <span className="field-hint">
-                {t.activeStrategy} <b>{currentStrategy}</b>
-              </span>
-            </div>
-
-            {/* Auto-Tune Box */}
-            <div className="autotune-box">
               <button
                 type="button"
-                className="primary-btn autotune-btn"
+                className={`primary-btn optimizer-cta-btn ${busy ? "running" : ""}`}
                 onClick={() => {
                   if (soundEnabled) playTone("click");
                   handleAutoTune();
                 }}
                 disabled={busy}
               >
-                {busy ? t.autoTuneBusy : t.autoTuneBtn}
+                {busy
+                  ? (lang === "tr"
+                      ? `⚡ Analiz Ediliyor (Aşama ${Math.max(autoTuneStage, 1)}/4)...`
+                      : `⚡ Analyzing (Stage ${Math.max(autoTuneStage, 1)}/4)...`)
+                  : (lang === "tr"
+                      ? "⚡ Akıllı Tam Analiz & En İyi Ayarı Bul"
+                      : "⚡ Run Full Smart Analysis & Auto-Optimize")}
               </button>
 
-              {autoTuneSummary && !busy && (
-                <div className="autotune-result-card" role="status">
-                  <div className="autotune-result-top">
-                    <span className="autotune-result-title">
-                      🏆 {lang === "tr" ? "Doğrulanmış En Hızlı Strateji Aktif" : "Verified Fastest Strategy Active"}
+              {busy && (
+                <div className="optimizer-stage-bar" role="status" aria-live="polite">
+                  {[
+                    { n: 1, label: lang === "tr" ? "İSS" : "ISP" },
+                    { n: 2, label: "DNS" },
+                    { n: 3, label: lang === "tr" ? "Erişim" : "Access" },
+                    { n: 4, label: lang === "tr" ? "Strateji" : "Strategy" },
+                  ].map((st) => (
+                    <span
+                      key={st.n}
+                      className={`opt-stage-pill ${
+                        autoTuneStage > st.n ? "done" : autoTuneStage === st.n ? "active" : ""
+                      }`}
+                    >
+                      {autoTuneStage > st.n ? "✓" : st.n}. {st.label}
                     </span>
-                    {autoTuneSummary.medianMs !== null && (
-                      <span className="autotune-result-ping">
-                        {autoTuneSummary.medianMs}ms
-                        {autoTuneSummary.jitterMs !== null ? ` ±${autoTuneSummary.jitterMs}ms` : ""}
-                      </span>
-                    )}
-                  </div>
-                  <span className="autotune-result-strat">{autoTuneSummary.strategyName}</span>
-                  <span className="autotune-result-meta">
-                    {autoTuneSummary.ispName
-                      ? `${lang === "tr" ? "İSS" : "ISP"}: ${autoTuneSummary.ispName} • `
-                      : ""}
-                    {autoTuneSummary.passedTargets}/{autoTuneSummary.totalTargets}{" "}
-                    {lang === "tr" ? "servis %100 doğrulandı (3 turlu çapraz test)" : "services 100% verified (3-round interleaved test)"}
-                  </span>
+                  ))}
                 </div>
               )}
 
-              <button
-                type="button"
-                className="text-btn"
-                onClick={() => {
-                  if (soundEnabled) playTone("click");
-                  setShowLog(!showLog);
-                }}
-              >
-                {showLog ? t.hideLogBtn : t.showLogBtn}
-              </button>
+              {autoTuneSummary && !busy && (
+                <div className="optimizer-result-panel" role="status">
+                  <div className="opt-summary-chips">
+                    <div className="opt-chip">
+                      <span className="opt-chip-lbl">{lang === "tr" ? "İSS" : "ISP"}</span>
+                      <span className="opt-chip-val" title={autoTuneSummary.ispOrg || undefined}>
+                        {autoTuneSummary.ispName ||
+                          cat.isps.find((i) => i.id === cfg.isp)?.name ||
+                          cfg.isp}
+                      </span>
+                    </div>
+                    <div className="opt-chip">
+                      <span className="opt-chip-lbl">DoH DNS</span>
+                      <span className="opt-chip-val">
+                        {autoTuneSummary.bestDnsName
+                          ? `${autoTuneSummary.bestDnsName.split(" ")[0]}${
+                              autoTuneSummary.bestDnsMs !== null ? ` · ${autoTuneSummary.bestDnsMs}ms` : ""
+                            }`
+                          : cfg.doh_provider.toUpperCase()}
+                      </span>
+                    </div>
+                    <div className="opt-chip accent">
+                      <span className="opt-chip-lbl">{lang === "tr" ? "Medyan Hız" : "Median"}</span>
+                      <span className="opt-chip-val">
+                        {autoTuneSummary.medianMs !== null
+                          ? `${autoTuneSummary.medianMs}ms${
+                              autoTuneSummary.jitterMs !== null ? ` ±${autoTuneSummary.jitterMs}` : ""
+                            }`
+                          : "—"}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="opt-global-strat-row">
+                    <span className="opt-global-lbl">
+                      🏆 {lang === "tr" ? "Ana Strateji:" : "Global Strategy:"}
+                    </span>
+                    <span className="opt-global-val" title={autoTuneSummary.strategyName}>
+                      {autoTuneSummary.strategyName}
+                    </span>
+                    {autoTuneSummary.overrideCount > 0 && (
+                      <span className="opt-override-count">
+                        +{autoTuneSummary.overrideCount} {lang === "tr" ? "özel" : "custom"}
+                      </span>
+                    )}
+                  </div>
+
+                  {autoTuneSummary.serviceResults.length > 0 && (
+                    <div className="service-matrix-list">
+                      {autoTuneSummary.serviceResults.map((svc) => (
+                        <div
+                          key={svc.id}
+                          className={`service-matrix-row ${svc.accessible ? "ok" : "fail"}`}
+                        >
+                          <div className="svc-row-left">
+                            <span className="svc-row-name">{svc.name}</span>
+                            <span className="svc-row-host">{svc.host}</span>
+                          </div>
+                          <div className="svc-row-right">
+                            <span
+                              className={`svc-status-pill ${
+                                !svc.accessible
+                                  ? "blocked"
+                                  : svc.direct_blocked
+                                  ? "bypassed"
+                                  : "open"
+                              }`}
+                            >
+                              {!svc.accessible
+                                ? (lang === "tr" ? "Erişilemedi" : "Blocked")
+                                : svc.direct_blocked
+                                ? (lang === "tr" ? "Engel Aşıldı" : "Bypassed")
+                                : (lang === "tr" ? "Açık" : "Open")}
+                            </span>
+                            {svc.is_override && (
+                              <span
+                                className="svc-override-pill"
+                                title={svc.strategy_name || svc.strategy_id || undefined}
+                              >
+                                ⚡ {lang === "tr" ? "Özel" : "Dedicated"}
+                              </span>
+                            )}
+                            <span className="svc-ms-val">
+                              {svc.median_ms !== null ? `${svc.median_ms}ms` : "—"}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="optimizer-log-footer">
+                <button
+                  type="button"
+                  className="text-btn"
+                  onClick={() => {
+                    if (soundEnabled) playTone("click");
+                    setShowLog(!showLog);
+                  }}
+                >
+                  {showLog ? t.hideLogBtn : t.showLogBtn}
+                </button>
+              </div>
 
               {showLog && (
                 <div ref={logContainerRef} className="log-container">
@@ -2405,15 +2532,71 @@ export default function App() {
               )}
             </div>
 
-            {/* Güvenli Ağ & DoH Benchmark Araçları */}
-            <div className="pref-section-title" style={{ marginTop: 10 }}>{t.dnsTitle}</div>
+            {/* Clean Manual Overrides Card (ISP, Global Strategy & Safe DNS) */}
+            <div className="pref-section-title" style={{ marginTop: 10 }}>
+              {lang === "tr" ? "Manuel İSS, Strateji & Güvenli DNS" : "Manual ISP, Strategy & Safe DNS"}
+            </div>
             <div className="pref-card">
+              <div className="field-group" style={{ marginBottom: 10 }}>
+                <label className="field-label">{t.ispLabel}</label>
+                <select
+                  className="select-input"
+                  value={cfg.isp}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const newIsp = e.target.value;
+                    const firstStrat = cat.isps.find((i) => i.id === newIsp)?.order?.[0] || "fake-split-ttl4";
+                    const stratName = cat.strategies.find((s) => s.id === firstStrat)?.name || firstStrat;
+                    patch({ isp: newIsp, strategy: firstStrat, service_strategies: {} });
+                    const ispName = cat.isps.find((i) => i.id === newIsp)?.name || newIsp;
+                    setSuccessMsg(t.suc_ispChanged(ispName, stratName));
+                  }}
+                >
+                  {cat.isps.map((i) => (
+                    <option key={i.id} value={i.id}>
+                      {i.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field-group" style={{ marginBottom: 10 }}>
+                <label className="field-label">{t.strategyLabel}</label>
+                <select
+                  className="select-input"
+                  value={effectiveStrategyId}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const newStrat = e.target.value;
+                    patch({ strategy: newStrat, service_strategies: {} });
+                    const stratName = cat.strategies.find((s) => s.id === newStrat)?.name || newStrat;
+                    setSuccessMsg(t.suc_strategyChanged(stratName));
+                  }}
+                >
+                  {cat.strategies.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+                <span className="field-hint">
+                  {t.activeStrategy} <b>{currentStrategy}</b>
+                  {cfg.service_strategies && Object.keys(cfg.service_strategies).length > 0 && (
+                    <span className="field-override-note">
+                      {" "}
+                      • +{Object.keys(cfg.service_strategies).length}{" "}
+                      {lang === "tr" ? "servis özel strateji" : "per-service override(s)"}
+                    </span>
+                  )}
+                </span>
+              </div>
+
+              <div className="pref-divider" />
+
               <div className="pref-row" style={{ marginBottom: 10 }}>
                 <div className="pref-meta">
                   <span className="pref-name">{t.autoSafeDns}</span>
-                  <span className="pref-desc">
-                    {t.autoSafeDnsDesc}
-                  </span>
+                  <span className="pref-desc">{t.autoSafeDnsDesc}</span>
                 </div>
                 <div
                   className={`switch ${cfg.manage_dns ? "checked" : ""}`}
@@ -2426,26 +2609,12 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="pref-divider" />
-
               <div className="field-group" style={{ marginBottom: 6 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                  <label className="field-label" style={{ marginBottom: 0 }}>{t.dohProviderLabel}</label>
-                  <button
-                    className="tool-btn"
-                    style={{ flex: "none", padding: "3px 8px", fontSize: 10 }}
-                    onClick={() => {
-                      if (soundEnabled) playTone("click");
-                      handleBenchDoh();
-                    }}
-                    disabled={benchmarkingDoh}
-                  >
-                    {benchmarkingDoh ? t.benchDnsBusy : t.benchDnsBtn}
-                  </button>
-                </div>
+                <label className="field-label">{t.dohProviderLabel}</label>
                 <select
                   className="select-input"
                   value={cfg.doh_provider}
+                  disabled={busy}
                   onChange={(e) => {
                     if (soundEnabled) playTone("click");
                     patch({ doh_provider: e.target.value });
@@ -2588,40 +2757,6 @@ export default function App() {
         {/* TAB 4: ADVANCED PREFERENCES (Ayarlar & Sistem) */}
         {activeTab === "preferences" && (
           <section className="tab-pane">
-            {/* Sub-tab navigation */}
-            <div className="subtabs-bar">
-              <button
-                type="button"
-                className={`subtab-btn ${prefSubTab === "genel" ? "active" : ""}`}
-                onClick={() => {
-                  if (soundEnabled) playTone("click");
-                  setPrefSubTab("genel");
-                }}
-              >
-                {t.generalSubTab}
-              </button>
-              <button
-                type="button"
-                className={`subtab-btn ${prefSubTab === "gelismis" ? "active" : ""}`}
-                onClick={() => {
-                  if (soundEnabled) playTone("click");
-                  setPrefSubTab("gelismis");
-                }}
-              >
-                {t.advancedSubTab}
-              </button>
-              <button
-                type="button"
-                className={`subtab-btn ${prefSubTab === "kisisellestir" ? "active" : ""}`}
-                onClick={() => {
-                  if (soundEnabled) playTone("click");
-                  setPrefSubTab("kisisellestir");
-                }}
-              >
-                {t.personalizeSubTab}
-              </button>
-            </div>
-
             {/* SUBTAB 1: GENEL */}
             {prefSubTab === "genel" && (
               <>
@@ -2772,7 +2907,7 @@ export default function App() {
                     <div className="pref-meta">
                       <span className="pref-name">{t.versionCheckLabel}</span>
                       <span className="pref-desc">
-                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.8.2"}
+                        {t.currentVersionPrefix} v{updateInfo?.current_version || "0.9.0"}
                         {updateInfo?.has_update ? (
                           <span style={{ color: "var(--cyan)", fontWeight: 600, marginLeft: 6 }}>
                             {t.newVersionLiveTag(updateInfo.latest_version)}
@@ -2937,12 +3072,18 @@ export default function App() {
                     : (lang === "tr" ? "KAPALI" : "OFF");
 
                   const regionLabel = (() => {
+                    if (smartLag.server_region_label) {
+                      return smartLag.server_region_label;
+                    }
                     if (smartLag.current_region) {
                       const hasLockWord = /kilit|lock/i.test(smartLag.current_region);
-                      if (euLockEffective && !hasLockWord) {
+                      if (euLockEffective && !hasLockWord && (!smartLag.detected_game || smartLag.detected_game === "ROB RUN")) {
                         return `${smartLag.current_region} ${lang === "tr" ? "Kilitli" : "Locked"}`;
                       }
                       return smartLag.current_region;
+                    }
+                    if (smartLag.detected_game && smartLag.detected_game !== "ROB RUN") {
+                      return smartLag.active_server_ip || (lang === "tr" ? "Sunucu İzleniyor" : "Tracking Server");
                     }
                     return euLockEffective
                       ? (lang === "tr" ? "EU-0 Kilitli" : "EU-0 Locked")
@@ -3115,10 +3256,12 @@ export default function App() {
                         <div className="smartlag-metrics">
                           <div className="smartlag-metric-box">
                             <span className="sm-label">{lang === "tr" ? "Oyun Pingi" : "Game Ping"}</span>
-                            <span className="sm-val highlight">
-                              {smartLag.direct_ping_ms !== null &&
-                              smartLag.smart_ping_ms !== null &&
-                              smartLag.direct_ping_ms > smartLag.smart_ping_ms
+                            <span className={`sm-val ${smartLag.server_is_non_eu ? "warn-val" : "highlight"}`}>
+                              {smartLag.server_ping_icmp_blocked
+                                ? (lang === "tr" ? "ICMP Kapalı" : "No ICMP")
+                                : smartLag.direct_ping_ms !== null &&
+                                  smartLag.smart_ping_ms !== null &&
+                                  smartLag.direct_ping_ms > smartLag.smart_ping_ms
                                 ? `${smartLag.direct_ping_ms}→${smartLag.smart_ping_ms}ms`
                                 : smartLag.smart_ping_ms !== null
                                 ? `${smartLag.smart_ping_ms} ms`
@@ -3126,7 +3269,13 @@ export default function App() {
                                 ? `${smartLag.direct_ping_ms} ms`
                                 : "—"}
                             </span>
-                            {smartLag.ping_saved_ms > 0 ? (
+                            {smartLag.server_ping_icmp_blocked ? (
+                              <span className="sm-sub-muted" title={smartLag.active_server_ip || undefined}>
+                                {smartLag.server_is_non_eu
+                                  ? (lang === "tr" ? "Yüksek Bölge" : "Far Region")
+                                  : (lang === "tr" ? "Oyun içi ping" : "In-game ping")}
+                              </span>
+                            ) : smartLag.ping_saved_ms > 0 ? (
                               <span className="sm-gain">-{smartLag.ping_saved_ms} ms</span>
                             ) : (
                               <span className="sm-sub-muted">
@@ -3166,14 +3315,30 @@ export default function App() {
                           </div>
 
                           <div className="smartlag-metric-box">
-                            <span className="sm-label">{lang === "tr" ? "Oyun / Bölge" : "Game / Region"}</span>
+                            <span className="sm-label">{lang === "tr" ? "Oyun / Sunucu" : "Game / Server"}</span>
                             <span className="sm-val" title={smartLag.detected_game || regionLabel}>
                               {smartLag.detected_game || (robrunOnlyEffective ? "ROB RUN" : (lang === "tr" ? "Tüm Oyunlar" : "All Games"))}
                             </span>
-                            <span className="sm-sub-muted" title={smartLag.active_server_ip || undefined}>
+                            <span
+                              className={`sm-sub-muted ${smartLag.server_is_non_eu ? "region-warn" : ""}`}
+                              title={smartLag.active_server_ip ? `Sunucu IP: ${smartLag.active_server_ip}` : undefined}
+                            >
+                              {smartLag.server_is_non_eu ? "⚠ " : ""}
                               {regionLabel}
                             </span>
                           </div>
+                        </div>
+                      )}
+
+                      {isRunningTunnel && smartLag.high_ping_warning && (
+                        <div className="smartlag-non-eu-alert" role="alert">
+                          <span>{smartLag.high_ping_warning}</span>
+                        </div>
+                      )}
+
+                      {isRunningTunnel && smartLag.heist_advisor_tip && (
+                        <div className="smartlag-advisor-tip" role="note">
+                          <span>💡 {smartLag.heist_advisor_tip}</span>
                         </div>
                       )}
 
@@ -3208,9 +3373,115 @@ export default function App() {
                                     : ""
                                 }`}
                           </span>
+                          {smartLag.bg_shaper_active && (
+                            <span
+                              className="shield-chip shaper"
+                              title={
+                                lang === "tr"
+                                  ? `Çekirdek Arka Plan Upload İzolasyon Kalkanı (${smartLag.bg_shaper_cap_mbps} Mbps): Oyun, sesli sohbet ve indirmelere dokunmadan arka plan yükleme patlamalarının İSS paket düşürmesini engeller.${
+                                      smartLag.bg_shaper_blocked_bursts > 0
+                                        ? ` Engellenen aşırı patlama: ${smartLag.bg_shaper_blocked_bursts} paket.`
+                                        : ""
+                                    }`
+                                  : `Kernel Background Upload Isolation Shield (${smartLag.bg_shaper_cap_mbps} Mbps): Paces background upload bursts so ISP policers never drop game inputs while leaving games, voice, and downloads untouched.${
+                                      smartLag.bg_shaper_blocked_bursts > 0
+                                        ? ` Excess bursts blocked: ${smartLag.bg_shaper_blocked_bursts} pkts.`
+                                        : ""
+                                    }`
+                              }
+                            >
+                              {lang === "tr"
+                                ? `✓ Upload Kalkanı (${smartLag.bg_shaper_cap_mbps}M${
+                                    smartLag.bg_shaper_blocked_bursts > 0
+                                      ? ` · ${smartLag.bg_shaper_blocked_bursts} engel`
+                                      : ""
+                                  })`
+                                : `✓ Upload Shield (${smartLag.bg_shaper_cap_mbps}M${
+                                    smartLag.bg_shaper_blocked_bursts > 0
+                                      ? ` · ${smartLag.bg_shaper_blocked_bursts} cap`
+                                      : ""
+                                  })`}
+                            </span>
+                          )}
+                          {smartLag.fec_active && (
+                            <span
+                              className={`shield-chip${smartLag.storm_shield_active ? " storm" : ""}`}
+                              title={
+                                lang === "tr"
+                                  ? smartLag.storm_shield_active
+                                    ? "3x FEC Fırtına Kalkanı aktif (0ms + 3ms + 8ms): Yoğun hat dalgalanması algılandı, her oyun paketi 3 kopya ve sıralı teslimatla korunuyor."
+                                    : "Sıfır gecikmeli çift-kopya sıralı UDP paket kurtarma (+3ms / 4.2ms): İSS/hat mikro paket kayıplarını rollback oluşmadan kurtarır."
+                                  : smartLag.storm_shield_active
+                                    ? "3x FEC Storm-Shield active (0ms + 3ms + 8ms): line disturbance detected, protecting every game frame with 3 in-order copies."
+                                    : "Zero-latency in-order staggered UDP packet recovery (+3ms / 4.2ms): recovers ISP micro-drops before rollback occurs."
+                              }
+                            >
+                              {smartLag.storm_shield_active
+                                ? lang === "tr"
+                                  ? `⚡ FEC Fırtına 3x${
+                                      smartLag.fec_recovered_packets > 0
+                                        ? ` (${smartLag.fec_recovered_packets})`
+                                        : ""
+                                    }`
+                                  : `⚡ FEC Storm 3x${
+                                      smartLag.fec_recovered_packets > 0
+                                        ? ` (${smartLag.fec_recovered_packets})`
+                                        : ""
+                                    }`
+                                : lang === "tr"
+                                  ? `✓ FEC Paket Kurtarma${
+                                      smartLag.fec_recovered_packets > 0
+                                        ? ` (${smartLag.fec_recovered_packets} kurtarıldı)`
+                                        : ""
+                                    }`
+                                  : `✓ Zero-Loss FEC${
+                                      smartLag.fec_recovered_packets > 0
+                                        ? ` (${smartLag.fec_recovered_packets} saved)`
+                                        : ""
+                                    }`}
+                            </span>
+                          )}
                           <span className="shield-chip">
-                            {lang === "tr" ? "✓ PMTU 1280 & Akış Sabitleme" : "✓ PMTU 1280 & Flow Pin"}
+                            {smartLag.active_provider === "TR-VPS Özel"
+                              ? `✓ TR-VPS MTU ${smartLag.active_mtu || 1400} & CS0`
+                              : (lang === "tr"
+                                  ? `✓ PMTU ${smartLag.active_mtu || 1280} & Akış Sabitleme`
+                                  : `✓ PMTU ${smartLag.active_mtu || 1280} & Flow Pin`)}
                           </span>
+                          {(smartLag.interrupt_mod_state === "enabled" ||
+                            smartLag.interrupt_mod_state === "fixed") && (
+                            <span
+                              className="shield-chip"
+                              title={
+                                lang === "tr"
+                                  ? smartLag.interrupt_mod_state === "fixed"
+                                    ? "Ethernet kartınızda kapalı bulunan Interrupt Moderation ayarı otomatik olarak Etkin (Enabled) yapıldı ve sürekli izleniyor."
+                                    : "Ağ kartı Interrupt Moderation (Kesme Yumuşatma) ayarı Etkin doğrulandı; ileride kapanırsa otomatik onarılır."
+                                  : smartLag.interrupt_mod_state === "fixed"
+                                    ? "Disabled NIC Interrupt Moderation was automatically healed to Enabled and is continuously monitored."
+                                    : "NIC Interrupt Moderation verified Enabled; automatically restored if ever disabled."
+                              }
+                            >
+                              {smartLag.interrupt_mod_state === "fixed"
+                                ? (lang === "tr" ? "✓ NIC IntMod Onarıldı" : "✓ NIC IntMod Healed")
+                                : (lang === "tr" ? "✓ NIC Interrupt Mod" : "✓ NIC Interrupt Mod")}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {isRunningTunnel && smartLag.last_auto_heal_action && (
+                        <div
+                          className="smartlag-autoheal-note"
+                          role="status"
+                          title={smartLag.last_auto_heal_action}
+                        >
+                          <span className="autoheal-badge">
+                            {lang === "tr"
+                              ? `🛡 Otonom Onarım #${smartLag.auto_heal_count}`
+                              : `🛡 Auto-Heal #${smartLag.auto_heal_count}`}
+                          </span>
+                          <span className="autoheal-text">{smartLag.last_auto_heal_action}</span>
                         </div>
                       )}
 
@@ -4313,7 +4584,7 @@ export default function App() {
                 <span style={{ fontSize: 16 }}>🚀</span>
                 <h3 className="modal-title">
                   {t.releaseNotesTitle(
-                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.8.2"
+                    justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.9.0"
                   )}
                 </h3>
               </div>
@@ -4322,7 +4593,7 @@ export default function App() {
             <div className="modal-body" style={{ maxHeight: "320px", overflowY: "auto", padding: "14px 16px" }}>
               <div className="release-notes-list">
                 {(() => {
-                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.8.2";
+                  const targetVer = justUpdatedVersion || updateInfo?.latest_version || updateInfo?.current_version || "0.9.0";
                   const notesText = updateInfo?.release_notes?.trim();
 
                   if (notesText && notesText.length > 0) {

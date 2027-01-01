@@ -554,6 +554,7 @@ mod tests {
             ],
             custom_exes: vec!["curl.exe".into()],
             desync_params: DesyncParams::default(),
+            domain_overrides: Vec::new(),
             log_file: None,
             sidecar_mode: false,
             dynamic_domains: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),

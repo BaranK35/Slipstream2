@@ -12,8 +12,11 @@
 //! - Operations are serialized via `SMARTLAG_OP`; concurrent `rescan()` clicks return the
 //!   current status immediately via `try_lock()`.
 
+pub mod auto_heal;
+pub mod bg_shaper;
 pub mod blackbox;
 pub mod etw_net;
+pub mod fec;
 pub mod fleet;
 pub mod gamewatch;
 pub mod packet;
@@ -24,6 +27,8 @@ pub mod tunnel;
 pub mod tweaks;
 pub mod wintun;
 
+use auto_heal::{AutoHealTickInput, AutoHealer};
+use bg_shaper::BgUploadShaper;
 use blackbox::{BlackboxRecorder, BlackboxStatusView};
 use fleet::{FleetCatalog, Prefix24, SubnetRole};
 use gamewatch::{GameWatchSnapshot, GameWatcher};
@@ -88,9 +93,39 @@ pub struct SmartLagStatus {
     pub current_region: Option<String>,
     pub detected_game: Option<String>,
     pub active_server_ip: Option<String>,
+    #[serde(default)]
+    pub server_region_label: Option<String>,
+    #[serde(default)]
+    pub server_is_non_eu: bool,
+    #[serde(default)]
+    pub server_ping_icmp_blocked: bool,
+    #[serde(default)]
+    pub high_ping_warning: Option<String>,
+    #[serde(default)]
+    pub heist_advisor_tip: Option<String>,
     pub routed_subnets_count: usize,
     pub packets_accelerated: u64,
     pub anti_stutter_active: bool,
+    #[serde(default)]
+    pub fec_active: bool,
+    #[serde(default)]
+    pub fec_recovered_packets: u64,
+    #[serde(default)]
+    pub active_mtu: u16,
+    #[serde(default)]
+    pub bg_shaper_active: bool,
+    #[serde(default)]
+    pub bg_shaper_cap_mbps: f32,
+    #[serde(default)]
+    pub bg_shaper_blocked_bursts: u64,
+    #[serde(default)]
+    pub storm_shield_active: bool,
+    #[serde(default)]
+    pub auto_heal_count: u32,
+    #[serde(default)]
+    pub last_auto_heal_action: Option<String>,
+    #[serde(default)]
+    pub interrupt_mod_state: String, // "enabled" | "fixed" | "disabled" | "unsupported"
     pub robrun_tip: bool,
     pub routes: Vec<RouteView>,
     pub blackbox: BlackboxStatusView,
@@ -119,9 +154,24 @@ impl Default for SmartLagStatus {
             current_region: None,
             detected_game: None,
             active_server_ip: None,
+            server_region_label: None,
+            server_is_non_eu: false,
+            server_ping_icmp_blocked: false,
+            high_ping_warning: None,
+            heist_advisor_tip: None,
             routed_subnets_count: 0,
             packets_accelerated: 0,
             anti_stutter_active: false,
+            fec_active: false,
+            fec_recovered_packets: 0,
+            active_mtu: fec::WARP_INNER_MTU,
+            bg_shaper_active: false,
+            bg_shaper_cap_mbps: 18.0,
+            bg_shaper_blocked_bursts: 0,
+            storm_shield_active: false,
+            auto_heal_count: 0,
+            last_auto_heal_action: None,
+            interrupt_mod_state: String::new(),
             robrun_tip: false,
             routes: Vec::new(),
             blackbox: BlackboxStatusView {
@@ -169,6 +219,8 @@ struct SmartLagRuntime {
     last_gw_snap: Mutex<GameWatchSnapshot>,
     live_etw_game_ip: Mutex<Option<(Ipv4Addr, std::time::Instant)>>,
     blackbox: Mutex<Option<BlackboxRecorder>>,
+    bg_shaper: Mutex<Option<BgUploadShaper>>,
+    auto_healer: Mutex<AutoHealer>,
 }
 
 static SMARTLAG_OP: Mutex<()> = Mutex::new(());
@@ -724,13 +776,15 @@ fn evaluate_game_and_relay_prefixes(
                 if idx > 0 {
                     thread::sleep(Duration::from_millis((idx as u64) * 35));
                 }
-                let direct = probe::ping_physical(phys_ip, probe_ip, 3, 500);
+                let effective_probe_ip = fleet::roblox_probe_edge_for_ip(probe_ip).unwrap_or(probe_ip);
+                let direct = probe::ping_physical(phys_ip, effective_probe_ip, 3, 500);
                 let (tunnel, pmtu_ok) = if tunnel_healthy {
                     if let Some(dp) = dp_ref {
-                        let small = dp.probe_in_tunnel(probe_ip, 36, 3, 550);
-                        // PMTU gate: exact unfragmented INNER_MTU (28B IP/ICMP + 1252B payload = 1280B)
+                        let small = dp.probe_in_tunnel(effective_probe_ip, 36, 3, 550);
+                        // PMTU gate: exact unfragmented active inner MTU (`1400B` on TR-VPS, `1280B` on WARP)
+                        let pmtu_payload = (dp.active_inner_mtu() as usize).saturating_sub(28);
                         let pmtu = dp
-                            .probe_in_tunnel(probe_ip, 1252, 2, 650)
+                            .probe_in_tunnel(effective_probe_ip, pmtu_payload, 2, 650)
                             .map(|st| st.samples > 0)
                             .unwrap_or(false);
                         (small, pmtu)
@@ -827,7 +881,17 @@ fn build_status_snapshot(rt: &SmartLagRuntime) -> SmartLagStatus {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    let (dp_stats, active_ep, pop_ingress_ms, active_prov, standby_info) = {
+    let (
+        dp_stats,
+        active_ep,
+        pop_ingress_ms,
+        active_prov,
+        standby_info,
+        fec_active,
+        fec_recovered_packets,
+        active_mtu,
+        storm_shield_active,
+    ) = {
         let dp_guard = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
         if let Some(dp) = dp_guard.as_ref() {
             (
@@ -837,32 +901,108 @@ fn build_status_snapshot(rt: &SmartLagRuntime) -> SmartLagStatus {
                 dp.active_provider().unwrap_or_default().to_string(),
                 dp.standby_provider_and_endpoint()
                     .map(|(p, _ep)| p.to_string()),
+                dp.active_fec_enabled(),
+                dp.fec_recovered_rx(),
+                dp.active_inner_mtu(),
+                dp.is_storm_mode(),
             )
         } else {
-            (Default::default(), None, None, String::new(), None)
+            (
+                Default::default(),
+                None,
+                None,
+                String::new(),
+                None,
+                false,
+                0,
+                fec::WARP_INNER_MTU,
+                false,
+            )
         }
     };
 
-    let bb_view = rt
+    let bg_stats = rt
+        .bg_shaper
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.stats())
+        .unwrap_or_default();
+
+    let (auto_heal_count, last_auto_heal_action, learned_cap_kbps) = {
+        let ah = rt.auto_healer.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            ah.total_heals(),
+            ah.last_heal_reason(),
+            ah.current_cap_kbps(),
+        )
+    };
+    let bg_shaper_cap_mbps = if bg_stats.active {
+        ((bg_stats.cap_kbps as f32) / 100.0).round() / 10.0
+    } else {
+        ((learned_cap_kbps as f32) / 100.0).round() / 10.0
+    };
+
+    let (bb_view, bb_icmp_blocked, bb_advisor_tip) = rt
         .blackbox
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .map(|bb| bb.status_view())
-        .unwrap_or_default();
+        .map(|bb| {
+            let (_, _, icmp_blk) = bb.latest_probe_snapshot();
+            (bb.status_view(), icmp_blk, bb.heist_advisor_tip(gw_snap.is_robrun))
+        })
+        .unwrap_or_else(|| (Default::default(), false, None));
 
     let is_backbone = rt.mode_is_backbone.load(Ordering::SeqCst) && active_ep.is_some();
+    let etw_ip = current_etw_pinned_ip(rt);
+    let observed_ip = pick_observed_primary_server_ip(&gw_snap, etw_ip).unwrap_or(active_target);
+    let server_geo = fleet::lookup_or_queue_server_geo(observed_ip);
+    let is_other_game = gw_snap
+        .detected_game
+        .as_deref()
+        .map(|g| !g.eq_ignore_ascii_case("ROB RUN"))
+        .unwrap_or(false);
+    let server_is_non_eu = server_geo.as_ref().map(|g| !g.is_eu).unwrap_or(false);
+    let server_region_label = server_geo
+        .as_ref()
+        .map(|g| g.label_tr.clone())
+        .or_else(|| {
+            if is_other_game {
+                None
+            } else {
+                gw_snap.current_region.clone()
+            }
+        });
+    let high_ping_warning = if server_is_non_eu {
+        let game_label = gw_snap.detected_game.as_deref().unwrap_or("Oyun");
+        let loc = server_region_label
+            .as_deref()
+            .unwrap_or("Avrupa Dışı");
+        Some(format!(
+            "⚠️ {game_label} sizi Avrupa dışı sunucuya ({loc} · {observed_ip}) bağladı! Yüksek ping sunucu bölgesinden kaynaklanıyor — düşük ping için Avrupa (EU) sunucusuna yeniden bağlanın."
+        ))
+    } else {
+        None
+    };
 
-    let (smart_ping_ms, jitter_ms) = if is_backbone {
+    let (smart_ping_ms, jitter_ms) = if is_backbone && !bb_icmp_blocked {
         let samples = rt.recent_rtts.lock().unwrap_or_else(|e| e.into_inner());
         let (med, jit) = compute_median_and_jitter(&samples);
         let fallback_jit = *rt.last_jitter_ms.lock().unwrap_or_else(|e| e.into_inner());
         (med, jit.or(fallback_jit))
+    } else if is_backbone {
+        let fallback_jit = *rt.last_jitter_ms.lock().unwrap_or_else(|e| e.into_inner());
+        (None, fallback_jit)
     } else {
         (None, None)
     };
 
-    let direct_ping_ms = *rt.last_direct_ms.lock().unwrap_or_else(|e| e.into_inner());
+    let direct_ping_ms = if bb_icmp_blocked {
+        None
+    } else {
+        *rt.last_direct_ms.lock().unwrap_or_else(|e| e.into_inner())
+    };
     let ping_saved_ms = match (direct_ping_ms, smart_ping_ms) {
         (Some(d), Some(s)) => (d as i32) - (s as i32),
         _ => 0,
@@ -874,7 +1014,6 @@ fn build_status_snapshot(rt: &SmartLagRuntime) -> SmartLagStatus {
     };
 
     // Build sorted per-/24 RouteView table
-    let etw_ip = current_etw_pinned_ip(rt);
     let mut route_views: Vec<RouteView> = {
         let tel = rt.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         let rm = rt.routes.lock().unwrap_or_else(|e| e.into_inner());
@@ -979,10 +1118,25 @@ fn build_status_snapshot(rt: &SmartLagRuntime) -> SmartLagStatus {
         burst_absorbed_packets: dp_stats.burst_absorbed_packets,
         current_region: gw_snap.current_region,
         detected_game: gw_snap.detected_game,
-        active_server_ip: Some(active_target.to_string()),
+        active_server_ip: Some(observed_ip.to_string()),
+        server_region_label,
+        server_is_non_eu,
+        server_ping_icmp_blocked: bb_icmp_blocked,
+        high_ping_warning,
+        heist_advisor_tip: bb_advisor_tip,
         routed_subnets_count,
         packets_accelerated: dp_stats.packets_accelerated,
         anti_stutter_active: true,
+        fec_active,
+        fec_recovered_packets,
+        active_mtu,
+        bg_shaper_active: bg_stats.active,
+        bg_shaper_cap_mbps,
+        bg_shaper_blocked_bursts: bg_stats.dropped_excess_packets,
+        storm_shield_active,
+        auto_heal_count,
+        last_auto_heal_action,
+        interrupt_mod_state: current_interrupt_mod_status_label(rt.physical_if_index),
         robrun_tip: gw_snap.is_robrun,
         routes: route_views,
         blackbox: bb_view,
@@ -1022,7 +1176,13 @@ fn stop_inner(data_dir: &Path) -> SmartLagStatus {
             crate::diag::join_timeout(jh, Duration::from_secs(2), "smartlag-ctrl");
         }
 
-        // 1.5. Stop 100ms Blackbox Flight Recorder cleanly
+        // 1.5. Stop 100ms Blackbox Flight Recorder & Kernel Upload Isolation Shield cleanly
+        {
+            let mut bg_g = rt.bg_shaper.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut shaper) = bg_g.take() {
+                shaper.stop();
+            }
+        }
         {
             let mut bb_g = rt.blackbox.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mut bb) = bb_g.take() {
@@ -1078,9 +1238,69 @@ fn stop_inner(data_dir: &Path) -> SmartLagStatus {
     off
 }
 
+fn current_interrupt_mod_status_label(physical_if_index: u32) -> String {
+    match tweaks::query_nic_interrupt_moderation(physical_if_index) {
+        tweaks::InterruptModerationState::Enabled => {
+            if INTERRUPT_MOD_AUTO_FIXED.load(Ordering::Relaxed) {
+                "fixed".into()
+            } else {
+                "enabled".into()
+            }
+        }
+        tweaks::InterruptModerationState::Disabled => "disabled".into(),
+        tweaks::InterruptModerationState::Unsupported => "unsupported".into(),
+    }
+}
+
+/// Checks `*InterruptModeration` on the active physical NIC; if `Disabled`, immediately enables it
+/// and waits cleanly (up to 8s) for NIC link renegotiation so subsequent probes/tunnels never fail.
+/// Instant `<0.3ms` no-op whenever already `Enabled` or `Unsupported`.
+fn ensure_interrupt_moderation_guarded(
+    physical_if_index: u32,
+    reason_tag: &str,
+) -> Option<(Ipv4Addr, u32)> {
+    match tweaks::ensure_interrupt_moderation_enabled(physical_if_index) {
+        tweaks::InterruptModerationAction::AlreadyEnabled
+        | tweaks::InterruptModerationAction::Unsupported => None,
+        tweaks::InterruptModerationAction::EnabledNow => {
+            INTERRUPT_MOD_AUTO_FIXED.store(true, Ordering::Relaxed);
+            crate::diag::info(
+                "smartlag",
+                &format!(
+                    "Ağ kartı Interrupt Moderation kapalı algılandı ({reason_tag}); ROB RUN geri atma koruması için otomatik Etkin (Enabled) yapıldı"
+                ),
+            );
+            // Wait up to 8s for NIC link & IPv4 gateway recovery after driver rebind
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(350));
+                if let Ok((ip, idx)) = probe::detect_physical_egress() {
+                    thread::sleep(Duration::from_millis(600));
+                    return Some((ip, idx));
+                }
+            }
+            None
+        }
+        tweaks::InterruptModerationAction::Failed => {
+            crate::diag::warn(
+                "smartlag",
+                &format!(
+                    "Ağ kartı Interrupt Moderation kapalı algılandı ({reason_tag}) ancak otomatik etkinleştirilemedi"
+                ),
+            );
+            None
+        }
+    }
+}
+
+static INTERRUPT_MOD_AUTO_FIXED: AtomicBool = AtomicBool::new(false);
+
 fn enter_robrun_standby_locked(data_dir: &Path, engine_dir: &Path) -> SmartLagStatus {
     stop_standby_thread();
     let eu_lock = DESIRED_EU_LOCK.load(Ordering::SeqCst);
+    let initial_im_state = probe::detect_physical_egress()
+        .map(|(_, idx)| current_interrupt_mod_status_label(idx))
+        .unwrap_or_default();
     let standby = SmartLagStatus {
         enabled: true,
         phase: "standby".into(),
@@ -1088,6 +1308,7 @@ fn enter_robrun_standby_locked(data_dir: &Path, engine_dir: &Path) -> SmartLagSt
         robrun_only: true,
         eu_lock_active: eu_lock,
         anti_stutter_active: false,
+        interrupt_mod_state: initial_im_state,
         message: "Sadece ROB RUN modu aktif — ROB RUN açıldığında otomatik devreye girecek."
             .into(),
         ..Default::default()
@@ -1100,7 +1321,21 @@ fn enter_robrun_standby_locked(data_dir: &Path, engine_dir: &Path) -> SmartLagSt
     if let Ok(jh) = thread::Builder::new()
         .name("smartlag-standby".into())
         .spawn(move || {
+            let mut standby_ticks: u32 = 0;
             while !STANDBY_STOP.load(Ordering::Acquire) {
+                // Immediate check on standby start (tick 0) + every 60s (30 × 2s):
+                // if Interrupt Moderation was disabled externally, heal it BEFORE ROB RUN launches!
+                if standby_ticks.is_multiple_of(30) && !gamewatch::is_robrun_process_running() {
+                    if let Ok((_, phys_idx)) = probe::detect_physical_egress() {
+                        if ensure_interrupt_moderation_guarded(phys_idx, "bekleme-koruma").is_some()
+                        {
+                            let mut st = status_lock().lock().unwrap_or_else(|e| e.into_inner());
+                            st.interrupt_mod_state = current_interrupt_mod_status_label(phys_idx);
+                        }
+                    }
+                }
+                standby_ticks = standby_ticks.wrapping_add(1);
+
                 for _ in 0..8 {
                     if STANDBY_STOP.load(Ordering::Acquire) {
                         return;
@@ -1186,12 +1421,22 @@ fn start_active_inner(
     }
 
     // 1. Detect physical NIC egress before creating Wintun
-    let (physical_ip, physical_if_index) = probe::detect_physical_egress().inspect_err(|e| {
+    let (mut physical_ip, mut physical_if_index) = probe::detect_physical_egress().inspect_err(|e| {
         let mut st = status_lock().lock().unwrap_or_else(|e| e.into_inner());
         st.enabled = false;
         st.phase = "error".into();
         st.message = e.clone();
     })?;
+
+    // 1.5. Verify NIC Hardware Interrupt Moderation is Enabled (auto-heals Disabled state left by
+    //      tweak packs like KernelOS that breaks ROB RUN ENet packet pacing & causes rubberbanding).
+    //      Instant <0.3ms no-op when already Enabled; waits cleanly for link recovery if healed.
+    if let Some((new_ip, new_idx)) =
+        ensure_interrupt_moderation_guarded(physical_if_index, "baslangic")
+    {
+        physical_ip = new_ip;
+        physical_if_index = new_idx;
+    }
 
     // 2. Load fleet catalog immediately and refresh from CDN asynchronously in background
     let fleet = Arc::new(Mutex::new(FleetCatalog::load_or_default(data_dir)));
@@ -1223,12 +1468,22 @@ fn start_active_inner(
     let seed_game_rtt = active_seed.as_ref().map(|s| s.game_rtt_ms);
     let seed_jitter = active_seed.as_ref().map(|s| s.jitter_ms);
 
-    // 4. Apply safe, zero-churn reversible kernel anti-stutter tweaks ONCE
-    tweaks::apply_once(data_dir);
+    // 4. Apply safe, zero-churn reversible kernel, NIC TcpAckFrequency=1, USO=disabled & IFEO tweaks ONCE
+    tweaks::apply_once_with_nic(data_dir, physical_if_index);
 
-    // 5. Open or create Wintun session ONCE (NlMtuBytes = 1280)
+    // 5. Open or create Wintun session ONCE with active backbone's verified inner MTU
+    //    (`1400B` on TR-VPS Özel for zero-fragmentation ROB RUN ENet; `1280B` on WARP)
+    let initial_mtu = active_seed
+        .as_ref()
+        .map(|s| s.inner_mtu)
+        .unwrap_or(fec::WARP_INNER_MTU);
     let wintun_dll = engine_dir.join("wintun.dll");
-    let wintun = match WintunSession::open_or_create(&wintun_dll, tun_ip, physical_if_index) {
+    let wintun = match WintunSession::open_or_create(
+        &wintun_dll,
+        tun_ip,
+        physical_if_index,
+        initial_mtu,
+    ) {
         Ok(wt) => wt,
         Err(e) => {
             tweaks::restore(data_dir);
@@ -1284,6 +1539,29 @@ fn start_active_inner(
         initial_target,
     );
 
+    // 6.5. Load persistent AutoHealer learned ceiling & start Kernel Background-Only Upload Isolation Shield
+    //      (gracefully degrades if WinDivert is temporarily locked by a third-party kernel anti-cheat)
+    let auto_healer = AutoHealer::load_or_default(data_dir);
+    let windivert_dll = engine_dir.join("WinDivert.dll");
+    let bg_shaper = match BgUploadShaper::start(
+        &windivert_dll,
+        physical_if_index,
+        auto_healer.current_cap_kbps(),
+    ) {
+        Ok(shaper) => {
+            shaper.set_exempt_game_ip(initial_primary_filter);
+            shaper.set_exempt_game_pids(&initial_gw.active_game_pids);
+            Some(shaper)
+        }
+        Err(e) => {
+            crate::diag::warn(
+                "smartlag",
+                &format!("Arka Plan Upload İzolasyon Kalkanı başlatılamadı (SmartLag normal devam ediyor): {e}"),
+            );
+            None
+        }
+    };
+
     let runtime = Arc::new(SmartLagRuntime {
         data_dir: data_dir.to_path_buf(),
         engine_dir: engine_dir.to_path_buf(),
@@ -1310,6 +1588,8 @@ fn start_active_inner(
         last_gw_snap: Mutex::new(initial_gw.clone()),
         live_etw_game_ip: Mutex::new(None),
         blackbox: Mutex::new(Some(bb_recorder)),
+        bg_shaper: Mutex::new(bg_shaper),
+        auto_healer: Mutex::new(auto_healer),
     });
 
     // 7. Ingest any already-observed ROB RUN hosts, evaluate EU-0 /24s + PMTU gate, install NonEu sinkhole
@@ -1358,8 +1638,30 @@ fn sync_blackbox_from_runtime(
             .map(|(p, ep)| format!("{p} ({ep})"))
             .unwrap_or_else(|| "Yok".into())
     };
+    let bg_stats = rt
+        .bg_shaper
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.stats())
+        .unwrap_or_default();
+    let (ah_count, ah_last, ah_storm) = {
+        let ah = rt.auto_healer.lock().unwrap_or_else(|e| e.into_inner());
+        (ah.total_heals(), ah.last_heal_reason(), ah.is_storm_active())
+    };
     let bb_g = rt.blackbox.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref bb) = *bb_g {
+        bb.update_shield_telemetry(
+            bg_stats.active,
+            bg_stats.cap_kbps,
+            bg_stats.shaped_packets,
+            bg_stats.dropped_excess_packets,
+            bg_stats.bypassed_game_packets,
+            bg_stats.lso_split_packets,
+            ah_storm,
+            ah_count,
+            ah_last,
+        );
         bb.update_context(
             gw_snap.detected_game.clone(),
             gw_snap.active_game_pids.clone(),
@@ -1379,6 +1681,7 @@ fn sync_blackbox_from_runtime(
 fn controller_loop(rt: Arc<SmartLagRuntime>) {
     let mut tick: u32 = 0;
     let mut robrun_absent_ticks: u32 = 0;
+    let mut pending_im_repair = false;
 
     while !rt.stop_flag.load(Ordering::Relaxed) {
         for _ in 0..CONTROLLER_SLEEP_STEPS {
@@ -1574,32 +1877,139 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
             pick_active_target_ip(&gw_snap, &fl, &rm, etw_ip)
         };
         let primary_filter_ip = pick_observed_primary_server_ip(&gw_snap, etw_ip);
-        *rt.active_target_ip.lock().unwrap_or_else(|e| e.into_inner()) = target_ip;
+        {
+            let mut prev_t = rt.active_target_ip.lock().unwrap_or_else(|e| e.into_inner());
+            if Prefix24::from_ip(*prev_t) != Prefix24::from_ip(target_ip) {
+                rt.recent_rtts.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                *rt.last_direct_ms.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            *prev_t = target_ip;
+        }
         {
             let dp_guard = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
             if let Some(dp) = dp_guard.as_ref() {
                 dp.set_primary_server_ip(primary_filter_ip.unwrap_or(Ipv4Addr::UNSPECIFIED));
             }
         }
+        // Layer 5: Keep all active game PIDs & non-ROB-RUN direct game servers dynamically exempt from upload pacing
+        if let Some(ref shaper) = *rt.bg_shaper.lock().unwrap_or_else(|e| e.into_inner()) {
+            shaper.set_exempt_game_ip(primary_filter_ip);
+            shaper.set_exempt_game_pids(&gw_snap.active_game_pids);
+        }
 
-        let (bb_dir_ms, bb_tun_ms) = {
+        // 4.5. Surgical Closed-Loop Autonomous Self-Healing v2 tick (Layer 7)
+        {
+            let (gw_losses, isp_losses, isp_spike_ms, _recent_rx_gap, _recent_nic_tx, _battle_flow) =
+            {
+                let bb_g = rt.blackbox.lock().unwrap_or_else(|e| e.into_inner());
+                bb_g.as_ref()
+                    .map(|bb| bb.latest_auto_heal_signals())
+                    .unwrap_or((0, 0, 0, 0, 0, false))
+            };
+            let bg_stats = rt
+                .bg_shaper
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|s| s.stats())
+                .unwrap_or_default();
+            let (fec_en, fec_recov, fec_unrec, rx_pkts, tx_errs) = {
+                let dp_g = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
+                dp_g.as_ref()
+                    .map(|dp| dp.peek_auto_heal_telemetry())
+                    .unwrap_or((false, 0, 0, 0, 0))
+            };
+            let action = {
+                let mut ah = rt.auto_healer.lock().unwrap_or_else(|e| e.into_inner());
+                ah.tick(AutoHealTickInput {
+                    elapsed_tick_secs: 3,
+                    fec_enabled: fec_en,
+                    fec_recovered_total: fec_recov,
+                    fec_unrecovered_total: fec_unrec,
+                    rx_packets_total: rx_pkts,
+                    tx_send_errors_total: tx_errs,
+                    gw_losses,
+                    isp_losses,
+                    isp_spike_ms,
+                    bg_shaper_active: bg_stats.active,
+                    bg_paced_bytes_total: bg_stats.paced_bytes,
+                    bg_drops_total: bg_stats.dropped_excess_packets,
+                })
+            };
+            if let Some(new_cap) = action.new_bg_cap_kbps {
+                if let Some(ref shaper) = *rt.bg_shaper.lock().unwrap_or_else(|e| e.into_inner()) {
+                    shaper.set_cap_kbps(new_cap);
+                }
+            }
+            if action.storm_mode_changed {
+                let dp_g = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(dp) = dp_g.as_ref() {
+                    dp.set_storm_mode(action.storm_mode_active);
+                }
+            }
+            if let Some(ref reason) = action.reason_tr {
+                crate::diag::info("smartlag", &format!("Otonom Öz-Onarım v2: {reason}"));
+            } else if action.storm_mode_changed && !action.storm_mode_active {
+                crate::diag::info(
+                    "smartlag",
+                    "Hat 60 sn boyunca tamamen temiz; 3x FEC Fırtına Kalkanı normal 2x (+3ms) moduna döndü",
+                );
+            }
+        }
+
+        // 4.6. Periodic NIC Interrupt Moderation Guard (every ~60s or queued after active match):
+        //      Pure Win32 <0.3ms registry check; auto-enables if any external tool/update turns it
+        //      off — strictly waiting until no active match is pinned so gameplay is NEVER dropped!
+        if tick.is_multiple_of(24) || pending_im_repair {
+            if tweaks::query_nic_interrupt_moderation(rt.physical_if_index)
+                == tweaks::InterruptModerationState::Disabled
+            {
+                let is_pinned = {
+                    let dp_g = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
+                    any_game_flow_currently_pinned(&rt, &gw_snap, dp_g.as_ref())
+                };
+                if is_pinned {
+                    if !pending_im_repair {
+                        pending_im_repair = true;
+                        crate::diag::warn(
+                            "smartlag",
+                            "Ağ kartı Interrupt Moderation kapalı algılandı; aktif maç bitince otomatik Etkin (Enabled) yapılacak",
+                        );
+                    }
+                } else {
+                    pending_im_repair = false;
+                    let _ = ensure_interrupt_moderation_guarded(
+                        rt.physical_if_index,
+                        "otonom-izleme",
+                    );
+                }
+            } else {
+                pending_im_repair = false;
+            }
+        }
+
+        let (bb_dir_ms, bb_tun_ms, bb_icmp_blocked) = {
             let bb_g = rt.blackbox.lock().unwrap_or_else(|e| e.into_inner());
             bb_g.as_ref()
                 .map(|bb| bb.latest_probe_snapshot())
-                .unwrap_or((None, None))
+                .unwrap_or((None, None, false))
         };
-        if let Some(d_ms) = bb_dir_ms {
+        if bb_icmp_blocked {
+            *rt.last_direct_ms.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            rt.recent_rtts.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        } else if let Some(d_ms) = bb_dir_ms {
             *rt.last_direct_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(d_ms);
         }
 
-        if rt.mode_is_backbone.load(Ordering::SeqCst) {
+        if rt.mode_is_backbone.load(Ordering::SeqCst) && !bb_icmp_blocked {
             let sample_ms = if let Some(t_ms) = bb_tun_ms {
                 Some(t_ms)
             } else {
                 let dp_guard = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
+                let probe_ip = fleet::roblox_probe_edge_for_ip(target_ip).unwrap_or(target_ip);
                 dp_guard
                     .as_ref()
-                    .and_then(|dp| dp.probe_in_tunnel(target_ip, 32, 1, 500))
+                    .and_then(|dp| dp.probe_in_tunnel(probe_ip, 32, 1, 500))
                     .map(|st| st.median_ms)
             };
             if let Some(ms) = sample_ms {
@@ -1609,8 +2019,9 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
                     rtts.remove(0);
                 }
             }
-        } else if bb_dir_ms.is_none() && tick.is_multiple_of(5) {
-            if let Some(st) = probe::ping_physical(rt.physical_ip, target_ip, 2, 450) {
+        } else if !bb_icmp_blocked && bb_dir_ms.is_none() && tick.is_multiple_of(5) {
+            let probe_ip = fleet::roblox_probe_edge_for_ip(target_ip).unwrap_or(target_ip);
+            if let Some(st) = probe::ping_physical(rt.physical_ip, probe_ip, 2, 450) {
                 *rt.last_direct_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(st.median_ms);
             }
         }
@@ -2473,23 +2884,31 @@ mod tests {
         let st = start(&guard.data_dir, &eng_dir, true, false).expect("SmartLag v2 start");
         assert_eq!(st.mode, "smart-backbone");
 
+        let active_mtu = st.active_mtu.max(1280) as usize;
+        let exact_payload = active_mtu - 28;
+        let over_payload = exact_payload + 48;
+        println!(
+            "[L5] Active provider={} ep={} fec={} active_mtu={}B",
+            st.active_provider, st.active_endpoint, st.fec_active, active_mtu
+        );
+
         let target = Ipv4Addr::new(178, 107, 12, 77);
-        // 1200B payload + 28B IP/ICMP = 1228B <= 1280B MTU -> must succeed with DF=1
+        // 1200B payload + 28B IP/ICMP = 1228B <= active_mtu -> must succeed with DF=1
         let (ok_1200, rtt_1200) = os_icmp_echo(target, 1200, true, 1000);
         println!("[L5] DF=1 1200B -> status={ok_1200} rtt={rtt_1200}ms");
-        assert_eq!(ok_1200, 0, "DF=1 1200B echo must succeed under MTU 1280");
+        assert_eq!(ok_1200, 0, "DF=1 1200B echo must succeed under MTU {active_mtu}");
 
-        // 1252B payload + 28B IP/ICMP = 1280B == INNER_MTU -> exact boundary must succeed with DF=1
-        let (ok_1252, rtt_1252) = os_icmp_echo(target, 1252, true, 1000);
-        println!("[L5] DF=1 1252B (exact 1280B MTU) -> status={ok_1252} rtt={rtt_1252}ms");
-        assert_eq!(ok_1252, 0, "DF=1 1252B (exact 1280B IPv4) echo must succeed");
+        // Exact active MTU boundary (e.g. 1372B payload = 1400B on TR-VPS, or 1252B = 1280B on WARP)
+        let (ok_exact, rtt_exact) = os_icmp_echo(target, exact_payload, true, 1000);
+        println!("[L5] DF=1 {exact_payload}B (exact {active_mtu}B MTU) -> status={ok_exact} rtt={rtt_exact}ms");
+        assert_eq!(ok_exact, 0, "DF=1 {exact_payload}B (exact {active_mtu}B IPv4) echo must succeed");
 
-        // 1300B payload + 28B IP/ICMP = 1328B > 1280B MTU -> must return IP_PACKET_TOO_BIG (11009) cleanly
-        let (big_1300, _) = os_icmp_echo(target, 1300, true, 1000);
-        println!("[L5] DF=1 1300B -> status={big_1300} (expected 11009 IP_PACKET_TOO_BIG)");
+        // Over active MTU -> must return IP_PACKET_TOO_BIG (11009) cleanly
+        let (big_over, _) = os_icmp_echo(target, over_payload, true, 1000);
+        println!("[L5] DF=1 {over_payload}B -> status={big_over} (expected 11009 IP_PACKET_TOO_BIG)");
         assert_eq!(
-            big_1300, 11009,
-            "DF=1 1300B echo must trigger IP_PACKET_TOO_BIG (11009), got {big_1300}"
+            big_over, 11009,
+            "DF=1 {over_payload}B echo must trigger IP_PACKET_TOO_BIG (11009), got {big_over}"
         );
 
         let _ = stop(&guard.data_dir);
@@ -2572,5 +2991,542 @@ mod tests {
         assert!(txt.contains("modem_gw"), "Modem gateway section must be present");
         assert!(txt.contains("iss_ilk_hop"), "ISP first hop section must be present");
         assert!(txt.contains("SLIPSTREAM DPI / DNS"), "Slipstream forensic section must be present");
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_l7_wintun_inbound_mtu_and_wg_loss() {
+        let (guard, eng_dir) = LiveTestGuard::new("l7");
+        let st = start(&guard.data_dir, &eng_dir, true, false).expect("SmartLag start");
+        assert_eq!(st.active_provider, "TR-VPS Özel");
+        assert!(st.fec_active, "TR-VPS Özel must activate Zero-Latency UDP FEC Relay (:27090)");
+        assert_eq!(st.active_mtu, 1400, "TR-VPS Özel must negotiate 1400B ENet MTU");
+        assert!(
+            st.active_endpoint.ends_with(":27090"),
+            "Expected FEC endpoint :27090, got {}",
+            st.active_endpoint
+        );
+
+        let wt_if = WintunSession::find_existing_if_index().expect("wintun if_index");
+        // Route 10.77.0.1/32 (TR-VPS wg-smartlag inner IP) strictly through Wintun for this test
+        let _ = std::process::Command::new("route")
+            .args(["ADD", "10.77.0.1", "MASK", "255.255.255.255", "172.16.0.1", "IF", &wt_if.to_string(), "METRIC", "1"])
+            .output();
+
+        let sock = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind udp");
+        sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let target: std::net::SocketAddr = "10.77.0.1:27097".parse().unwrap();
+
+        // 1) Request TR-VPS (10.77.0.1:27097) to send back exact IPv4 total lengths
+        //    [120, 650, 1200, 1252, 1280, 1300, 1340, 1372, 1380] to test whether Windows Wintun
+        //    (NlMtuBytes = 1280) accepts or SILENTLY DROPS >1280B inbound UDP packets!
+        let mut buf = vec![0u8; 4096];
+        for df in [1u8, 0u8] {
+            println!("--- Testing Inbound UDP through TR-VPS wg-smartlag (mtu 1400) -> Wintun (NlMtuBytes 1400) [DF={df}] ---");
+            for &ip_len in &[120usize, 650, 1200, 1280, 1340, 1380, 1400] {
+                let udp_payload = ip_len - 28;
+                let mut got = 0usize;
+                for trial in 0..3u32 {
+                    let req = format!("SIZE:{udp_payload}:{df}:{trial}");
+                    let _ = sock.send_to(req.as_bytes(), target);
+                    if let Ok((n, _)) = sock.recv_from(&mut buf) {
+                        if n == udp_payload {
+                            got += 1;
+                        }
+                    }
+                }
+                println!("[L7-MTU df={df}] Inbound IPv4={ip_len}B (UDP payload={udp_payload}B) -> received {got}/3");
+            }
+        }
+
+        // 2) Send 2,000 packets in 200 bursts of 10x1200B back-to-back every 50ms
+        //    THROUGH TunnelDataPlane (Wintun -> boringtun -> TR-VPS wg-smartlag -> boringtun -> Wintun)
+        //    AND run concurrent 1Hz `probe_in_tunnel` (exact Blackbox load!) to reproduce `wg_estimated_loss_pct`!
+        let _ = sock.set_nonblocking(true);
+        let mut sent_ok = 0usize;
+        let mut rx_ok = 0usize;
+        let mut rx_seen = std::collections::HashSet::with_capacity(2048);
+        let burst_t0 = std::time::Instant::now();
+        let mut seq: u32 = 0;
+        let mut last_probe_s = 0u64;
+        for b in 0..200u64 {
+            let target_t = Duration::from_millis(b * 50);
+            while burst_t0.elapsed() < target_t {
+                while let Ok((n, _)) = sock.recv_from(&mut buf) {
+                    if n >= 8 && &buf[0..4] == b"BST:" {
+                        let rseq = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                        if rx_seen.insert(rseq) {
+                            rx_ok += 1;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Concurrent 1Hz probe_in_tunnel just like Blackbox!
+            let cur_s = burst_t0.elapsed().as_secs();
+            if cur_s > last_probe_s {
+                last_probe_s = cur_s;
+                let g = runtime_lock().lock().unwrap();
+                if let Some(rt) = g.as_ref() {
+                    if let Ok(d) = rt.dataplane.read() {
+                        if let Some(dp) = d.as_ref() {
+                            let _ = dp.probe_in_tunnel(Ipv4Addr::new(178, 107, 12, 7), 32, 1, 500);
+                        }
+                    }
+                }
+            }
+            for _ in 0..10 {
+                let mut pkt = [0u8; 24];
+                pkt[0..4].copy_from_slice(b"BST:");
+                pkt[4..8].copy_from_slice(&seq.to_be_bytes());
+                pkt[8..12].copy_from_slice(&1200u32.to_be_bytes());
+                if sock.send_to(&pkt, target).is_ok() {
+                    sent_ok += 1;
+                }
+                seq += 1;
+            }
+        }
+        let drain_end = std::time::Instant::now() + Duration::from_millis(1500);
+        while std::time::Instant::now() < drain_end {
+            while let Ok((n, _)) = sock.recv_from(&mut buf) {
+                if n >= 8 && &buf[0..4] == b"BST:" {
+                    let rseq = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    if rx_seen.insert(rseq) {
+                        rx_ok += 1;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let micro = {
+            let g = runtime_lock().lock().unwrap();
+            g.as_ref().and_then(|rt| rt.dataplane.read().ok().and_then(|d| d.as_ref().map(|dp| dp.take_micro_telemetry())))
+        };
+        println!(
+            "[L7-BURST-WG] 200x10=2000 burst (1200B RX) + 1Hz probe_in_tunnel: sent={sent_ok} rx={rx_ok}/2000 (loss={:.2}%) | micro={:?}",
+            (2000 - rx_ok) as f64 / 20.0,
+            micro
+        );
+        assert_eq!(rx_ok, 2000, "FEC-protected 2000-pkt burst must achieve 100% delivery");
+        let m = micro.expect("micro telemetry");
+        assert!(m.fec_enabled, "FEC must remain enabled");
+        assert!(m.fec_dups_suppressed_rx > 100, "Staggered Copy #2 frames must be arriving & deduplicated cleanly, got {}", m.fec_dups_suppressed_rx);
+        assert_eq!(m.tx_send_errors, 0, "Zero TX send errors allowed");
+        assert_eq!(m.wg_estimated_loss_pct, 0.0, "Zero WG loss allowed under FEC");
+        let _ = std::process::Command::new("route").args(["DELETE", "10.77.0.1"]).output();
+        let _ = stop(&guard.data_dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_l8_bg_shaper_defeats_150mbps_flood() {
+        let (guard, eng_dir) = LiveTestGuard::new("l8");
+        let st = start(&guard.data_dir, &eng_dir, true, false).expect("SmartLag v0.9.2 start");
+        println!(
+            "[L8] Started: provider={} ep={} fec={} bg_shaper={} cap={:.1}Mbps",
+            st.active_provider,
+            st.active_endpoint,
+            st.fec_active,
+            st.bg_shaper_active,
+            st.bg_shaper_cap_mbps
+        );
+        assert_eq!(st.active_provider, "TR-VPS Özel");
+        assert!(st.fec_active, "FEC must be active on TR-VPS :27090");
+        assert!(
+            st.bg_shaper_active,
+            "Kernel Background Upload Isolation Shield must be active!"
+        );
+
+        // 1) Blast a 150 Mbps background UDP upload flood (1400B packets to 1.1.1.2:44444)
+        //    from a SEPARATE OS process (distinct non-game, non-Slipstream PID — just like
+        //    a real background browser / uploader!) — the EXACT flood that previously caused
+        //    91.11% packet loss on Türk Telekom Fiber!
+        let py_flood_script = concat!(
+            "import socket, time\n",
+            "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n",
+            "p = b'Z' * 1400\n",
+            "dst = ('1.1.1.2', 44444)\n",
+            "t0 = time.perf_counter()\n",
+            "n = 0\n",
+            "while time.perf_counter() - t0 < 12.0:\n",
+            "    for _ in range(14):\n",
+            "        try: s.sendto(p, dst)\n",
+            "        except OSError: pass\n",
+            "        n += 1\n",
+            "    exp = n / 13400.0\n",
+            "    el = time.perf_counter() - t0\n",
+            "    if exp > el + 0.0005:\n",
+            "        time.sleep(min(exp - el, 0.005))\n",
+        );
+        let mut flood_child = std::process::Command::new("python")
+            .args(["-c", py_flood_script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn external python 150Mbps UDP flood process");
+
+        // Give flood 450ms to saturate queue & engage shaper
+        thread::sleep(Duration::from_millis(450));
+
+        // 2) Simultaneously ping ROB RUN EU-0 server (178.107.12.77) through TR-VPS FEC tunnel
+        //    AND physical ping TR-VPS (89.144.10.75) to prove ZERO ISP upload policer drops!
+        let target = Ipv4Addr::new(178, 107, 12, 77);
+        let mut rtts = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let (status, rtt) = os_icmp_echo(target, 64, false, 1000);
+            if status == 0 {
+                rtts.push(rtt);
+            }
+            thread::sleep(Duration::from_millis(45));
+        }
+
+        // Also test real HTTPS request while shaper + flood are running (must not hang or break!)
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("reqwest client");
+        let cdn_resp = http
+            .head("https://gcore-cdn-game-public.rob-run.kefir.games/prod/config.json")
+            .send()
+            .expect("HTTPS request during bg_shaper + flood must succeed");
+        assert!(cdn_resp.status().is_success(), "HTTPS status={}", cdn_resp.status());
+
+        let _ = flood_child.kill();
+        let _ = flood_child.wait();
+
+        let shaper_stats = runtime_lock()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|rt| rt.bg_shaper.lock().unwrap().as_ref().map(|s| s.stats()))
+            .unwrap_or_default();
+
+        rtts.sort_unstable();
+        let ok = rtts.len();
+        let med_rtt = rtts.get(ok / 2).copied().unwrap_or(999);
+        let max_rtt = rtts.last().copied().unwrap_or(999);
+        println!(
+            "[L8-150Mbps-FLOOD] Game tunnel pings: {ok}/60 (loss={:.2}%, med={med_rtt}ms, max={max_rtt}ms) | shaper: shaped={} drops={} bypassed={} lso_splits={} paced_MB={:.2}",
+            (60 - ok) as f64 / 0.6,
+            shaper_stats.shaped_packets,
+            shaper_stats.dropped_excess_packets,
+            shaper_stats.bypassed_game_packets,
+            shaper_stats.lso_split_packets,
+            shaper_stats.paced_bytes as f64 / (1024.0 * 1024.0)
+        );
+
+        assert!(
+            shaper_stats.shaped_packets >= 200 && shaper_stats.dropped_excess_packets >= 200,
+            "BgUploadShaper must intercept & throttle the external 150 Mbps flood: {shaper_stats:?}"
+        );
+        assert_eq!(
+            ok, 60,
+            "Game tunnel MUST achieve 60/60 (0.00% loss) even during a 150 Mbps background flood! Got {ok}/60"
+        );
+        assert!(
+            med_rtt < 65,
+            "Game tunnel median RTT must stay flat (<65ms) during 150 Mbps flood, got {med_rtt}ms"
+        );
+
+        let _ = stop(&guard.data_dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_l9_post_loot_10_layer_torture() {
+        let (guard, eng_dir) = LiveTestGuard::new("l9");
+
+        // Pre-seed a poisoned v1 `smart_lag_autotune.json` stuck at 7000 Kbps (exact v0.9.2 bug!)
+        std::fs::write(
+            guard.data_dir.join("smart_lag_autotune.json"),
+            r#"{"cap_kbps":7000,"updated_unix":1700000000}"#,
+        )
+        .expect("write poisoned v1 autotune");
+
+        let st = start(&guard.data_dir, &eng_dir, true, false).expect("SmartLag v0.9.3 start");
+        println!(
+            "[L9] Started v0.9.3: provider={} ep={} mtu={} fec={} storm={} bg_shaper={} cap={:.1}Mbps",
+            st.active_provider,
+            st.active_endpoint,
+            st.active_mtu,
+            st.fec_active,
+            st.storm_shield_active,
+            st.bg_shaper_active,
+            st.bg_shaper_cap_mbps
+        );
+
+        // Layer 7 check: poisoned 7.0 Mbps v1 autotune MUST auto-reset to 18.0 Mbps & storm OFF!
+        assert_eq!(st.active_provider, "TR-VPS Özel");
+        assert!(st.fec_active, "In-Order FEC +3ms must be active on :27090");
+        assert!(!st.storm_shield_active, "3x Storm Shield must start OFF (never false-latched)");
+        assert!(st.bg_shaper_active, "BgUploadShaper v2 must be active");
+        assert!(
+            (st.bg_shaper_cap_mbps - 18.0).abs() < 0.2,
+            "Poisoned 7.0 Mbps v1 cap must reset to 18.0 Mbps on schema v2, got {:.1}",
+            st.bg_shaper_cap_mbps
+        );
+
+        // Layers 8 & 9 check: IFEO CpuPriorityClass=6, USO=disabled, and reversible snapshot created!
+        let ifeo_out = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\ROB RUN.exe\PerfOptions",
+                "/v",
+                "CpuPriorityClass",
+            ])
+            .output()
+            .expect("reg query IFEO");
+        let ifeo_txt = String::from_utf8_lossy(&ifeo_out.stdout);
+        println!("[L9-IFEO] {}", ifeo_txt.trim());
+        assert!(
+            ifeo_txt.contains("0x6"),
+            "IFEO ROB RUN.exe CpuPriorityClass must be 0x6 (ABOVE_NORMAL): {ifeo_txt}"
+        );
+
+        let udp_out = std::process::Command::new("netsh")
+            .args(["int", "udp", "show", "global"])
+            .output()
+            .expect("netsh udp global");
+        let udp_txt = String::from_utf8_lossy(&udp_out.stdout).to_ascii_lowercase();
+        println!("[L9-UDP-GLOBAL]\n{}", udp_txt.trim());
+        assert!(
+            udp_txt.contains("disabled"),
+            "UDP URO/USO offload must be disabled while SmartLag is active: {udp_txt}"
+        );
+
+        let snap_txt = std::fs::read_to_string(guard.data_dir.join("smart_lag_tweaks.json"))
+            .expect("read smart_lag_tweaks.json");
+        println!("[L9-TWEAKS-SNAP] {snap_txt}");
+        assert!(
+            snap_txt.contains("nic_tcp_guid") && snap_txt.contains("ifeo_robrun_snapshotted"),
+            "Tweaks snapshot must record NIC GUID TcpAckFrequency & IFEO state: {snap_txt}"
+        );
+        let snap_json: serde_json::Value =
+            serde_json::from_str(&snap_txt).expect("parse smart_lag_tweaks.json");
+        let nic_guid = snap_json["nic_tcp_guid"]
+            .as_str()
+            .expect("nic_tcp_guid must be resolved via ConvertInterfaceIndexToLuid -> ConvertInterfaceLuidToGuid");
+        let nic_reg = std::process::Command::new("reg")
+            .args([
+                "query",
+                &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{nic_guid}"),
+            ])
+            .output()
+            .expect("reg query NIC interface");
+        let nic_reg_txt = String::from_utf8_lossy(&nic_reg.stdout);
+        assert!(
+            nic_reg_txt.contains("TcpAckFrequency") && nic_reg_txt.contains("TCPNoDelay"),
+            "Active NIC registry must have TcpAckFrequency=1 & TCPNoDelay=1: {nic_reg_txt}"
+        );
+
+        // Ensure real ROB RUN EU-0 Luxembourg (`178.107.12.77`) is routed through Wintun -> TR-VPS v3 (:27090)
+        let robrun_eu0 = Ipv4Addr::new(178, 107, 12, 77);
+
+        // Phase A (1.2s): Trigger real Windows NIC TCP LSOv2 (>1500B super-frames) from an external
+        // non-game PID uploading 3 MB over HTTP TCP to Cloudflare speedtest (`104.16.132.229:80`)
+        // BEFORE UDP flood fills the 256 KB shaper queue, plus direct Kefir id=user & sops UDP!
+        let py_lso_and_kefir = concat!(
+            "import socket, urllib.request\n",
+            "s_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n",
+            "for _ in range(25):\n",
+            "    s_udp.sendto(b'K'*340, ('34.34.177.122', 36007))\n",
+            "    s_udp.sendto(b'K'*340, ('5.188.179.236', 36007))\n",
+            "req = urllib.request.Request('https://speed.cloudflare.com/__up', data=b'L' * (3 * 1024 * 1024), method='POST')\n",
+            "try:\n",
+            "    with urllib.request.urlopen(req, timeout=6.0) as r:\n",
+            "        r.read()\n",
+            "except Exception:\n",
+            "    pass\n",
+        );
+        let _ = std::process::Command::new("python")
+            .args(["-c", py_lso_and_kefir])
+            .status();
+
+        // Also send 15 UDP packets from our OWN exempted PID socket to 1.1.1.3:44445 to verify PID-bitset 0.0µs bypass!
+        let own_bypass_sock = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind own bypass sock");
+        if let Some(rt) = runtime_lock().lock().unwrap().as_ref() {
+            if let Some(shaper) = rt.bg_shaper.lock().unwrap().as_ref() {
+                shaper.set_exempt_game_pids(&[std::process::id()]);
+            }
+        }
+        thread::sleep(Duration::from_millis(300));
+        for _ in 0..15 {
+            let _ = own_bypass_sock.send_to(&[0x42u8; 320], "1.1.1.3:44445");
+        }
+
+        // Phase B: Spawn external 120 Mbps UDP flood + concurrent TCP upload + Kefir direct packets
+        let py_torture = concat!(
+            "import socket, threading, time\n",
+            "stop = False\n",
+            "def udp_flood():\n",
+            "    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n",
+            "    p = b'F' * 1380\n",
+            "    t0 = time.perf_counter()\n",
+            "    n = 0\n",
+            "    while not stop:\n",
+            "        for _ in range(12):\n",
+            "            try: s.sendto(p, ('1.1.1.2', 44444))\n",
+            "            except OSError: pass\n",
+            "            n += 1\n",
+            "        exp = n / 10800.0\n",
+            "        el = time.perf_counter() - t0\n",
+            "        if exp > el + 0.0005: time.sleep(min(exp - el, 0.004))\n",
+            "def kefir_direct():\n",
+            "    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n",
+            "    p = b'K' * 340\n",
+            "    while not stop:\n",
+            "        try:\n",
+            "            s.sendto(p, ('34.34.177.122', 36007))\n",
+            "            s.sendto(p, ('5.188.179.236', 36007))\n",
+            "        except OSError: pass\n",
+            "        time.sleep(0.03)\n",
+            "for fn in (udp_flood, kefir_direct):\n",
+            "    threading.Thread(target=fn, daemon=True).start()\n",
+            "time.sleep(10.0)\n",
+            "stop = True\n",
+        );
+        let mut torture_child = std::process::Command::new("python")
+            .args(["-c", py_torture])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn external python L9 torture process");
+
+        thread::sleep(Duration::from_millis(350));
+
+        // Simulate ROB RUN Post-Loot -> Immediate Sprint+Jump sequence ALL THE WAY TO REAL
+        // ROB RUN EU-0 LUXEMBOURG (`178.107.12.77`) through Wintun -> TR-VPS v3 (:27090):
+        // - 40 ticks at 20Hz (50ms loot phase, 96B)
+        // - Immediate transition to 80 ticks at 45Hz (22ms sprint+jump phase) WITH 1152B DF inventory bursts on ticks 40..52!
+        let total_ticks: u32 = 120;
+        let ok_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let burst_ok_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let rtts_shared = Arc::new(Mutex::new(Vec::with_capacity(total_ticks as usize)));
+        let mut probe_handles = Vec::with_capacity(total_ticks as usize);
+        let mut max_tx_schedule_overshoot_ms: u64 = 0;
+
+        let mut next_tick = std::time::Instant::now();
+        for seq in 0..total_ticks {
+            while std::time::Instant::now() < next_tick {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let now = std::time::Instant::now();
+            let overshoot_ms = now.saturating_duration_since(next_tick).as_millis() as u64;
+            if seq > 0 && overshoot_ms > max_tx_schedule_overshoot_ms {
+                max_tx_schedule_overshoot_ms = overshoot_ms;
+            }
+
+            let is_loot_transition = (40..52).contains(&seq);
+            let payload_len: usize = if is_loot_transition { 1152 } else { 96 };
+            let ok_c = Arc::clone(&ok_count);
+            let bok_c = Arc::clone(&burst_ok_count);
+            let rtts_c = Arc::clone(&rtts_shared);
+            probe_handles.push(thread::spawn(move || {
+                let (status, rtt) = os_icmp_echo(robrun_eu0, payload_len, true, 1200);
+                if status == 0 {
+                    ok_c.fetch_add(1, Ordering::Relaxed);
+                    if is_loot_transition {
+                        bok_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    rtts_c.lock().unwrap().push(rtt);
+                }
+            }));
+
+            let step_ms = if seq < 40 { 50 } else { 22 };
+            next_tick += Duration::from_millis(step_ms);
+        }
+
+        for jh in probe_handles {
+            let _ = jh.join();
+        }
+
+        let _ = torture_child.kill();
+        let _ = torture_child.wait();
+
+        let delivered = ok_count.load(Ordering::Relaxed);
+        let burst_delivered = burst_ok_count.load(Ordering::Relaxed);
+        let mut rtts = rtts_shared.lock().unwrap().clone();
+        rtts.sort_unstable();
+        let med_rtt = rtts.get(rtts.len() / 2).copied().unwrap_or(999);
+        let p95_rtt = rtts
+            .get((rtts.len().saturating_mul(95)) / 100)
+            .copied()
+            .unwrap_or(999);
+
+        let (shaper_stats, micro, cap_after) = {
+            let g = runtime_lock().lock().unwrap();
+            let rt = g.as_ref().expect("runtime active");
+            let ss = rt
+                .bg_shaper
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.stats())
+                .unwrap_or_default();
+            let mc = rt
+                .dataplane
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|dp| dp.take_micro_telemetry())
+                .expect("micro telemetry");
+            let cap = rt.auto_healer.lock().unwrap().current_cap_kbps();
+            (ss, mc, cap)
+        };
+
+        println!(
+            "[L9-10-LAYER-TORTURE] ROB RUN EU-0 post-loot->sprint+jump: {delivered}/{total_ticks} (1152B DF bursts={burst_delivered}/12, med={med_rtt}ms, p95={p95_rtt}ms) | max_sched_overshoot={max_tx_schedule_overshoot_ms}ms | cap_after={cap_after}Kbps | shaper={shaper_stats:?} | micro={micro:?}"
+        );
+
+        assert_eq!(
+            delivered,
+            total_ticks,
+            "100% of post-loot->sprint+jump packets to ROB RUN EU-0 (including 12x1152B DF bursts) MUST be delivered (0.00% loss)! Got {delivered}/{total_ticks}"
+        );
+        assert_eq!(burst_delivered, 12, "All 12 post-loot 1152B DF bursts must pass MTU 1400 unfragmented");
+        assert_eq!(micro.tx_send_errors, 0, "Zero socket TX errors allowed");
+        assert!(
+            med_rtt < 65,
+            "ROB RUN EU-0 median RTT must remain <65ms during 120 Mbps flood, got {med_rtt}ms"
+        );
+        assert!(
+            shaper_stats.shaped_packets >= 200,
+            "BgUploadShaper must shape external flood packets: {shaper_stats:?}"
+        );
+        assert!(
+            shaper_stats.bypassed_game_packets >= 20,
+            "Layer 5 must bypass Kefir direct infra (34.34.177.122 / 5.188.179.236) & game-PID sockets in 0.0us: {shaper_stats:?}"
+        );
+        assert!(
+            shaper_stats.max_queued_frame_bytes >= 1000
+                && shaper_stats.max_queued_frame_bytes <= 1500,
+            "Layer 6 + Layer 8 must guarantee every paced background frame is <= 1500B (zero -50KB LSOv2 debt!): {shaper_stats:?}"
+        );
+        assert!(
+            cap_after >= 8_000,
+            "Layer 7 AutoHealer v2 must never ratchet below 8 Mbps floor (and must start at 18 Mbps), got {cap_after}"
+        );
+
+        let _ = std::process::Command::new("route")
+            .args(["DELETE", "10.77.0.1"])
+            .output();
+        let _ = stop(&guard.data_dir);
+
+        // Verify 100% clean kernel restoration on stop()!
+        let ifeo_after = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\ROB RUN.exe\PerfOptions",
+                "/v",
+                "CpuPriorityClass",
+            ])
+            .output()
+            .expect("reg query IFEO after stop");
+        assert!(
+            !ifeo_after.status.success(),
+            "IFEO ROB RUN.exe CpuPriorityClass must be cleanly removed after SmartLag stop()!"
+        );
     }
 }

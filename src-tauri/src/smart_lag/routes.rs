@@ -339,7 +339,7 @@ fn compute_desired(prefix: Prefix24, input: &PrefixEvalInput, current: RouteVia)
             if tunnel.loss_pct != 0 || direct.median_ms > 115 || tunnel.median_ms > 100 {
                 return RouteVia::Direct;
             }
-            let min_gain_ms: u32 = if current == RouteVia::Tunnel { 1 } else { 4 };
+            let min_gain_ms: u32 = if current == RouteVia::Tunnel { 1 } else { 3 };
             let clearly_faster = tunnel.median_ms.saturating_add(min_gain_ms) <= direct.median_ms;
             let direct_lossy_rescue = direct.loss_pct >= 8 && tunnel.median_ms <= direct.median_ms;
             if clearly_faster || direct_lossy_rescue {
