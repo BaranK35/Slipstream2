@@ -5773,6 +5773,163 @@ html.is-toast, body.is-toast, body.is-toast #root {
   text-wrap: pretty;
 }
 
+.roblox-eu-actions,
+.roblox-eu-inline {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.roblox-eu-btn {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(14, 165, 233, 0.22);
+  color: #e0f2fe;
+  font-size: 9.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.roblox-eu-btn:hover:not(:disabled) {
+  background: rgba(14, 165, 233, 0.36);
+}
+
+.roblox-eu-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.roblox-eu-btn.join {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(16, 185, 129, 0.26);
+  color: #d1fae5;
+}
+
+.roblox-eu-btn.join:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.42);
+}
+
+.roblox-eu-btn.subtle {
+  border-color: rgba(148, 163, 184, 0.28);
+  background: rgba(30, 41, 59, 0.55);
+  color: #cbd5e1;
+}
+
+.roblox-eu-note {
+  width: 100%;
+  font-size: 9.2px;
+  font-weight: 500;
+  color: #bae6fd;
+  line-height: 1.32;
+}
+
+.bb-actions-col {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.bb-detail-btn {
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  background: rgba(14, 165, 233, 0.16);
+  color: #bae6fd;
+  font-size: 9.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.bb-detail-btn:hover {
+  background: rgba(14, 165, 233, 0.28);
+}
+
+.bb-bad-server-alert {
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.15);
+  border: 1px solid rgba(251, 191, 36, 0.48);
+  color: #fef3c7;
+  font-size: 9.6px;
+  font-weight: 600;
+  line-height: 1.38;
+}
+
+.bb-detail-card {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 9.4px;
+  color: #cbd5e1;
+}
+
+.bb-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: #f8fafc;
+  font-size: 10px;
+}
+
+.bb-conf-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.2);
+  color: #7dd3fc;
+  font-size: 9px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.bb-detail-summary {
+  margin: 0;
+  line-height: 1.38;
+  color: #e2e8f0;
+}
+
+.bb-detail-metrics {
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: rgba(30, 41, 59, 0.75);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 8.8px;
+  color: #93c5fd;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.bb-detail-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  line-height: 1.35;
+}
+
+.bb-detail-k {
+  color: #94a3b8;
+  font-weight: 600;
+}
+
+.bb-detail-fix {
+  padding-top: 4px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+  color: #fde68a;
+  line-height: 1.36;
+}
+
 .smartlag-advisor-tip {
   margin-top: 6px;
   padding: 6px 8px;

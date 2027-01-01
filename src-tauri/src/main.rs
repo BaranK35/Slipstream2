@@ -853,6 +853,20 @@ async fn capture_smart_lag_blackbox(
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn find_best_roblox_eu_server() -> Result<smart_lag::roblox_eu::RobloxServerCandidate, String> {
+    tokio::task::spawn_blocking(smart_lag::roblox_eu::find_best_roblox_eu_server)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn join_roblox_server(place_id: String, job_id: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || smart_lag::roblox_eu::join_roblox_server(&place_id, &job_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 fn is_portable_app() -> bool {
     if let Ok(exe_path) = std::env::current_exe() {
         let exe_str = exe_path.to_string_lossy().to_lowercase();
@@ -3908,7 +3922,9 @@ fn main() {
             reoptimize_smart_lag,
             set_smart_lag_eu_lock,
             set_smart_lag_robrun_only,
-            capture_smart_lag_blackbox
+            capture_smart_lag_blackbox,
+            find_best_roblox_eu_server,
+            join_roblox_server
         ])
         .build(tauri::generate_context!())
         .expect("error while building Slipstream")

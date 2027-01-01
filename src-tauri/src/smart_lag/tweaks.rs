@@ -146,6 +146,9 @@ pub fn apply_once_with_nic(data_dir: &Path, physical_if_index: u32) {
     if let Some(ref guid) = nic_guid {
         apply_nic_tcp_low_latency(guid);
     }
+    // Layer 10: Guard against NIC Energy-Efficient Ethernet (EEE / Green Ethernet) LPI wake spikes
+    // (<0.3ms pure Win32 no-op if already Disabled or Unsupported).
+    ensure_nic_eee_disabled(physical_if_index);
 
     if current_uro == Some(true) {
         set_uro_state(false);
@@ -827,6 +830,151 @@ pub fn ensure_interrupt_moderation_enabled(physical_if_index: u32) -> InterruptM
 #[cfg(not(target_os = "windows"))]
 pub fn ensure_interrupt_moderation_enabled(_physical_if_index: u32) -> InterruptModerationAction {
     InterruptModerationAction::Unsupported
+}
+
+/// Pure Win32 check + locale-independent auto-disable for NIC Energy-Efficient Ethernet (`*EEE` /
+/// `EEE` / `EnableGreenEthernet`), eliminating +10..+30ms LPI wake-from-sleep micro-spikes on
+/// Realtek/Intel adapters. Zero-cost no-op (<0.3ms, zero NIC reset) when already disabled.
+#[cfg(target_os = "windows")]
+pub fn ensure_nic_eee_disabled(physical_if_index: u32) -> bool {
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_DWORD: u32 = 4;
+    const CLASS_SUBKEY: &str =
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hKey: isize,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hKey: isize,
+            lpValueName: *const u16,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hKey: isize) -> i32;
+    }
+
+    fn read_val(h_key: isize, name: &str) -> Option<String> {
+        let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut reg_type: u32 = 0;
+        let mut buf = [0u16; 128];
+        let mut cb_data = (buf.len() * 2) as u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                h_key,
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut cb_data,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        if reg_type == REG_SZ || reg_type == REG_EXPAND_SZ {
+            let words = (cb_data as usize) / 2;
+            let slice = &buf[..words.min(buf.len())];
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            return Some(String::from_utf16_lossy(&slice[..end]));
+        }
+        if reg_type == REG_DWORD && cb_data >= 4 {
+            let raw = unsafe { *(buf.as_ptr().cast::<u32>()) };
+            return Some(raw.to_string());
+        }
+        None
+    }
+
+    let Some(target_guid) = resolve_nic_guid(physical_if_index) else {
+        return false;
+    };
+    let cls_w: Vec<u16> = CLASS_SUBKEY.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut h_cls: isize = 0;
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, cls_w.as_ptr(), 0, KEY_READ, &mut h_cls) } != 0
+        || h_cls == 0
+    {
+        return false;
+    }
+
+    let mut enabled_keys: Vec<&'static str> = Vec::new();
+    for idx in 0..64u32 {
+        let sub = format!("{idx:04}");
+        let sub_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut h_sub: isize = 0;
+        if unsafe { RegOpenKeyExW(h_cls, sub_w.as_ptr(), 0, KEY_READ, &mut h_sub) } == 0
+            && h_sub != 0
+        {
+            let matched = read_val(h_sub, "NetCfgInstanceId")
+                .map(|g| g.eq_ignore_ascii_case(&target_guid))
+                .unwrap_or(false);
+            if matched {
+                for kw in ["*EEE", "EEE", "EnableGreenEthernet"] {
+                    if let Some(val) = read_val(h_sub, kw) {
+                        if parse_interrupt_moderation_str(&val) == Some(true) {
+                            enabled_keys.push(kw);
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = RegCloseKey(h_sub);
+                }
+                break;
+            }
+            unsafe {
+                let _ = RegCloseKey(h_sub);
+            }
+        }
+    }
+    unsafe {
+        let _ = RegCloseKey(h_cls);
+    }
+
+    if enabled_keys.is_empty() {
+        return false;
+    }
+
+    let safe_guid = target_guid.replace('\'', "");
+    let cmds: Vec<String> = enabled_keys
+        .iter()
+        .map(|kw| {
+            format!(
+                "Set-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword '{kw}' -RegistryValue 0 -ErrorAction SilentlyContinue"
+            )
+        })
+        .collect();
+    let script = format!(
+        "$a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ $_.InterfaceGuid -ieq '{safe_guid}' }} | Select-Object -First 1; \
+         if ($a) {{ {} }}",
+        cmds.join("; ")
+    );
+    run_hidden(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+    );
+    crate::diag::info(
+        "smartlag",
+        &format!(
+            "NIC Enerji Tasarrufu (EEE/Green Ethernet) kapatıldı: {:?}",
+            enabled_keys
+        ),
+    );
+    true
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_nic_eee_disabled(_physical_if_index: u32) -> bool {
+    false
 }
 
 /// One-time migration cleanup ONLY when a leftover legacy v1 `smart_lag_backup.json`

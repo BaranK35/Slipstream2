@@ -125,7 +125,7 @@ pub fn classify_known_server_geo(ip: Ipv4Addr) -> Option<ServerGeoInfo> {
             53 | 74..=78 | 102 => Some(("Ashburn", "US", "US-East", false, "Ashburn (ABD-Doğu)", "Ashburn (US-East)")),
             63 => Some(("Los Angeles", "US", "US-West", false, "Los Angeles (ABD-Batı)", "Los Angeles (US-West)")),
             95 => Some(("San Jose", "US", "US-West", false, "San Jose (ABD-Batı)", "San Jose (US-West)")),
-            45 => Some(("United States", "US", "US", false, "ABD (Yüksek Ping)", "United States (High Ping)")),
+            45 | 127 => Some(("United States", "US", "US", false, "ABD / Uzak Bölge (Yüksek Ping)", "United States / Far Region (High Ping)")),
             33 => Some(("Asia-Pacific", "AP", "APAC", false, "Asya-Pasifik (Yüksek Ping)", "Asia-Pacific (High Ping)")),
             _ => None,
         };

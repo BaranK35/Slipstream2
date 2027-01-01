@@ -146,6 +146,12 @@ type BlackboxStatusView = {
   last_root_cause_code: string | null;
   last_root_cause_tr: string | null;
   last_summary_tr: string | null;
+  last_confidence_pct: number;
+  last_recommended_fix_tr: string | null;
+  last_metrics_line: string | null;
+  last_culprit_process: string | null;
+  last_game_event_hint: string | null;
+  bad_server_warning: string | null;
   trvps_synced: boolean;
   discord_synced: boolean;
   hotkey_hint: string;
@@ -216,6 +222,12 @@ const DEFAULT_BLACKBOX_STATUS: BlackboxStatusView = {
   last_root_cause_code: null,
   last_root_cause_tr: null,
   last_summary_tr: null,
+  last_confidence_pct: 0,
+  last_recommended_fix_tr: null,
+  last_metrics_line: null,
+  last_culprit_process: null,
+  last_game_event_hint: null,
+  bad_server_warning: null,
   trvps_synced: false,
   discord_synced: false,
   hotkey_hint: "Ctrl+F9",
@@ -253,7 +265,7 @@ const DEFAULT_SMART_LAG_STATUS: SmartLagStatus = {
   fec_recovered_packets: 0,
   active_mtu: 1280,
   bg_shaper_active: false,
-  bg_shaper_cap_mbps: 18,
+  bg_shaper_cap_mbps: 8,
   bg_shaper_blocked_bursts: 0,
   storm_shield_active: false,
   auto_heal_count: 0,
@@ -289,7 +301,7 @@ function normalizeSmartLagStatus(raw: Partial<SmartLagStatus> | null | undefined
     bg_shaper_cap_mbps:
       typeof raw.bg_shaper_cap_mbps === "number" && raw.bg_shaper_cap_mbps > 0
         ? raw.bg_shaper_cap_mbps
-        : 18,
+        : 8,
     bg_shaper_blocked_bursts:
       typeof raw.bg_shaper_blocked_bursts === "number" ? raw.bg_shaper_blocked_bursts : 0,
     storm_shield_active: Boolean(raw.storm_shield_active),
@@ -513,6 +525,68 @@ export default function App() {
   const [sendingFeedback, setSendingFeedback] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [systemIdentity, setSystemIdentity] = useState<SystemIdentity | null>(null);
+  const [robloxCandidate, setRobloxCandidate] = useState<{
+    place_id: string;
+    job_id: string;
+    ping_ms: number;
+    fps: number;
+    playing: number;
+    max_players: number;
+    eu_likely: boolean;
+    total_open_scanned: number;
+    message_tr: string;
+  } | null>(null);
+  const [robloxSearching, setRobloxSearching] = useState(false);
+  const [robloxJoining, setRobloxJoining] = useState(false);
+  const [robloxStatusMsg, setRobloxStatusMsg] = useState<string | null>(null);
+  const [showBlackboxDetail, setShowBlackboxDetail] = useState(false);
+  const lastSeenBbCountRef = useRef(0);
+
+  useEffect(() => {
+    const cnt = smartLag.blackbox.incidents_captured || 0;
+    if (
+      cnt > lastSeenBbCountRef.current &&
+      smartLag.blackbox.last_root_cause_code &&
+      smartLag.blackbox.last_root_cause_code !== "NOMINAL_FLOW_SNAPSHOT"
+    ) {
+      setShowBlackboxDetail(true);
+    }
+    lastSeenBbCountRef.current = cnt;
+  }, [smartLag.blackbox.incidents_captured, smartLag.blackbox.last_root_cause_code]);
+
+  async function handleFindRobloxEuServer() {
+    if (robloxSearching || robloxJoining) return;
+    setRobloxSearching(true);
+    setRobloxStatusMsg(null);
+    try {
+      const cand = await invoke<NonNullable<typeof robloxCandidate>>("find_best_roblox_eu_server");
+      setRobloxCandidate(cand);
+      setRobloxStatusMsg(cand.message_tr);
+    } catch (e) {
+      setRobloxCandidate(null);
+      setRobloxStatusMsg(String(e));
+    } finally {
+      setRobloxSearching(false);
+    }
+  }
+
+  async function handleJoinRobloxServer(placeId: string, jobId: string) {
+    if (robloxJoining) return;
+    setRobloxJoining(true);
+    try {
+      await invoke<string>("join_roblox_server", { placeId, jobId });
+      setRobloxStatusMsg(
+        lang === "tr"
+          ? "Roblox seçilen en düşük pingli sunucuya yönlendirildi."
+          : "Roblox launched into the selected lowest-ping server."
+      );
+      setRobloxCandidate(null);
+    } catch (e) {
+      setRobloxStatusMsg(String(e));
+    } finally {
+      setRobloxJoining(false);
+    }
+  }
 
   useEffect(() => {
     if (showFeedbackModal) {
@@ -3333,8 +3407,71 @@ export default function App() {
                       {isRunningTunnel && smartLag.high_ping_warning && (
                         <div className="smartlag-non-eu-alert" role="alert">
                           <span>{smartLag.high_ping_warning}</span>
+                          {smartLag.detected_game?.toLowerCase() === "roblox" && (
+                            <div className="roblox-eu-actions">
+                              <button
+                                type="button"
+                                className="roblox-eu-btn"
+                                disabled={robloxSearching || robloxJoining}
+                                onClick={handleFindRobloxEuServer}
+                              >
+                                {robloxSearching
+                                  ? (lang === "tr" ? "EU Sunucular Taranıyor..." : "Scanning EU Servers...")
+                                  : (lang === "tr" ? "EU / En Düşük Pingli Sunucu Bul" : "Find Lowest-Ping EU Server")}
+                              </button>
+                              {robloxCandidate && (
+                                <button
+                                  type="button"
+                                  className="roblox-eu-btn join"
+                                  disabled={robloxJoining}
+                                  onClick={() => handleJoinRobloxServer(robloxCandidate.place_id, robloxCandidate.job_id)}
+                                >
+                                  {robloxJoining
+                                    ? (lang === "tr" ? "Bağlanıyor..." : "Joining...")
+                                    : (lang === "tr"
+                                      ? `Geç (~${robloxCandidate.ping_ms}ms · ${robloxCandidate.playing}/${robloxCandidate.max_players})`
+                                      : `Switch (~${robloxCandidate.ping_ms}ms · ${robloxCandidate.playing}/${robloxCandidate.max_players})`)}
+                                </button>
+                              )}
+                              {robloxStatusMsg && (
+                                <div className="roblox-eu-note">{robloxStatusMsg}</div>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
+
+                      {isRunningTunnel &&
+                        !smartLag.high_ping_warning &&
+                        smartLag.detected_game?.toLowerCase() === "roblox" && (
+                          <div className="roblox-eu-inline">
+                            <button
+                              type="button"
+                              className="roblox-eu-btn subtle"
+                              disabled={robloxSearching || robloxJoining}
+                              onClick={handleFindRobloxEuServer}
+                            >
+                              {robloxSearching
+                                ? (lang === "tr" ? "Sunucular Taranıyor..." : "Scanning...")
+                                : (lang === "tr" ? "Daha Düşük Pingli Roblox Sunucusu Bul" : "Find Lower-Ping Roblox Server")}
+                            </button>
+                            {robloxCandidate && (
+                              <button
+                                type="button"
+                                className="roblox-eu-btn join"
+                                disabled={robloxJoining}
+                                onClick={() => handleJoinRobloxServer(robloxCandidate.place_id, robloxCandidate.job_id)}
+                              >
+                                {robloxJoining
+                                  ? (lang === "tr" ? "Bağlanıyor..." : "Joining...")
+                                  : (lang === "tr"
+                                    ? `Geç (~${robloxCandidate.ping_ms}ms · ${robloxCandidate.playing}/${robloxCandidate.max_players})`
+                                    : `Switch (~${robloxCandidate.ping_ms}ms · ${robloxCandidate.playing}/${robloxCandidate.max_players})`)}
+                              </button>
+                            )}
+                            {robloxStatusMsg && <div className="roblox-eu-note">{robloxStatusMsg}</div>}
+                          </div>
+                        )}
 
                       {isRunningTunnel && smartLag.heist_advisor_tip && (
                         <div className="smartlag-advisor-tip" role="note">
@@ -3524,20 +3661,72 @@ export default function App() {
                               : "Auto-detects micro-stutters & sends forensic log to VPS (In-game: Ctrl+F9)"}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          className="bb-capture-btn"
-                          onClick={handleCaptureBlackbox}
-                          disabled={blackboxBusy}
-                          title={
-                            lang === "tr"
-                              ? "Son 30 saniyelik 100ms takılma kaydını hemen gönder (Ctrl+F9)"
-                              : "Upload last 30s 100ms blackbox snapshot now (Ctrl+F9)"
-                          }
-                        >
-                          {blackboxBusy ? "..." : lang === "tr" ? "🎯 Yakala" : "🎯 Capture"}
-                        </button>
+                        <div className="bb-actions-col">
+                          {smartLag.blackbox.last_root_cause_tr && (
+                            <button
+                              type="button"
+                              className="bb-detail-btn"
+                              aria-expanded={showBlackboxDetail}
+                              onClick={() => setShowBlackboxDetail((v) => !v)}
+                            >
+                              {showBlackboxDetail
+                                ? (lang === "tr" ? "Gizle" : "Hide")
+                                : (lang === "tr" ? "🔍 Detay" : "🔍 Details")}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="bb-capture-btn"
+                            onClick={handleCaptureBlackbox}
+                            disabled={blackboxBusy}
+                            title={
+                              lang === "tr"
+                                ? "Son 30 saniyelik 100ms takılma kaydını hemen gönder (Ctrl+F9)"
+                                : "Upload last 30s 100ms blackbox snapshot now (Ctrl+F9)"
+                            }
+                          >
+                            {blackboxBusy ? "..." : lang === "tr" ? "🎯 Yakala" : "🎯 Capture"}
+                          </button>
+                        </div>
                       </div>
+
+                      {smartLag.blackbox.bad_server_warning && (
+                        <div className="bb-bad-server-alert" role="alert">
+                          {smartLag.blackbox.bad_server_warning}
+                        </div>
+                      )}
+
+                      {showBlackboxDetail && smartLag.blackbox.last_root_cause_tr && (
+                        <div className="bb-detail-card" role="region" aria-label="Stutter Diagnostics">
+                          <div className="bb-detail-head">
+                            <strong>{smartLag.blackbox.last_root_cause_tr}</strong>
+                            {smartLag.blackbox.last_confidence_pct > 0 && (
+                              <span className="bb-conf-pill">%{smartLag.blackbox.last_confidence_pct}</span>
+                            )}
+                          </div>
+                          {smartLag.blackbox.last_summary_tr && (
+                            <p className="bb-detail-summary">{smartLag.blackbox.last_summary_tr}</p>
+                          )}
+                          {smartLag.blackbox.last_metrics_line && (
+                            <div className="bb-detail-metrics">{smartLag.blackbox.last_metrics_line}</div>
+                          )}
+                          {smartLag.blackbox.last_culprit_process && (
+                            <div className="bb-detail-row">
+                              <span className="bb-detail-k">{lang === "tr" ? "Arka Plan Süreç:" : "Background Proc:"}</span>
+                              <span>{smartLag.blackbox.last_culprit_process}</span>
+                            </div>
+                          )}
+                          {smartLag.blackbox.last_game_event_hint && (
+                            <div className="bb-detail-row">
+                              <span className="bb-detail-k">{lang === "tr" ? "Oyun / FPS:" : "Game / FPS:"}</span>
+                              <span>{smartLag.blackbox.last_game_event_hint}</span>
+                            </div>
+                          )}
+                          {smartLag.blackbox.last_recommended_fix_tr && (
+                            <div className="bb-detail-fix">💡 {smartLag.blackbox.last_recommended_fix_tr}</div>
+                          )}
+                        </div>
+                      )}
 
                       {/* Collapsible Per-Subnet Route Details */}
                       {isRunningTunnel && smartLag.routes.length > 0 && (

@@ -23,14 +23,14 @@ use std::{
 };
 
 const AUTOTUNE_FILE: &str = "smart_lag_autotune.json";
-const CURRENT_SCHEMA_VERSION: u8 = 2;
-const H1_MIN_CAP_KBPS: u32 = 8_000;
-const CAP_TIGHTEN_COOLDOWN: Duration = Duration::from_secs(20);
+const CURRENT_SCHEMA_VERSION: u8 = 3;
+const H1_MIN_CAP_KBPS: u32 = 3_000;
+const CAP_TIGHTEN_COOLDOWN: Duration = Duration::from_secs(15);
 const TX_ERR_COOLDOWN: Duration = Duration::from_secs(10);
 const STORM_HOLD_DURATION: Duration = Duration::from_secs(60);
-const BASELINE_RESTORE_CLEAN_SECS: u32 = 180; // 3 clean minutes -> restore toward 18 Mbps
-const RELAX_ABOVE_DEFAULT_SECS: u32 = 900; // 15 clean minutes + active demand -> up to 24 Mbps
-const RELAX_MAX_KBPS: u32 = 24_000;
+const BASELINE_RESTORE_CLEAN_SECS: u32 = 180; // 3 clean minutes -> restore toward 8 Mbps SQM baseline
+const RELAX_ABOVE_DEFAULT_SECS: u32 = 900; // 15 clean minutes + active demand -> up to 14 Mbps
+const RELAX_MAX_KBPS: u32 = 14_000;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AutoTuneProfile {
@@ -169,10 +169,10 @@ impl AutoHealer {
     }
 
     fn next_tighter_cap(cur: u32) -> u32 {
-        if cur > 14_000 {
-            14_000
-        } else if cur > 11_000 {
-            11_000
+        if cur > 6_000 {
+            6_000
+        } else if cur > 4_000 {
+            4_000
         } else {
             H1_MIN_CAP_KBPS
         }
@@ -266,13 +266,13 @@ impl AutoHealer {
             }
         }
 
-        // H1: Throughput-Gated ISP Upload Policer Auto-Tighten (requires >= 45% of cap or >= 4 drops
-        // AND 2 consecutive stressed ticks so single packets or 1-ping blips NEVER false-ratchet!)
+        // H1: SQM-Style ISP Upload Bufferbloat Auto-Tighten (triggers at >= 30% of cap or >= 3 drops
+        // with >= 15ms ISP first-hop spike or wire loss across 2 consecutive ticks; floor 3 Mbps!)
         let cur_cap = self.profile.learned_bg_cap_kbps;
-        let bg_active_load = bg_paced_kbps >= (cur_cap * 45) / 100 || bg_drops_delta >= 4;
+        let bg_active_load = bg_paced_kbps >= (cur_cap * 30) / 100 || bg_drops_delta >= 3;
         let line_stress = inp.gw_losses > 0
             || inp.isp_losses > 0
-            || inp.isp_spike_ms >= 20
+            || inp.isp_spike_ms >= 15
             || fec_delta >= 3
             || unrecov_delta >= 1
             || delta_wire_loss_pct >= 0.8;
@@ -345,7 +345,7 @@ impl AutoHealer {
                 .saturating_add(inp.elapsed_tick_secs.max(1));
             let cur = self.profile.learned_bg_cap_kbps;
             if cur < DEFAULT_BG_CAP_KBPS && self.clean_streak_secs >= BASELINE_RESTORE_CLEAN_SECS {
-                let next = (cur + 3_000).min(DEFAULT_BG_CAP_KBPS);
+                let next = (cur + 1_500).min(DEFAULT_BG_CAP_KBPS);
                 self.profile.learned_bg_cap_kbps = next;
                 self.clean_streak_secs = 0;
                 self.last_cap_adjust = Some(now);
@@ -452,16 +452,16 @@ mod tests {
         );
         assert!(a_low.new_bg_cap_kbps.is_none(), "Light traffic must NEVER ratchet cap");
 
-        // 2) Real heavy background flood (4 MB/3s = ~10.6 Mbps >= 45% of 18 Mbps) + wire loss across 2 ticks:
+        // 2) Real heavy background flood (2 MB/3s = ~5.3 Mbps >= 30% of 8 Mbps) + wire loss across 2 ticks:
         let _ = ah.tick_at(
             AutoHealTickInput {
                 elapsed_tick_secs: 3,
                 fec_enabled: true,
                 fec_recovered_total: 4,
                 rx_packets_total: 150,
-                isp_spike_ms: 28,
+                isp_spike_ms: 20,
                 bg_shaper_active: true,
-                bg_paced_bytes_total: 4_050_000,
+                bg_paced_bytes_total: 2_050_000,
                 ..Default::default()
             },
             t0 + Duration::from_secs(6),
@@ -472,14 +472,14 @@ mod tests {
                 fec_enabled: true,
                 fec_recovered_total: 8,
                 rx_packets_total: 300,
-                isp_spike_ms: 30,
+                isp_spike_ms: 22,
                 bg_shaper_active: true,
-                bg_paced_bytes_total: 8_100_000,
+                bg_paced_bytes_total: 4_100_000,
                 ..Default::default()
             },
             t0 + Duration::from_secs(9),
         );
-        assert_eq!(a_tight.new_bg_cap_kbps, Some(14_000));
+        assert_eq!(a_tight.new_bg_cap_kbps, Some(6_000));
         assert!(a_tight.storm_mode_active);
 
         // 3) After 65s clean, Storm-Shield relaxes back to 2x
@@ -490,7 +490,7 @@ mod tests {
                 fec_recovered_total: 8,
                 rx_packets_total: 450,
                 bg_shaper_active: true,
-                bg_paced_bytes_total: 8_100_000,
+                bg_paced_bytes_total: 4_100_000,
                 ..Default::default()
             },
             t0 + Duration::from_secs(75),
@@ -498,7 +498,7 @@ mod tests {
         assert!(!a_storm_off.storm_mode_active);
         assert!(a_storm_off.storm_mode_changed);
 
-        // 4) After 180s clean WITHOUT any bg_drops_delta, cap automatically recovers 14_000 -> 17_000 -> 18_000!
+        // 4) After 180s clean WITHOUT any bg_drops_delta, cap automatically recovers 6_000 -> 7_500 -> 8_000!
         let a_rec1 = ah.tick_at(
             AutoHealTickInput {
                 elapsed_tick_secs: 180,
@@ -506,13 +506,13 @@ mod tests {
                 fec_recovered_total: 8,
                 rx_packets_total: 1000,
                 bg_shaper_active: true,
-                bg_paced_bytes_total: 8_100_000,
+                bg_paced_bytes_total: 4_100_000,
                 bg_drops_total: 0,
                 ..Default::default()
             },
             t0 + Duration::from_secs(260),
         );
-        assert_eq!(a_rec1.new_bg_cap_kbps, Some(17_000));
+        assert_eq!(a_rec1.new_bg_cap_kbps, Some(7_500));
 
         let a_rec2 = ah.tick_at(
             AutoHealTickInput {
@@ -521,13 +521,13 @@ mod tests {
                 fec_recovered_total: 8,
                 rx_packets_total: 1500,
                 bg_shaper_active: true,
-                bg_paced_bytes_total: 8_100_000,
+                bg_paced_bytes_total: 4_100_000,
                 bg_drops_total: 0,
                 ..Default::default()
             },
             t0 + Duration::from_secs(445),
         );
-        assert_eq!(a_rec2.new_bg_cap_kbps, Some(18_000));
+        assert_eq!(a_rec2.new_bg_cap_kbps, Some(8_000));
 
         let _ = fs::remove_dir_all(&dir);
     }

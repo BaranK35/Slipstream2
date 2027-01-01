@@ -58,7 +58,7 @@ const ISTANBUL_REF_TARGET: Ipv4Addr = Ipv4Addr::new(162, 159, 193, 13);
 
 // Detection thresholds (tuned to eliminate lobby-heartbeat/ETW-flush false positives while catching every real match stutter)
 const RX_FREEZE_GAP_THRESHOLD_MS: u32 = 320;
-const RX_MICRO_STUTTER_GAP_MS: u32 = 220;
+const RX_MICRO_STUTTER_GAP_MS: u32 = 135;
 const RX_JITTER_HIGH_MS: u16 = 45;
 const BURST_FLOOD_THRESHOLD_KB: u32 = 32;
 const SCHED_HITCH_THRESHOLD_MS: u16 = 65;
@@ -111,6 +111,18 @@ pub struct BlackboxStatusView {
     pub last_root_cause_code: Option<String>,
     pub last_root_cause_tr: Option<String>,
     pub last_summary_tr: Option<String>,
+    #[serde(default)]
+    pub last_confidence_pct: u8,
+    #[serde(default)]
+    pub last_recommended_fix_tr: Option<String>,
+    #[serde(default)]
+    pub last_metrics_line: Option<String>,
+    #[serde(default)]
+    pub last_culprit_process: Option<String>,
+    #[serde(default)]
+    pub last_game_event_hint: Option<String>,
+    #[serde(default)]
+    pub bad_server_warning: Option<String>,
     pub trvps_synced: bool,
     pub discord_synced: bool,
     pub hotkey_hint: String,
@@ -390,6 +402,12 @@ pub fn classify_incident(inp: &WindowDiagnosticsInput) -> ClassificationResult {
     // Catches >58ms active battle TX gaps (e.g. post-loot sprint/jump input underrun) that
     // previously masqueraded as NOMINAL_FLOW_SNAPSHOT!
     if inp.max_tx_iat_ms >= 58 {
+        let low_cpu = inp.max_sys_cpu_pct < 55;
+        let rec_fix = if low_cpu {
+            "Ağ/tünel %0 kayıp ve sistem yükü düşükken oyun kendi TX gönderiminde 56ms sınırını aştı (Unity/ENet istemci sapması). SmartLag koruması aktif; arka plan ağ/CPU baskısı yok.".into()
+        } else {
+            "Oyun CPU önceliği (ABOVE_NORMAL), LSOv2 alt-bölümleme ve sıfır kilitli tünel veri düzlemi devrede; arka planda yüksek CPU tüketen tarayıcı/uygulamaları kapatın.".into()
+        };
         return ClassificationResult {
             root_cause_code: "UPSTREAM_INPUT_BUFFER_STARVATION".into(),
             root_cause_tr: "İstemci Girdi Tamponu Açlığı (TX > 56ms Rollback)".into(),
@@ -401,7 +419,7 @@ pub fn classify_incident(inp: &WindowDiagnosticsInput) -> ClassificationResult {
                 inp.max_game_ms.unwrap_or(inp.baseline_game_ms),
                 inp.max_rx_gap_ms
             ),
-            recommended_fix_tr: "Oyun CPU önceliği (ABOVE_NORMAL), LSOv2 alt-bölümleme ve sıfır kilitli tünel veri düzlemi devreye alındı; arka planda %100 CPU tüketen derleme/tarayıcı işlemlerini kapatın.".into(),
+            recommended_fix_tr: rec_fix,
             should_promote_standby: false,
         };
     }
@@ -698,15 +716,9 @@ impl BlackboxRecorder {
         let pending_anomalies = Arc::new(Mutex::new(Vec::new()));
         let status_view = Arc::new(Mutex::new(BlackboxStatusView {
             active: true,
-            incidents_captured: 0,
-            last_incident_time: None,
-            last_trigger: None,
-            last_root_cause_code: None,
-            last_root_cause_tr: None,
-            last_summary_tr: Some("6 Katmanlı Çekirdek Kara Kutu v3.0 aktif • Sıfır takılma izleniyor".into()),
-            trvps_synced: false,
-            discord_synced: false,
+            last_summary_tr: Some("6 Katmanlı Çekirdek Kara Kutu v3.1 aktif • Sıfır takılma izleniyor".into()),
             hotkey_hint: "Ctrl+F9".into(),
+            ..Default::default()
         }));
         let standby_promote_requested = Arc::new(AtomicBool::new(false));
         let match_transition_suppress_until_ms = Arc::new(AtomicU64::new(0));
@@ -1395,7 +1407,7 @@ impl BlackboxRecorder {
                         ));
                     } else if !in_match_transition_grace
                         && sustained_battle_flow
-                        && (battle_tx_iat_ms >= 68 || tx_starve_hits_2s >= 3)
+                        && (battle_tx_iat_ms >= 62 || tx_starve_hits_2s >= 2)
                     {
                         auto_trigger = Some((
                             "tx_input_starvation".into(),
@@ -2458,6 +2470,105 @@ fn execute_incident_capture_and_upload(
         .unwrap_or(&ts_utc)
         .to_string();
 
+    let metrics_line = format!(
+        "Modem {}ms · İSS {}→{}ms · Oyun {}ms · TX {}ms / RX {}ms · FEC Kayıp {} (Kurt. {}) · LAN {:.1} Mbps · TCP Retrans {}",
+        max_gw_ms.unwrap_or(base_gw),
+        base_isp,
+        max_isp_ms.unwrap_or(base_isp),
+        max_game_ms.unwrap_or(base_game),
+        window_max_tx_iat_ms,
+        max_rx_gap_ms,
+        window_unrecovered_gaps,
+        fec_recovered_rx,
+        max_nic_kbps as f32 / 1000.0,
+        total_tcp_retrans
+    );
+    let culprit_process = bw_hogs
+        .iter()
+        .find(|h| {
+            let low = h.name.to_ascii_lowercase();
+            !low.contains("rob run") && !low.contains("roblox") && !low.contains("slipstream")
+        })
+        .map(|h| {
+            format!(
+                "{} (TX {:.1} Mbps / RX {:.1} Mbps)",
+                h.name,
+                h.tx_kbps as f32 / 1000.0,
+                h.rx_kbps as f32 / 1000.0
+            )
+        })
+        .or_else(|| {
+            if max_nic_kbps >= 4_000 {
+                top_procs
+                    .iter()
+                    .find(|p| {
+                        let low = p.name.to_ascii_lowercase();
+                        !low.contains("rob run")
+                            && !low.contains("roblox")
+                            && !low.contains("slipstream")
+                    })
+                    .map(|p| format!("{} (CPU %{:.1}, RAM {} MB)", p.name, p.cpu_pct, p.ram_mb))
+            } else {
+                None
+            }
+        });
+    let game_event_hint = {
+        let mut parts: Vec<String> = Vec::new();
+        for l in player_log_digest.lines().take(18) {
+            let lt = l.trim();
+            if lt.starts_with("[FPS_OZET]") {
+                parts.push(lt.trim_start_matches("[FPS_OZET]").trim().to_string());
+            } else if lt.contains("Use target:") || lt.contains("UNITY_GC_UNLOAD") {
+                parts.push(lt.to_string());
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.into_iter().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | "))
+        }
+    };
+
+    // Track repeated pure server-side freezes on the exact same game server IP -> Bad-Server Radar!
+    static SERVER_FREEZE_COUNTS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    let bad_server_warning = {
+        let map = SERVER_FREEZE_COUNTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let pure_server_stall = verdict.root_cause_code == "GAME_SERVER_TICK_FREEZE_OR_BURST"
+            || (max_rx_gap_ms >= 110
+                && window_unrecovered_gaps == 0
+                && max_gw_ms.unwrap_or(base_gw).saturating_sub(base_gw) < 6
+                && max_isp_ms.unwrap_or(base_isp).saturating_sub(base_isp) < 15);
+        if let Ok(mut g) = map.lock() {
+            if pure_server_stall && !server_ip.is_empty() {
+                let cnt = g.entry(server_ip.clone()).or_insert(0);
+                *cnt = cnt.saturating_add(1);
+                if *cnt >= 2 {
+                    Some(format!(
+                        "⚠️ {} oyun sunucusu üst üste {} kez kendi içinden tick donması yaşadı (senin ağın temiz). Bu sunucu yoğun — yeni lobi/maça geçmen önerilir.",
+                        server_ip, *cnt
+                    ))
+                } else {
+                    None
+                }
+            } else if !server_ip.is_empty() {
+                let cur = g.get(&server_ip).copied().unwrap_or(0);
+                if cur >= 2 {
+                    Some(format!(
+                        "⚠️ {} oyun sunucusu bu oturumda {} kez kendi içinden dondu (ağın temiz) — yeni sunucu önerilir.",
+                        server_ip, cur
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
     {
         let mut sv = status_view.lock().unwrap_or_else(|e| e.into_inner());
         sv.incidents_captured = total;
@@ -2466,6 +2577,12 @@ fn execute_incident_capture_and_upload(
         sv.last_root_cause_code = Some(verdict.root_cause_code.clone());
         sv.last_root_cause_tr = Some(verdict.root_cause_tr.clone());
         sv.last_summary_tr = Some(verdict.summary_tr.clone());
+        sv.last_confidence_pct = verdict.confidence_pct;
+        sv.last_recommended_fix_tr = Some(verdict.recommended_fix_tr.clone());
+        sv.last_metrics_line = Some(metrics_line);
+        sv.last_culprit_process = culprit_process;
+        sv.last_game_event_hint = game_event_hint;
+        sv.bad_server_warning = bad_server_warning;
         sv.trvps_synced = trvps_ok;
         sv.discord_synced = discord_ok;
     }
@@ -2969,10 +3086,10 @@ mod tests {
 
         // Loading-screen jitter hits during grace MUST NOT accumulate into recent_2s_micro_gaps
         assert!(!should_record_micro_stutter_hit(true, true, 260, 60));
-        // Real post-grace micro-stutter hits MUST record normally at/above thresholds (220ms / 45ms)
-        assert!(should_record_micro_stutter_hit(false, true, 220, 5));
+        // Real post-grace micro-stutter hits MUST record normally at/above thresholds (135ms / 45ms)
+        assert!(should_record_micro_stutter_hit(false, true, 135, 5));
         assert!(should_record_micro_stutter_hit(false, true, 30, 45));
-        assert!(!should_record_micro_stutter_hit(false, true, 219, 44));
+        assert!(!should_record_micro_stutter_hit(false, true, 134, 44));
         assert!(!should_record_micro_stutter_hit(false, false, 260, 60));
     }
 }

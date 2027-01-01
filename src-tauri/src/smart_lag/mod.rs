@@ -21,6 +21,7 @@ pub mod fleet;
 pub mod gamewatch;
 pub mod packet;
 pub mod probe;
+pub mod roblox_eu;
 pub mod routes;
 pub mod sys_telemetry;
 pub mod tunnel;
@@ -166,7 +167,7 @@ impl Default for SmartLagStatus {
             fec_recovered_packets: 0,
             active_mtu: fec::WARP_INNER_MTU,
             bg_shaper_active: false,
-            bg_shaper_cap_mbps: 18.0,
+            bg_shaper_cap_mbps: 8.0,
             bg_shaper_blocked_bursts: 0,
             storm_shield_active: false,
             auto_heal_count: 0,
@@ -267,6 +268,33 @@ fn runtime_lock() -> &'static Mutex<Option<Arc<SmartLagRuntime>>> {
 
 fn controller_thread_lock() -> &'static Mutex<Option<thread::JoinHandle<()>>> {
     CONTROLLER_THREAD.get_or_init(|| Mutex::new(None))
+}
+
+static LAST_BLACKBOX_VIEW: OnceLock<Mutex<Option<BlackboxStatusView>>> = OnceLock::new();
+
+fn save_last_blackbox_view(view: &BlackboxStatusView) {
+    if view.incidents_captured == 0 && view.last_root_cause_tr.is_none() {
+        return;
+    }
+    let lock = LAST_BLACKBOX_VIEW.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = Some(view.clone());
+    }
+}
+
+fn retained_idle_blackbox_view() -> BlackboxStatusView {
+    let lock = LAST_BLACKBOX_VIEW.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some(ref prev) = *g {
+            let mut copy = prev.clone();
+            copy.active = false;
+            return copy;
+        }
+    }
+    BlackboxStatusView {
+        hotkey_hint: "Ctrl+F9".into(),
+        ..Default::default()
+    }
 }
 
 pub fn get_status() -> SmartLagStatus {
@@ -950,9 +978,11 @@ fn build_status_snapshot(rt: &SmartLagRuntime) -> SmartLagStatus {
         .as_ref()
         .map(|bb| {
             let (_, _, icmp_blk) = bb.latest_probe_snapshot();
-            (bb.status_view(), icmp_blk, bb.heist_advisor_tip(gw_snap.is_robrun))
+            let v = bb.status_view();
+            save_last_blackbox_view(&v);
+            (v, icmp_blk, bb.heist_advisor_tip(gw_snap.is_robrun))
         })
-        .unwrap_or_else(|| (Default::default(), false, None));
+        .unwrap_or_else(|| (retained_idle_blackbox_view(), false, None));
 
     let is_backbone = rt.mode_is_backbone.load(Ordering::SeqCst) && active_ep.is_some();
     let etw_ip = current_etw_pinned_ip(rt);
@@ -1186,6 +1216,7 @@ fn stop_inner(data_dir: &Path) -> SmartLagStatus {
         {
             let mut bb_g = rt.blackbox.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mut bb) = bb_g.take() {
+                save_last_blackbox_view(&bb.status_view());
                 bb.stop();
             }
         }
@@ -1231,6 +1262,7 @@ fn stop_inner(data_dir: &Path) -> SmartLagStatus {
         mode: "off".into(),
         robrun_only,
         eu_lock_active: eu_lock,
+        blackbox: retained_idle_blackbox_view(),
         message: "SmartLag kapatıldı; ağ rotaları ve ayarlar varsayılana döndürüldü.".into(),
         ..Default::default()
     };
@@ -1309,6 +1341,7 @@ fn enter_robrun_standby_locked(data_dir: &Path, engine_dir: &Path) -> SmartLagSt
         eu_lock_active: eu_lock,
         anti_stutter_active: false,
         interrupt_mod_state: initial_im_state,
+        blackbox: retained_idle_blackbox_view(),
         message: "Sadece ROB RUN modu aktif — ROB RUN açıldığında otomatik devreye girecek."
             .into(),
         ..Default::default()

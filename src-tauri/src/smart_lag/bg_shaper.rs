@@ -37,11 +37,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Default background upload ceiling (`18 Mbps` leaves ample headroom under 25–50 Mbps fiber/VDSL
-/// upload policers while keeping Discord 1080p60 screen share smooth).
-pub const DEFAULT_BG_CAP_KBPS: u32 = 18_000;
-pub const MIN_BG_CAP_KBPS: u32 = 4_000;
-pub const MAX_BG_CAP_KBPS: u32 = 32_000;
+/// Default background upload ceiling (`8 Mbps` SQM-safe headroom below Turkish VDSL/FTTH
+/// 10–20 Mbps upload policers, eliminating ISP first-hop +50..+698ms bufferbloat while keeping
+/// Discord voice + 1080p60 screen share smooth).
+pub const DEFAULT_BG_CAP_KBPS: u32 = 8_000;
+pub const MIN_BG_CAP_KBPS: u32 = 2_000;
+pub const MAX_BG_CAP_KBPS: u32 = 24_000;
 
 /// WinDivert priority strictly below DPI (`1000`) and DNS Shield (`500`).
 const BG_SHAPER_PRIORITY: i16 = 400;

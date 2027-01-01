@@ -499,9 +499,108 @@ pub fn read_robrun_player_log_tail(max_bytes: usize) -> String {
     crate::diag::redact(&filtered)
 }
 
+/// Parses `[YYYY-MM-DD HH:MM:SS.mmm] [frame]` pairs + `Use target:` / `Change state:` / Unity GC
+/// `Total: XX.X ms (FindLiveObjects:...)` lines from ROB RUN `Player.log` into a compact header
+/// so every Blackbox report shows real match FPS and exact loot/state/GC events.
+pub fn summarize_unity_fps_and_events(raw: &str) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut match_fps: Vec<f32> = Vec::new();
+    let mut menu_peak_fps: f32 = 0.0;
+    let mut prev_sample: Option<(f64, u64)> = None;
+    let mut events: Vec<String> = Vec::new();
+    let mut last_ts: &str = "";
+
+    fn parse_hms_secs(s: &str) -> Option<f64> {
+        let mut p = s.split(':');
+        let h: f64 = p.next()?.parse().ok()?;
+        let m: f64 = p.next()?.parse().ok()?;
+        let sec: f64 = p.next()?.parse().ok()?;
+        Some(h * 3600.0 + m * 60.0 + sec)
+    }
+
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.starts_with('[') && t.len() >= 28 {
+            if let Some(end_ts) = t.find("] [") {
+                let ts_full = &t[1..end_ts];
+                let rest = &t[end_ts + 3..];
+                if let Some(end_f) = rest.find(']') {
+                    if let (Some(hms), Ok(frame)) = (
+                        ts_full.split_whitespace().nth(1),
+                        rest[..end_f].parse::<u64>(),
+                    ) {
+                        last_ts = hms;
+                        if let Some(cur_s) = parse_hms_secs(hms) {
+                            if let Some((prev_s, prev_f)) = prev_sample {
+                                let dt = cur_s - prev_s;
+                                if dt >= 0.8 && frame >= prev_f {
+                                    let fps = ((frame - prev_f) as f64 / dt) as f32;
+                                    if fps > 700.0 {
+                                        if fps > menu_peak_fps {
+                                            menu_peak_fps = fps;
+                                        }
+                                    } else if fps >= 15.0 {
+                                        match_fps.push(fps);
+                                    }
+                                    prev_sample = Some((cur_s, frame));
+                                } else if dt < 0.0 {
+                                    prev_sample = Some((cur_s, frame));
+                                }
+                            } else {
+                                prev_sample = Some((cur_s, frame));
+                            }
+                        }
+                        if let Some(nxt) = lines.get(i + 1).map(|s| s.trim()) {
+                            if nxt.contains("[Info] Use target:")
+                                || nxt.contains("[Info] Change state:")
+                                || nxt.contains("[Info] Init role:")
+                            {
+                                events.push(format!("[{hms}] {nxt}"));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if t.starts_with("Total:") && t.contains("FindLiveObjects:") {
+            if let Some(ms_tok) = t.strip_prefix("Total:").and_then(|r| r.split_whitespace().next()) {
+                events.push(format!("[{last_ts}] UNITY_GC_UNLOAD {ms_tok}ms"));
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if !match_fps.is_empty() || menu_peak_fps > 0.0 {
+        let min_f = match_fps.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_f = match_fps.iter().copied().fold(0.0f32, f32::max);
+        let avg_f = if match_fps.is_empty() {
+            0.0
+        } else {
+            match_fps.iter().sum::<f32>() / match_fps.len() as f32
+        };
+        out.push_str(&format!(
+            "[FPS_OZET] mac_min={:.0} ort={:.0} maks={:.0} FPS | menu_tepe={:.0} FPS\n",
+            if min_f.is_finite() { min_f } else { 0.0 },
+            avg_f,
+            max_f,
+            menu_peak_fps
+        ));
+    }
+    if !events.is_empty() {
+        let start = events.len().saturating_sub(14);
+        out.push_str("[OYUN_OLAYLARI] (Use target / Change state / Unity GC)\n");
+        for ev in &events[start..] {
+            out.push_str("  ");
+            out.push_str(ev);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Strips noisy Unity C# stack-trace lines while keeping every timestamped event,
 /// `[Network]`, `[EOS]`, `[Loading]`, `[Info]`, `[Error]`, `[Warning]`, and exception header.
 pub fn compact_unity_player_log(raw: &str, max_bytes: usize) -> String {
+    let summary_hdr = summarize_unity_fps_and_events(raw);
     let mut kept: Vec<&str> = Vec::with_capacity(256);
     for line in raw.lines() {
         let t = line.trim();
@@ -527,18 +626,24 @@ pub fn compact_unity_player_log(raw: &str, max_bytes: usize) -> String {
         }
         kept.push(t);
     }
-    // Keep the tail fitting within `max_bytes`
+    // Keep the tail fitting within remaining `max_bytes`
+    let tail_budget = max_bytes.saturating_sub(summary_hdr.len() + 1);
     let mut total = 0usize;
     let mut start_idx = kept.len();
     for (i, line) in kept.iter().enumerate().rev() {
         let add = line.len() + 1;
-        if total + add > max_bytes && start_idx < kept.len() {
+        if total + add > tail_budget && start_idx < kept.len() {
             break;
         }
         total += add;
         start_idx = i;
     }
-    kept[start_idx..].join("\n")
+    let tail = kept[start_idx..].join("\n");
+    if summary_hdr.is_empty() {
+        tail
+    } else {
+        format!("{summary_hdr}{tail}")
+    }
 }
 
 fn detect_running_games() -> (Option<String>, bool, HashSet<u32>, Vec<u32>) {
