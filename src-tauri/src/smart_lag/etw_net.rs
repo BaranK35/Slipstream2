@@ -30,6 +30,95 @@ use std::{
 
 const MAX_WATCHED_PIDS: usize = 8;
 const PID_BW_BUCKET_SECS: f32 = 5.0;
+const MAX_UDP_FLOW_ENTRIES: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+struct UdpFlowEntry {
+    ip: Ipv4Addr,
+    port: u16,
+    pkts: u32,
+    last_seen_ms: u64,
+}
+
+#[derive(Default)]
+struct UdpFlowTracker {
+    entries: Vec<UdpFlowEntry>,
+}
+
+impl UdpFlowTracker {
+    fn record(&mut self, ip: Ipv4Addr, port: u16, now_ms: u64) {
+        if port == 0 {
+            return;
+        }
+        if let Some(e) = self.entries.iter_mut().find(|e| e.ip == ip && e.port == port) {
+            if now_ms.saturating_sub(e.last_seen_ms) > 5_000 {
+                e.pkts = 1;
+            } else {
+                e.pkts = e.pkts.saturating_add(1);
+            }
+            e.last_seen_ms = now_ms;
+            return;
+        }
+        // Evict stale (>60s) or lowest-activity entry when full
+        self.entries
+            .retain(|e| now_ms.saturating_sub(e.last_seen_ms) <= 60_000);
+        if self.entries.len() >= MAX_UDP_FLOW_ENTRIES {
+            if let Some((idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| (e.pkts, e.last_seen_ms))
+            {
+                self.entries.swap_remove(idx);
+            }
+        }
+        self.entries.push(UdpFlowEntry {
+            ip,
+            port,
+            pkts: 1,
+            last_seen_ms: now_ms,
+        });
+    }
+
+    /// Picks the dominant active game UDP flow in the last 4 seconds, preferring sustained
+    /// gameplay flows (`>= 3 pkts`, non-matchmaker-ping ports `15000..=15099`) over 1-packet
+    /// cross-region ping probes (like Rocket League's Sydney `3.26.120.254:15015`).
+    fn dominant(&self, now_ms: u64) -> Option<(Ipv4Addr, u16)> {
+        let mut best: Option<&UdpFlowEntry> = None;
+        for e in &self.entries {
+            if now_ms.saturating_sub(e.last_seen_ms) > 4_000 {
+                continue;
+            }
+            let e_is_probe_port = (15_000..=15_099).contains(&e.port);
+            let replace = match best {
+                None => true,
+                Some(b) => {
+                    let b_is_probe_port = (15_000..=15_099).contains(&b.port);
+                    match (e_is_probe_port, b_is_probe_port) {
+                        (false, true) if e.pkts >= 2 => true,
+                        (true, false) if b.pkts >= 2 => false,
+                        _ => (e.pkts, e.last_seen_ms) > (b.pkts, b.last_seen_ms),
+                    }
+                }
+            };
+            if replace {
+                best = Some(e);
+            }
+        }
+        best.map(|e| (e.ip, e.port))
+    }
+
+    fn recent_all(&self, now_ms: u64) -> Vec<(Ipv4Addr, u16)> {
+        let mut out: Vec<UdpFlowEntry> = self
+            .entries
+            .iter()
+            .copied()
+            .filter(|e| now_ms.saturating_sub(e.last_seen_ms) <= 60_000)
+            .collect();
+        out.sort_by(|a, b| b.pkts.cmp(&a.pkts).then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms)));
+        out.into_iter().map(|e| (e.ip, e.port)).collect()
+    }
+}
 
 /// Snapshot of 100ms-pollable kernel ETW network counters for Blackbox v3.0.
 #[derive(Clone, Copy, Debug, Default)]
@@ -312,6 +401,8 @@ struct EtwSharedState {
 
     /// Double-buffered (current + previous 5s) sliding per-PID bandwidth window for non-game traffic.
     pid_bw: Mutex<PidBwWindow>,
+    /// Multi-endpoint game UDP flow tracker (prevents 1-packet ping probes hijacking dominant server IP).
+    udp_flows: Mutex<UdpFlowTracker>,
 }
 
 impl EtwSharedState {
@@ -345,6 +436,7 @@ impl EtwSharedState {
             active_remote_port: AtomicU16::new(0),
             events_processed: AtomicU64::new(0),
             pid_bw: Mutex::new(PidBwWindow::new(Instant::now())),
+            udp_flows: Mutex::new(UdpFlowTracker::default()),
         }
     }
 
@@ -501,6 +593,9 @@ impl EtwSharedState {
                         self.active_remote_ip
                             .store(u32::from(ev.daddr), Ordering::Relaxed);
                         self.active_remote_port.store(ev.dport, Ordering::Relaxed);
+                        if let Ok(mut fl) = self.udp_flows.try_lock() {
+                            fl.record(ev.daddr, ev.dport, now_ms);
+                        }
                     }
                 } else if pid != self.own_pid && !is_local_or_multicast(remote_ip) {
                     self.other_tx_bytes.fetch_add(sz, Ordering::Relaxed);
@@ -522,6 +617,9 @@ impl EtwSharedState {
                         self.game_udp_rx_pkts.fetch_add(1, Ordering::Relaxed);
                         self.game_udp_rx_bytes.fetch_add(sz, Ordering::Relaxed);
                         self.last_udp_rx_ms.store(wall_ms, Ordering::Relaxed);
+                        if let Ok(mut fl) = self.udp_flows.try_lock() {
+                            fl.record(remote_ip, remote_port, wall_ms);
+                        }
 
                         // Filter IAT & jitter strictly to primary game server IP when known
                         // so region_user / user / EOS Voice UDP sockets never pollute battle jitter.
@@ -663,17 +761,29 @@ impl EtwNetMonitor {
 
     /// Takes a 100ms telemetry snapshot and resets the per-bucket peak RX IAT counter.
     pub fn take_snapshot(&self) -> EtwNetSnapshot {
-        let remote_raw = self.shared.active_remote_ip.load(Ordering::Relaxed);
-        let active_remote_ip = if remote_raw != 0 {
-            Some(Ipv4Addr::from(remote_raw))
+        let now_ms = self.shared.started_at.elapsed().as_millis() as u64;
+        let dom = self
+            .shared
+            .udp_flows
+            .try_lock()
+            .ok()
+            .and_then(|fl| fl.dominant(now_ms));
+        let (active_remote_ip, active_remote_port) = if let Some((ip, port)) = dom {
+            (Some(ip), port)
         } else {
-            None
+            let remote_raw = self.shared.active_remote_ip.load(Ordering::Relaxed);
+            let ip = if remote_raw != 0 {
+                Some(Ipv4Addr::from(remote_raw))
+            } else {
+                None
+            };
+            (ip, self.shared.active_remote_port.load(Ordering::Relaxed))
         };
         let j_ms = ((self.shared.jitter_us_x16.load(Ordering::Relaxed) / 16) / 1_000)
             .min(u16::MAX as u64) as u16;
         EtwNetSnapshot {
             active: self.shared.active.load(Ordering::Relaxed),
-            elapsed_ms: self.shared.started_at.elapsed().as_millis() as u64,
+            elapsed_ms: now_ms,
             game_udp_tx_pkts: self.shared.game_udp_tx_pkts.load(Ordering::Relaxed),
             game_udp_rx_pkts: self.shared.game_udp_rx_pkts.load(Ordering::Relaxed),
             game_udp_tx_bytes: self.shared.game_udp_tx_bytes.load(Ordering::Relaxed),
@@ -690,9 +800,20 @@ impl EtwNetMonitor {
             peak_udp_rx_iat_ms: self.shared.peak_udp_rx_iat_ms.swap(0, Ordering::Relaxed),
             udp_rx_jitter_ms: j_ms,
             active_remote_ip,
-            active_remote_port: self.shared.active_remote_port.load(Ordering::Relaxed),
+            active_remote_port,
             events_processed: self.shared.events_processed.load(Ordering::Relaxed),
         }
+    }
+
+    /// Returns all unique game UDP `(IPv4, port)` endpoints observed within the last 60 seconds,
+    /// ordered by activity so multi-game discovery sees every EU server cluster the game touches.
+    pub fn recent_remote_udp_endpoints(&self) -> Vec<(Ipv4Addr, u16)> {
+        let now_ms = self.shared.started_at.elapsed().as_millis() as u64;
+        self.shared
+            .udp_flows
+            .lock()
+            .map(|fl| fl.recent_all(now_ms))
+            .unwrap_or_default()
     }
 
     /// Returns the top non-game bandwidth-consuming PIDs over the double-buffered sliding window.

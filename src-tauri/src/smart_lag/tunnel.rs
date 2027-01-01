@@ -29,7 +29,8 @@ use crate::smart_lag::{
         FecStaggerPacer, FEC_FLAG_STORM, FEC_HDR_LEN, WARP_INNER_MTU,
     },
     packet::{
-        build_ipv4_icmp_echo_sized, clamp_tcp_mss, clear_wg_reserved, fragment_ipv4_packet,
+        build_ipv4_icmp_echo_sized, build_ipv4_tcp_probe_packet, clamp_tcp_mss, clear_wg_reserved,
+        fragment_ipv4_packet,
         ip_checksum, patch_wg_reserved, synthesize_icmp_frag_needed, FastNatCache,
         Ipv4Reassembler, NatTable, ReasmKey, INNER_MTU, PROBE_ICMP_ID,
     },
@@ -294,8 +295,14 @@ struct PendingProbe {
     reply_ms: Option<f32>,
 }
 
+struct PendingTcpProbe {
+    sent_at: Instant,
+    reply_ms: Option<f32>,
+}
+
 struct ProbeTrackerInner {
     pending: HashMap<u16, PendingProbe>,
+    tcp_pending: HashMap<(Ipv4Addr, u16, u16), PendingTcpProbe>,
     reassembler: Ipv4Reassembler,
     orphan_frags: VecDeque<(ReasmKey, Vec<u8>, Instant)>,
 }
@@ -310,11 +317,99 @@ impl ProbeTracker {
         Self {
             inner: Mutex::new(ProbeTrackerInner {
                 pending: HashMap::new(),
+                tcp_pending: HashMap::new(),
                 reassembler: Ipv4Reassembler::new(),
                 orphan_frags: VecDeque::with_capacity(ORPHAN_FRAG_MAX),
             }),
             cv: Condvar::new(),
         }
+    }
+
+    fn register_tcp(&self, dst: Ipv4Addr, dport: u16, sport: u16, sent_at: Instant) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.tcp_pending
+            .retain(|_, p| p.sent_at.elapsed() < Duration::from_secs(5));
+        g.tcp_pending.insert(
+            (dst, dport, sport),
+            PendingTcpProbe {
+                sent_at,
+                reply_ms: None,
+            },
+        );
+    }
+
+    fn wait_tcp_reply(
+        &self,
+        dst: Ipv4Addr,
+        dport: u16,
+        sport: u16,
+        timeout: Duration,
+        stop_flag: &AtomicBool,
+    ) -> Option<f32> {
+        let key = (dst, dport, sport);
+        let deadline = Instant::now() + timeout;
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let p = g.tcp_pending.get(&key)?;
+            if let Some(ms) = p.reply_ms {
+                g.tcp_pending.remove(&key);
+                return Some(ms);
+            }
+            if stop_flag.load(Ordering::Acquire) {
+                g.tcp_pending.remove(&key);
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                g.tcp_pending.remove(&key);
+                return None;
+            }
+            let wait_for = (deadline - now).min(Duration::from_millis(50));
+            let (new_g, _) = self
+                .cv
+                .wait_timeout(g, wait_for)
+                .unwrap_or_else(|e| e.into_inner());
+            g = new_g;
+        }
+    }
+
+    /// Consumes inbound TCP SYN-ACK / RST packets matching a pending in-tunnel TCP probe.
+    /// Returns `Some(true)` if consumed AND a clean TCP RST should be sent (for SYN-ACK),
+    /// `Some(false)` if consumed (RST received, no reply needed), or `None` if not our probe.
+    fn try_consume_inbound_tcp(&self, pkt: &[u8]) -> Option<(bool, Ipv4Addr, Ipv4Addr, u16, u16, u32)> {
+        if pkt.len() < 40 || (pkt[0] >> 4) != 4 || pkt[9] != 6 {
+            return None;
+        }
+        let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+        if ihl < 20 || pkt.len() < ihl + 20 {
+            return None;
+        }
+        let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+        if !(59_100..=59_999).contains(&dst_port) {
+            return None;
+        }
+        let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+        let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+        let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+        let flags = pkt[ihl + 13];
+        let ack_num = u32::from_be_bytes([
+            pkt[ihl + 8],
+            pkt[ihl + 9],
+            pkt[ihl + 10],
+            pkt[ihl + 11],
+        ]);
+        let is_syn_ack = (flags & 0x12) == 0x12;
+        let is_rst = (flags & 0x04) != 0;
+        if !is_syn_ack && !is_rst {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let p = g.tcp_pending.get_mut(&(src_ip, src_port, dst_port))?;
+        if p.reply_ms.is_none() {
+            p.reply_ms = Some((p.sent_at.elapsed().as_secs_f32() * 1000.0).max(0.5));
+            self.cv.notify_all();
+        }
+        Some((is_syn_ack, dst_ip, src_ip, dst_port, src_port, ack_num))
     }
 
     fn register(&self, seq: u16, dst: Ipv4Addr, expected_min_len: usize, sent_at: Instant) {
@@ -1562,6 +1657,48 @@ impl TunnelDataPlane {
                             continue;
                         }
 
+                        if delivered_v4 {
+                            if let Some((need_rst, local_ip, remote_ip, sport, dport, seq_for_rst)) =
+                                rx_probe.try_consume_inbound_tcp(rx_pkt)
+                            {
+                                if need_rst && !rx_slot.retired.load(Ordering::Acquire) {
+                                    let rst_pkt = build_ipv4_tcp_probe_packet(
+                                        local_ip,
+                                        remote_ip,
+                                        sport,
+                                        dport,
+                                        seq_for_rst,
+                                        0,
+                                        0x04, // RST
+                                    );
+                                    let base = dec_buf.as_ptr() as usize;
+                                    let cap = dec_buf.len();
+                                    let rst_range = {
+                                        let mut tg =
+                                            rx_slot.tunn.lock().unwrap_or_else(|e| e.into_inner());
+                                        match tg.encapsulate(&rst_pkt, dec_buf) {
+                                            TunnResult::WriteToNetwork(b) => {
+                                                patch_wg_reserved(b, rx_slot.reserved);
+                                                Some(slice_range_from_base(base, cap, b))
+                                            }
+                                            _ => None,
+                                        }
+                                    };
+                                    if let Some((s, e)) = rst_range {
+                                        let _ = send_wg_to_slot(
+                                            &rx_slot,
+                                            &dec_buf[s..e],
+                                            false,
+                                            false,
+                                            &rx_fec_pacer,
+                                            Some(&rx_send_errs),
+                                            Some(&rx_send_os_err),
+                                        );
+                                    }
+                                }
+                                break;
+                            }
+                        }
                         if delivered_v4 && !rx_probe.try_consume_inbound_icmp(rx_pkt) {
                             let pkt_src_u32 = if rx_pkt.len() >= 20 {
                                 u32::from_be_bytes([rx_pkt[12], rx_pkt[13], rx_pkt[14], rx_pkt[15]])
@@ -1943,6 +2080,93 @@ impl TunnelDataPlane {
             }
             if i + 1 < count && !self.stop_flag.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(65));
+            }
+        }
+
+        compute_ping_stats(&rtts, count)
+    }
+
+    /// Sends raw IPv4 TCP SYN probes inside the live WireGuard tunnel (dedicated source ports
+    /// `59100..=59999`, with automatic clean RST on SYN-ACK) to measure exact real-time RTT
+    /// to ICMP-blocked cloud game datacenters (AWS, GCP, Azure, Riot, Epic).
+    pub fn probe_tcp_syn_in_tunnel(
+        &self,
+        dst: Ipv4Addr,
+        port: u16,
+        count: usize,
+        timeout_ms: u32,
+    ) -> Option<PingStats> {
+        if count == 0 || port == 0 || self.stop_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        let slot = self.active_slot.read().ok().and_then(|g| g.clone())?;
+        let timeout = Duration::from_millis(timeout_ms.max(400) as u64);
+        let mut enc_buf = vec![0u8; 2048];
+        let mut rtts = Vec::with_capacity(count);
+
+        for i in 0..count {
+            if self.stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let seq = self.probe_seq.fetch_add(1, Ordering::Relaxed);
+            let sport = 59_100 + (seq % 900);
+            let seq_num = 0x534C_0000u32.wrapping_add(seq as u32);
+            let syn_pkt = build_ipv4_tcp_probe_packet(
+                slot.tun_ip,
+                dst,
+                sport,
+                port,
+                seq_num,
+                0,
+                0x02, // SYN
+            );
+            let sent_at = Instant::now();
+            self.probe_tracker.register_tcp(dst, port, sport, sent_at);
+
+            let send_range = {
+                #[cfg(target_os = "windows")]
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                }
+                let base = enc_buf.as_ptr() as usize;
+                let cap = enc_buf.len();
+                let res = {
+                    let mut tg = slot.tunn.lock().unwrap_or_else(|e| e.into_inner());
+                    match tg.encapsulate(&syn_pkt, &mut enc_buf) {
+                        TunnResult::WriteToNetwork(b) => {
+                            patch_wg_reserved(b, slot.reserved);
+                            Some(slice_range_from_base(base, cap, b))
+                        }
+                        _ => None,
+                    }
+                };
+                #[cfg(target_os = "windows")]
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), 0);
+                }
+                res
+            };
+
+            if let Some((start, end)) = send_range {
+                let _ = send_wg_to_slot(
+                    &slot,
+                    &enc_buf[start..end],
+                    false,
+                    false,
+                    &self.fec_pacer,
+                    Some(&self.tx_send_errors),
+                    Some(&self.tx_send_last_os_err),
+                );
+            }
+
+            if let Some(ms) =
+                self.probe_tracker
+                    .wait_tcp_reply(dst, port, sport, timeout, &self.stop_flag)
+            {
+                rtts.push(ms);
+            }
+            if i + 1 < count && !self.stop_flag.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(55));
             }
         }
 

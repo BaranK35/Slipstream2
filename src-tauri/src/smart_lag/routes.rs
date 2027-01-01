@@ -335,14 +335,22 @@ fn compute_desired(prefix: Prefix24, input: &PrefixEvalInput, current: RouteVia)
             let (Some(direct), Some(tunnel)) = (input.direct, input.tunnel) else {
                 return RouteVia::Direct;
             };
-            // Never touch US/Asia servers (>115ms direct) in other games!
-            if tunnel.loss_pct != 0 || direct.median_ms > 115 || tunnel.median_ms > 100 {
+            // Never touch US/Asia servers (>125ms direct) in other games!
+            if tunnel.loss_pct != 0 || direct.median_ms > 125 || tunnel.median_ms > 105 {
                 return RouteVia::Direct;
             }
-            let min_gain_ms: u32 = if current == RouteVia::Tunnel { 1 } else { 3 };
-            let clearly_faster = tunnel.median_ms.saturating_add(min_gain_ms) <= direct.median_ms;
-            let direct_lossy_rescue = direct.loss_pct >= 8 && tunnel.median_ms <= direct.median_ms;
-            if clearly_faster || direct_lossy_rescue {
+            let clearly_faster = if current == RouteVia::Tunnel {
+                // Tiny 1ms deadband when already on Tunnel so minor jitter doesn't flap
+                tunnel.median_ms <= direct.median_ms.saturating_add(1)
+            } else {
+                // Must genuinely beat direct ping by >=2ms to enter Tunnel (captures AWS/GCP/i3D/OVH/Roblox/Valve EU)
+                tunnel.median_ms.saturating_add(2) <= direct.median_ms
+            };
+            let direct_lossy_rescue = direct.loss_pct >= 5 && tunnel.median_ms <= direct.median_ms;
+            let direct_jittery_rescue = direct.jitter_ms >= 6.0
+                && tunnel.jitter_ms + 2.5 < direct.jitter_ms
+                && tunnel.median_ms <= direct.median_ms;
+            if clearly_faster || direct_lossy_rescue || direct_jittery_rescue {
                 RouteVia::Tunnel
             } else {
                 RouteVia::Direct
@@ -831,7 +839,7 @@ mod tests {
         let marginal_gain = PrefixEvalInput {
             role: SubnetRole::MultiGameEu,
             direct: Some(stats(52, 0)),
-            tunnel: Some(stats(50, 0)), // Only 2ms gain (<4ms threshold) -> stays Direct
+            tunnel: Some(stats(51, 0)), // Only 1ms gain (<2ms threshold) -> stays Direct
             ..us_rbx_in
         };
         assert_eq!(mgr.update_prefix(p_eu_rbx, marginal_gain), RouteVia::Direct);

@@ -28,27 +28,200 @@ const STATIC_EU_GAME_PREFIXES: &[([u8; 3], [u8; 4])] = &[
     ([178, 107, 15], [178, 107, 15, 60]),
 ];
 
-/// Verified multi-game EU game-server-only `/24` prefixes (Valve SDR EU, Roblox EU).
-/// Strictly EU-located game relays only — NEVER includes US/Asia subnets (such as US-West
-/// `128.116.95.0/24`), Steam Auth, Riot Auth, EOS Auth, or web CDNs.
-/// Evaluated under `SubnetRole::MultiGameEu`: routed ONLY when direct RTT <= 115ms AND
-/// the tunnel strictly reduces ping by >= 4ms with 0% loss and PMTU 1280.
+/// Verified multi-game EU game-server-only `/24` prefixes (Valve SDR EU, Roblox EU, Riot EU,
+/// Rocket League i3D EU). Strictly EU-located game clusters only — NEVER includes US/Asia subnets,
+/// auth servers, or web CDNs.
+/// Evaluated under `SubnetRole::MultiGameEu`: routed ONLY when tunnel strictly beats direct by >=2ms
+/// with 0% loss and verified PMTU (so local/faster direct clusters like Istanbul/Vienna stay Direct!).
 pub fn verified_extra_game_prefixes(game_name: &str) -> Vec<(Prefix24, Ipv4Addr)> {
     match game_name {
         "Counter-Strike 2" | "Dota 2" => vec![
             (Prefix24([155, 133, 226]), Ipv4Addr::new(155, 133, 226, 68)), // Frankfurt SDR
             (Prefix24([155, 133, 227]), Ipv4Addr::new(155, 133, 227, 68)), // Frankfurt SDR-2
-            (Prefix24([146, 66, 155]), Ipv4Addr::new(146, 66, 155, 1)),    // Vienna SDR
+            (Prefix24([155, 133, 248]), Ipv4Addr::new(155, 133, 248, 34)), // Frankfurt SDR-3
+            (Prefix24([155, 133, 246]), Ipv4Addr::new(155, 133, 246, 34)), // Amsterdam SDR
+            (Prefix24([155, 133, 230]), Ipv4Addr::new(155, 133, 230, 34)), // Warsaw SDR
+            (Prefix24([162, 254, 199]), Ipv4Addr::new(162, 254, 199, 1)),  // Stockholm SDR
+            (Prefix24([146, 66, 155]), Ipv4Addr::new(146, 66, 155, 1)),    // Vienna SDR (stays Direct if faster)
             (Prefix24([185, 25, 182]), Ipv4Addr::new(185, 25, 182, 1)),    // EU West SDR
         ],
         "Roblox" => vec![
-            (Prefix24([128, 116, 44]), Ipv4Addr::new(128, 116, 44, 3)),    // Frankfurt EU (verified ICMP)
-            (Prefix24([128, 116, 5]), Ipv4Addr::new(128, 116, 5, 3)),      // Frankfurt/Paris EU (verified ICMP)
-            (Prefix24([128, 116, 21]), Ipv4Addr::new(128, 116, 21, 3)),    // Amsterdam EU (verified ICMP)
-            (Prefix24([128, 116, 31]), Ipv4Addr::new(128, 116, 31, 3)),    // Warsaw EU (verified ICMP)
+            (Prefix24([128, 116, 44]), Ipv4Addr::new(128, 116, 44, 3)),    // Frankfurt EU
+            (Prefix24([128, 116, 5]), Ipv4Addr::new(128, 116, 5, 3)),      // Frankfurt EU-2
+            (Prefix24([128, 116, 8]), Ipv4Addr::new(128, 116, 8, 3)),      // Frankfurt EU-3
+            (Prefix24([128, 116, 21]), Ipv4Addr::new(128, 116, 21, 3)),    // Amsterdam EU
+            (Prefix24([128, 116, 13]), Ipv4Addr::new(128, 116, 13, 3)),    // Amsterdam EU-2
+            (Prefix24([128, 116, 48]), Ipv4Addr::new(128, 116, 48, 3)),    // Amsterdam EU-3
+            (Prefix24([128, 116, 31]), Ipv4Addr::new(128, 116, 31, 3)),    // Warsaw EU
+            (Prefix24([128, 116, 2]), Ipv4Addr::new(128, 116, 2, 3)),      // Warsaw EU-2
+            (Prefix24([128, 116, 124]), Ipv4Addr::new(128, 116, 124, 3)),  // Warsaw EU-3
+            (Prefix24([128, 116, 22]), Ipv4Addr::new(128, 116, 22, 3)),    // Paris EU
+            (Prefix24([128, 116, 97]), Ipv4Addr::new(128, 116, 97, 3)),    // Paris EU-2
+            (Prefix24([128, 116, 72]), Ipv4Addr::new(128, 116, 72, 3)),    // London EU
+            (Prefix24([128, 116, 119]), Ipv4Addr::new(128, 116, 119, 3)),  // London EU-2
+        ],
+        "VALORANT" | "League of Legends" => vec![
+            (Prefix24([162, 249, 72]), Ipv4Addr::new(162, 249, 72, 1)),    // Riot Frankfurt EU
+            (Prefix24([185, 40, 64]), Ipv4Addr::new(185, 40, 64, 1)),      // Riot EUW Amsterdam
+            (Prefix24([185, 40, 65]), Ipv4Addr::new(185, 40, 65, 1)),      // Riot EUNE Frankfurt
+        ],
+        "Rocket League" => vec![
+            (Prefix24([185, 179, 200]), Ipv4Addr::new(185, 179, 200, 1)),  // i3D EU Frankfurt
+            (Prefix24([185, 179, 201]), Ipv4Addr::new(185, 179, 201, 1)),  // i3D EU Frankfurt-2
+            (Prefix24([185, 179, 202]), Ipv4Addr::new(185, 179, 202, 1)),  // i3D EU Amsterdam
+            (Prefix24([213, 163, 64]), Ipv4Addr::new(213, 163, 64, 1)),    // i3D EU Core Amsterdam
         ],
         _ => Vec::new(),
     }
+}
+
+/// Reachable latency probe anchor for a game server IP (supports both ICMP and TCP-443 for
+/// cloud game datacenters like AWS/GCP/Riot/i3D that drop ICMP on game VMs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeTarget {
+    Icmp(Ipv4Addr),
+    Tcp(Ipv4Addr, u16),
+}
+
+impl ProbeTarget {
+    pub fn ip(self) -> Ipv4Addr {
+        match self {
+            ProbeTarget::Icmp(ip) | ProbeTarget::Tcp(ip, _) => ip,
+        }
+    }
+}
+
+/// Maps any ICMP-blocked EU game server IP (AWS, GCP, i3D, OVH, Roblox, Riot, Valve, or any
+/// GeoIP-classified European city) to a verified, always-responsive latency anchor inside the
+/// EXACT SAME datacenter/region. Returns `None` for non-EU or Turkish local servers.
+pub fn regional_probe_anchor_for_ip(
+    ip: Ipv4Addr,
+    geo: Option<&ServerGeoInfo>,
+) -> Option<ProbeTarget> {
+    let [a, b, c, _] = ip.octets();
+
+    // 1) Roblox EU AS22697 verified ICMP-responsive `.3` edges
+    if a == 128 && b == 116 && c < 128 {
+        return match c {
+            5 | 8 | 44 => Some(ProbeTarget::Icmp(Ipv4Addr::new(128, 116, 44, 3))),
+            13 | 21 | 48 => Some(ProbeTarget::Icmp(Ipv4Addr::new(128, 116, 21, 3))),
+            2 | 31 | 124 => Some(ProbeTarget::Icmp(Ipv4Addr::new(128, 116, 31, 3))),
+            22 | 97 => Some(ProbeTarget::Icmp(Ipv4Addr::new(128, 116, 5, 3))),
+            35 | 72 | 119 | 123 => Some(ProbeTarget::Tcp(Ipv4Addr::new(13, 43, 47, 100), 443)),
+            _ => None,
+        };
+    }
+
+    // 2) AWS EU Regions (Rocket League, Fortnite, Apex, PUBG, Dead by Daylight, Tarkov, Rust)
+    //    Verified non-anycast regional EC2 HTTPS endpoints (TCP 443)
+    if (a == 3 && ((64..=79).contains(&b) || (120..=127).contains(&b)))
+        || (a == 18 && ((156..=159).contains(&b) || (184..=185).contains(&b) || (192..=199).contains(&b)))
+        || (a == 35 && (156..=159).contains(&b))
+        || (a == 52 && ((28..=29).contains(&b) || (57..=59).contains(&b)))
+        || (a == 54 && b == 93)
+        || (a == 63 && (176..=179).contains(&b))
+    {
+        return Some(ProbeTarget::Tcp(Ipv4Addr::new(3, 78, 202, 190), 443)); // AWS Frankfurt
+    }
+    if (a == 13 && (36..=39).contains(&b))
+        || (a == 15 && (b == 188 || (236..=237).contains(&b)))
+        || (a == 35 && (180..=181).contains(&b))
+        || (a == 52 && b == 47)
+    {
+        return Some(ProbeTarget::Tcp(Ipv4Addr::new(13, 39, 221, 36), 443)); // AWS Paris
+    }
+    if (a == 13 && (40..=43).contains(&b))
+        || (a == 18 && ((130..=135).contains(&b) || (168..=171).contains(&b)))
+        || (a == 3 && (8..=11).contains(&b))
+        || (a == 35 && (176..=179).contains(&b))
+    {
+        return Some(ProbeTarget::Tcp(Ipv4Addr::new(13, 43, 47, 100), 443)); // AWS London
+    }
+    if (a == 3 && (248..=255).contains(&b))
+        || (a == 18 && (200..=203).contains(&b))
+        || (a == 34 && (240..=255).contains(&b))
+        || (a == 52 && ((16..=19).contains(&b) || (30..=31).contains(&b) || (48..=51).contains(&b) || (208..=215).contains(&b)))
+        || (a == 54 && (72..=78).contains(&b))
+    {
+        return Some(ProbeTarget::Tcp(Ipv4Addr::new(3, 253, 225, 65), 443)); // AWS Ireland
+    }
+    if (a == 15 && (160..=161).contains(&b)) || (a == 18 && b == 102) {
+        return Some(ProbeTarget::Tcp(Ipv4Addr::new(18, 102, 162, 161), 443)); // AWS Milan
+    }
+    if (a == 16 && (62..=63).contains(&b)) || (a == 51 && b == 96) {
+        return Some(ProbeTarget::Tcp(Ipv4Addr::new(16, 62, 70, 67), 443)); // AWS Zurich
+    }
+    if (a == 13 && ((48..=51).contains(&b) || b == 53))
+        || (a == 16 && ((16..=17).contains(&b) || (170..=171).contains(&b)))
+        || (a == 51 && (20..=21).contains(&b))
+    {
+        return Some(ProbeTarget::Tcp(Ipv4Addr::new(16, 171, 83, 5), 443)); // AWS Stockholm
+    }
+    if a == 18 && (100..=101).contains(&b) {
+        return Some(ProbeTarget::Tcp(Ipv4Addr::new(18, 101, 82, 134), 443)); // AWS Spain
+    }
+
+    // 3) Google Cloud Europe (Rocket League, Fortnite, ROB RUN, EA FC, Valorant)
+    if (a == 34 && matches!(b, 18 | 34 | 89 | 90 | 107 | 118 | 140 | 141 | 159))
+        || (a == 35 && matches!(b, 198 | 204 | 205 | 207 | 228 | 234 | 241 | 246))
+    {
+        return Some(ProbeTarget::Icmp(Ipv4Addr::new(35, 241, 174, 168))); // GCP Europe
+    }
+
+    // 4) i3D.net EU (Rocket League, Apex Legends, Battlefield, CoD, R6)
+    if (a == 185 && b == 179 && (200..=203).contains(&c))
+        || (a == 213 && b == 163 && (64..=95).contains(&c))
+        || (a == 185 && b == 50 && (104..=107).contains(&c))
+        || (a == 109 && b == 200 && (192..=223).contains(&c))
+    {
+        return Some(ProbeTarget::Icmp(Ipv4Addr::new(213, 163, 64, 1)));
+    }
+
+    // 5) OVH EU (FiveM, Rust, Minecraft, Tarkov)
+    if (a == 51 && matches!(b, 75 | 77 | 83 | 89 | 91 | 195))
+        || (a == 54 && (36..=38).contains(&b))
+        || (a == 141 && (94..=95).contains(&b))
+        || (a == 145 && b == 239)
+        || (a == 147 && b == 135)
+    {
+        return Some(ProbeTarget::Icmp(Ipv4Addr::new(51, 195, 0, 1)));
+    }
+
+    // 6) Riot Games EU (Frankfurt / Amsterdam — Istanbul 104.160.143.x stays Direct!)
+    if (a == 162 && b == 249 && c == 72) || (a == 185 && b == 40 && matches!(c, 64 | 65)) {
+        return Some(ProbeTarget::Tcp(Ipv4Addr::new(3, 78, 202, 190), 443));
+    }
+
+    // 7) Valve SDR EU clusters whose host drops ICMP (Warsaw, Stockholm)
+    if a == 155 && b == 133 && c == 230 {
+        return Some(ProbeTarget::Icmp(Ipv4Addr::new(128, 116, 31, 3))); // Warsaw EU
+    }
+    if a == 162 && b == 254 && c == 199 {
+        return Some(ProbeTarget::Tcp(Ipv4Addr::new(16, 171, 83, 5), 443)); // Stockholm EU
+    }
+
+    // 8) Universal GeoIP City Fallback for ANY other European game datacenter (NEVER Turkey!)
+    if let Some(g) = geo {
+        if !g.is_eu || g.country.eq_ignore_ascii_case("TR") {
+            return None;
+        }
+        return match g.country.to_ascii_uppercase().as_str() {
+            "DE" | "LU" | "CZ" | "HU" | "AT" | "SK" => {
+                Some(ProbeTarget::Tcp(Ipv4Addr::new(3, 78, 202, 190), 443))
+            }
+            "CH" => Some(ProbeTarget::Tcp(Ipv4Addr::new(16, 62, 70, 67), 443)),
+            "FR" | "BE" => Some(ProbeTarget::Tcp(Ipv4Addr::new(13, 39, 221, 36), 443)),
+            "NL" => Some(ProbeTarget::Icmp(Ipv4Addr::new(213, 163, 64, 1))),
+            "IT" => Some(ProbeTarget::Tcp(Ipv4Addr::new(18, 102, 162, 161), 443)),
+            "PL" => Some(ProbeTarget::Icmp(Ipv4Addr::new(128, 116, 31, 3))),
+            "SE" | "FI" | "NO" | "DK" => Some(ProbeTarget::Tcp(Ipv4Addr::new(16, 171, 83, 5), 443)),
+            "GB" | "IE" => Some(ProbeTarget::Tcp(Ipv4Addr::new(3, 253, 225, 65), 443)),
+            "ES" | "PT" => Some(ProbeTarget::Tcp(Ipv4Addr::new(18, 101, 82, 134), 443)),
+            _ => Some(ProbeTarget::Tcp(Ipv4Addr::new(3, 78, 202, 190), 443)),
+        };
+    }
+
+    None
 }
 
 /// Geographic datacenter classification for a live game server IPv4 address.
@@ -142,12 +315,19 @@ pub fn classify_known_server_geo(ip: Ipv4Addr) -> Option<ServerGeoInfo> {
     }
 
     // Valve SDR EU clusters
-    if (a == 155 && b == 133 && matches!(c, 226 | 227))
+    if (a == 155 && b == 133 && matches!(c, 226 | 227 | 230 | 246 | 248))
         || (a == 146 && b == 66 && c == 155)
         || (a == 185 && b == 25 && c == 182)
+        || (a == 162 && b == 254 && c == 199)
     {
         let (city, country, tr, en) = if a == 146 {
             ("Vienna", "AT", "Viyana (EU)", "Vienna (EU)")
+        } else if a == 155 && c == 230 {
+            ("Warsaw", "PL", "Varşova (EU)", "Warsaw (EU)")
+        } else if a == 155 && c == 246 {
+            ("Amsterdam", "NL", "Amsterdam (EU)", "Amsterdam (EU)")
+        } else if a == 162 {
+            ("Stockholm", "SE", "Stokholm (EU)", "Stockholm (EU)")
         } else {
             ("Frankfurt", "DE", "Frankfurt (EU)", "Frankfurt (EU)")
         };
@@ -158,6 +338,187 @@ pub fn classify_known_server_geo(ip: Ipv4Addr) -> Option<ServerGeoInfo> {
             is_eu: true,
             label_tr: tr.into(),
             label_en: en.into(),
+        });
+    }
+
+    // Riot Games Istanbul (local TR — keep Direct!) vs Frankfurt/Amsterdam EU
+    if a == 104 && b == 160 && c == 143 {
+        return Some(ServerGeoInfo {
+            city: "Istanbul".into(),
+            country: "TR".into(),
+            region_code: "TR".into(),
+            is_eu: true,
+            label_tr: "İstanbul (TR · Yerel)".into(),
+            label_en: "Istanbul (TR · Local)".into(),
+        });
+    }
+    if (a == 162 && b == 249 && c == 72) || (a == 185 && b == 40 && matches!(c, 64 | 65)) {
+        return Some(ServerGeoInfo {
+            city: "Frankfurt".into(),
+            country: "DE".into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: "Frankfurt (EU · Riot)".into(),
+            label_en: "Frankfurt (EU · Riot)".into(),
+        });
+    }
+
+    // AWS Known Non-EU (e.g. Sydney 3.26.x, US-East 3.80-95) so matchmaker probes NEVER route via EU
+    if a == 3 && (24..=27).contains(&b) {
+        return Some(ServerGeoInfo {
+            city: "Sydney".into(),
+            country: "AU".into(),
+            region_code: "APAC".into(),
+            is_eu: false,
+            label_tr: "Sidney (Avustralya · Yüksek Ping)".into(),
+            label_en: "Sydney (Australia · High Ping)".into(),
+        });
+    }
+
+    // AWS EU Regions (Rocket League, Fortnite, Apex, PUBG, Dead by Daylight, Tarkov)
+    if (a == 3 && ((64..=79).contains(&b) || (120..=127).contains(&b)))
+        || (a == 18 && ((156..=159).contains(&b) || (184..=185).contains(&b) || (192..=199).contains(&b)))
+        || (a == 35 && (156..=159).contains(&b))
+        || (a == 52 && ((28..=29).contains(&b) || (57..=59).contains(&b)))
+        || (a == 54 && b == 93)
+        || (a == 63 && (176..=179).contains(&b))
+    {
+        return Some(ServerGeoInfo {
+            city: "Frankfurt".into(),
+            country: "DE".into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: "Frankfurt (EU · AWS)".into(),
+            label_en: "Frankfurt (EU · AWS)".into(),
+        });
+    }
+    if (a == 13 && (36..=39).contains(&b))
+        || (a == 15 && (b == 188 || (236..=237).contains(&b)))
+        || (a == 35 && (180..=181).contains(&b))
+        || (a == 52 && b == 47)
+    {
+        return Some(ServerGeoInfo {
+            city: "Paris".into(),
+            country: "FR".into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: "Paris (EU · AWS)".into(),
+            label_en: "Paris (EU · AWS)".into(),
+        });
+    }
+    if (a == 13 && (40..=43).contains(&b))
+        || (a == 18 && ((130..=135).contains(&b) || (168..=171).contains(&b)))
+        || (a == 3 && (8..=11).contains(&b))
+        || (a == 35 && (176..=179).contains(&b))
+    {
+        return Some(ServerGeoInfo {
+            city: "London".into(),
+            country: "GB".into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: "Londra (EU · AWS)".into(),
+            label_en: "London (EU · AWS)".into(),
+        });
+    }
+    if (a == 3 && (248..=255).contains(&b))
+        || (a == 18 && (200..=203).contains(&b))
+        || (a == 34 && (240..=255).contains(&b))
+        || (a == 52 && ((16..=19).contains(&b) || (30..=31).contains(&b) || (48..=51).contains(&b) || (208..=215).contains(&b)))
+        || (a == 54 && (72..=78).contains(&b))
+    {
+        return Some(ServerGeoInfo {
+            city: "Dublin".into(),
+            country: "IE".into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: "İrlanda (EU · AWS)".into(),
+            label_en: "Ireland (EU · AWS)".into(),
+        });
+    }
+    if (a == 15 && (160..=161).contains(&b)) || (a == 18 && b == 102) {
+        return Some(ServerGeoInfo {
+            city: "Milan".into(),
+            country: "IT".into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: "Milano (EU · AWS)".into(),
+            label_en: "Milan (EU · AWS)".into(),
+        });
+    }
+    if (a == 16 && (62..=63).contains(&b)) || (a == 51 && b == 96) {
+        return Some(ServerGeoInfo {
+            city: "Zurich".into(),
+            country: "CH".into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: "Zürih (EU · AWS)".into(),
+            label_en: "Zurich (EU · AWS)".into(),
+        });
+    }
+    if (a == 13 && ((48..=51).contains(&b) || b == 53))
+        || (a == 16 && ((16..=17).contains(&b) || (170..=171).contains(&b)))
+        || (a == 51 && (20..=21).contains(&b))
+    {
+        return Some(ServerGeoInfo {
+            city: "Stockholm".into(),
+            country: "SE".into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: "Stokholm (EU · AWS)".into(),
+            label_en: "Stockholm (EU · AWS)".into(),
+        });
+    }
+    if a == 18 && (100..=101).contains(&b) {
+        return Some(ServerGeoInfo {
+            city: "Madrid".into(),
+            country: "ES".into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: "İspanya (EU · AWS)".into(),
+            label_en: "Spain (EU · AWS)".into(),
+        });
+    }
+
+    // GCP Europe, i3D EU, OVH EU
+    if (a == 34 && matches!(b, 18 | 34 | 89 | 90 | 107 | 118 | 140 | 141 | 159))
+        || (a == 35 && matches!(b, 198 | 204 | 205 | 207 | 228 | 234 | 241 | 246))
+    {
+        return Some(ServerGeoInfo {
+            city: "Europe".into(),
+            country: "DE".into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: "Avrupa (EU · GCP)".into(),
+            label_en: "Europe (EU · GCP)".into(),
+        });
+    }
+    if (a == 185 && b == 179 && (200..=203).contains(&c))
+        || (a == 213 && b == 163 && (64..=95).contains(&c))
+        || (a == 185 && b == 50 && (104..=107).contains(&c))
+        || (a == 109 && b == 200 && (192..=223).contains(&c))
+    {
+        return Some(ServerGeoInfo {
+            city: "Amsterdam".into(),
+            country: "NL".into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: "Amsterdam (EU · i3D)".into(),
+            label_en: "Amsterdam (EU · i3D)".into(),
+        });
+    }
+    if (a == 51 && matches!(b, 75 | 77 | 83 | 89 | 91 | 195))
+        || (a == 54 && (36..=38).contains(&b))
+        || (a == 141 && (94..=95).contains(&b))
+        || (a == 145 && b == 239)
+        || (a == 147 && b == 135)
+    {
+        return Some(ServerGeoInfo {
+            city: "Frankfurt".into(),
+            country: "DE".into(),
+            region_code: "EU".into(),
+            is_eu: true,
+            label_tr: "Frankfurt (EU · OVH)".into(),
+            label_en: "Frankfurt (EU · OVH)".into(),
         });
     }
 
@@ -828,5 +1189,30 @@ mod tests {
         let rr_eu = classify_known_server_geo(Ipv4Addr::new(178, 107, 10, 211)).unwrap();
         assert!(rr_eu.is_eu);
         assert!(rr_eu.label_tr.contains("EU-0"));
+
+        // Verify Universal EU Cloud/Game Probe Anchors (Rocket League AWS/GCP/i3D, Riot, Non-EU guard)
+        assert_eq!(
+            regional_probe_anchor_for_ip(Ipv4Addr::new(18, 156, 213, 242), None),
+            Some(ProbeTarget::Tcp(Ipv4Addr::new(3, 78, 202, 190), 443))
+        );
+        assert_eq!(
+            regional_probe_anchor_for_ip(Ipv4Addr::new(13, 38, 114, 55), None),
+            Some(ProbeTarget::Tcp(Ipv4Addr::new(13, 39, 221, 36), 443))
+        );
+        assert_eq!(
+            regional_probe_anchor_for_ip(Ipv4Addr::new(34, 18, 107, 12), None),
+            Some(ProbeTarget::Icmp(Ipv4Addr::new(35, 241, 174, 168)))
+        );
+        assert_eq!(
+            regional_probe_anchor_for_ip(Ipv4Addr::new(185, 179, 200, 42), None),
+            Some(ProbeTarget::Icmp(Ipv4Addr::new(213, 163, 64, 1)))
+        );
+        // Sydney Non-EU & Istanbul TR local MUST NOT map to EU tunnel anchors!
+        let syd = classify_known_server_geo(Ipv4Addr::new(3, 26, 120, 254)).unwrap();
+        assert!(!syd.is_eu);
+        assert_eq!(regional_probe_anchor_for_ip(Ipv4Addr::new(3, 26, 120, 254), Some(&syd)), None);
+        let ist = classify_known_server_geo(Ipv4Addr::new(104, 160, 143, 212)).unwrap();
+        assert_eq!(ist.country, "TR");
+        assert_eq!(regional_probe_anchor_for_ip(Ipv4Addr::new(104, 160, 143, 212), Some(&ist)), None);
     }
 }

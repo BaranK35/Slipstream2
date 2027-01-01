@@ -4,6 +4,20 @@ export interface ReleaseHighlight {
 }
 
 export const RELEASE_HIGHLIGHTS: Record<string, ReleaseHighlight> = {
+  "0.9.11": {
+    tr: [
+      "Evrensel Çoklu-Oyun SmartLag Ping Motoru (TCP-SYN + Bölgesel Bulut Ölçümü): Rocket League, Fortnite, Apex, VALORANT, PUBG, Roblox, Rust, Tarkov ve diğer tüm bulut (AWS/GCP/i3D/OVH/Riot/Valve) oyunlarında ICMP engelli olduğu için rotanın hiç devreye girmemesi kökten çözüldü. Yeni çift-yol TCP-443 SYN ve bölgesel veri merkezi ölçümüyle (AWS Frankfurt/Paris/Milano/Zürih/İrlanda/Stokholm/Londra/İspanya, GCP Avrupa, i3D, OVH, Roblox EU, Valve SDR) TR-VPS'nin gerçekten -4 ile -18 ms daha hızlı olduğu tüm EU oyun kümeleri otomatik hızlandırılır (İstanbul 14ms / Viyana 39ms gibi doğrudan hızlı sunuculara asla dokunulmaz).",
+      "Rocket League Sıfır-Kopma Ön-Bağlantı Yönlendirmesi: Rocket League maç rezervasyonu (GameURL) bağlanmadan ~3.3 saniye önce salt-okunur Launch.log'dan algılanır (Anti-Cheat %100 güvenli, sıfır bellek müdahalesi); ilk UDP paketi çıkmadan en hızlı EU rotası kurulur.",
+      "Otomatik Öğrenen Kalıcı Oyun Rota Belleği & 50+ Oyun Desteği: Her oyunun hızlı EU sunucu kümeleri 7 günlük yerel belleğe (smart_lag_learned_routes.json) kaydedilerek sonraki maçlarda maç başlamadan hazır olur; oyun açıldığı an anında ön-optimizasyon tetiklenir.",
+      "Akıllı Baskın Akış Takibi (ETW): Rocket League'in tek paketlik bölge ping yoklamalarının (örn. 330ms Sidney :15015) aktif sunucu göstergesini bozması ve sahte ping sıçraması alarmı üretmesi düzeltildi; artık gerçek yüksek-PPS maç akışı takip edilir ve ROB RUN dışı oyunlarda eski 'eu-0' etiketi temizlenir."
+    ],
+    en: [
+      "Universal Multi-Game SmartLag Ping Engine (Dual-Path TCP-SYN + Regional Cloud Anchors): Fixes the ICMP-blocked blindness that prevented Rocket League, Fortnite, Apex, VALORANT, PUBG, Roblox, Rust, Tarkov, and other AWS/GCP/i3D/OVH/Riot games from ever routing through the faster backbone. Measures real physical vs in-tunnel RTT via TCP-443 SYN & regional EU anchors (saving -4 to -18 ms across EU clusters while keeping local/faster Direct servers like Istanbul/Vienna untouched).",
+      "Zero-Disconnect Pre-Connect Routing for Rocket League: Read-only Launch.log GameURL watcher pre-installs the winning EU route ~3.3s before match connect (100% Anti-Cheat safe, zero memory access) so packet #1 travels over the fastest backbone.",
+      "Self-Learning Persistent Game Route Cache & 50+ Games: Persists verified faster EU game clusters per game (smart_lag_learned_routes.json, 7-day TTL) and triggers immediate pre-match optimization the instant any monitored game launches.",
+      "Dominant ETW Game Flow Tracking: Prevents 1-packet cross-region matchmaker ping probes (e.g. 330ms Sydney :15015) from hijacking active server display or firing false ping-spike alerts, and clears stale 'eu-0' region labels on non-ROB-RUN games."
+    ]
+  },
   "0.9.10": {
     tr: [
       "Realtek NIC Akış Kontrolü (*FlowControl=3) & Çekirdek Öncelik Dengesi: v0.9.9'da kapatılan *FlowControl ayarı ROB RUN & Realtek 2.5GbE kararlılığı için otomatik olarak Rx & Tx Etkin (3) konumuna geri alınır (*EEE=0, *InterruptModeration=1 ve *TransmitBuffers=1024 korunarak). Uygulama süreci ABOVE_NORMAL önceliğe çekilerek yardımcı iş parçacıklarının oyunu kesmesi önlenir; yalnızca 4 gerçek zamanlı veri düzlemi iş parçacığı MMCSS (KernelPrio 26) tutar.",

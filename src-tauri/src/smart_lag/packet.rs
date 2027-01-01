@@ -113,6 +113,64 @@ pub fn build_ipv4_icmp_echo_sized(
     pkt
 }
 
+/// Builds a valid 40-byte IPv4 + TCP probe packet (`SYN` = `0x02` or `RST` = `0x04`)
+/// with exact RFC 791 IPv4 header checksum and RFC 793 TCP pseudo-header checksum.
+/// Used by `TunnelDataPlane::probe_tcp_syn_in_tunnel` to measure real-time RTT to
+/// ICMP-blocked cloud game datacenters (AWS, GCP, Azure, Riot, Epic) inside the WireGuard tunnel.
+pub fn build_ipv4_tcp_probe_packet(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+    tcp_flags: u8,
+) -> Vec<u8> {
+    let mut pkt = vec![0u8; 40];
+    pkt[0] = 0x45; // IPv4, IHL = 5 (20 bytes)
+    pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+    pkt[4..6].copy_from_slice(&src_port.to_be_bytes());
+    pkt[6] = 0x40; // DF = 1
+    pkt[7] = 0;
+    pkt[8] = 64; // TTL
+    pkt[9] = 6; // TCP
+    pkt[12..16].copy_from_slice(&src.octets());
+    pkt[16..20].copy_from_slice(&dst.octets());
+    let ip_csum = ip_checksum(&pkt[0..20]);
+    pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    // TCP 20-byte header
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..28].copy_from_slice(&seq_num.to_be_bytes());
+    pkt[28..32].copy_from_slice(&ack_num.to_be_bytes());
+    pkt[32] = 0x50; // Data offset = 5 (20 bytes)
+    pkt[33] = tcp_flags;
+    pkt[34..36].copy_from_slice(&64240u16.to_be_bytes()); // Window size
+
+    // RFC 793 TCP pseudo-header + TCP header checksum
+    let mut sum: u32 = 0;
+    let s = src.octets();
+    let d = dst.octets();
+    sum += u16::from_be_bytes([s[0], s[1]]) as u32;
+    sum += u16::from_be_bytes([s[2], s[3]]) as u32;
+    sum += u16::from_be_bytes([d[0], d[1]]) as u32;
+    sum += u16::from_be_bytes([d[2], d[3]]) as u32;
+    sum += 6u32; // Protocol TCP
+    sum += 20u32; // TCP length
+    let mut i = 20;
+    while i < 40 {
+        sum += u16::from_be_bytes([pkt[i], pkt[i + 1]]) as u32;
+        i += 2;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let tcp_csum = !(sum as u16);
+    pkt[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
+    pkt
+}
+
 /// Patches the 3-byte Cloudflare WARP `reserved` client-id routing header into WireGuard frames.
 #[inline]
 pub fn patch_wg_reserved(buf: &mut [u8], reserved: [u8; 3]) {

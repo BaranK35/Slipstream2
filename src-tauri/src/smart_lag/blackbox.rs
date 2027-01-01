@@ -592,6 +592,7 @@ struct LiveForensicExtras {
     etw_events_total: u64,
     etw_remote_endpoint: Option<String>,
     etw_remote_ip_port: Option<(Ipv4Addr, u16)>,
+    etw_recent_endpoints: Vec<(Ipv4Addr, u16)>,
     etw_game_tcp_kb: u64,
     etw_other_kb: u64,
     etw_game_tcp_retrans: u64,
@@ -826,12 +827,17 @@ impl BlackboxRecorder {
                             .map(|name| !name.eq_ignore_ascii_case("ROB RUN"))
                             .unwrap_or(false)
                     };
-                    let game_probe_ip = if !target_ip.is_unspecified() {
-                        crate::smart_lag::fleet::roblox_probe_edge_for_ip(target_ip)
-                            .unwrap_or(target_ip)
+                    let game_probe_target = if !target_ip.is_unspecified() {
+                        let geo = crate::smart_lag::fleet::lookup_or_queue_server_geo(target_ip);
+                        crate::smart_lag::fleet::regional_probe_anchor_for_ip(
+                            target_ip,
+                            geo.as_ref(),
+                        )
+                        .unwrap_or(crate::smart_lag::fleet::ProbeTarget::Icmp(target_ip))
                     } else {
-                        Ipv4Addr::new(178, 107, 12, 77)
+                        crate::smart_lag::fleet::ProbeTarget::Icmp(Ipv4Addr::new(178, 107, 12, 77))
                     };
+                    let game_probe_ip = game_probe_target.ip();
                     // Backbone liveness check uses ROB RUN EU-0 Luxembourg only when checking tunnel health
                     // independently of ICMP-blocked game servers (prevents false TR-VPS failover).
                     let backbone_health_ip = if target_is_robrun_eu {
@@ -857,18 +863,24 @@ impl BlackboxRecorder {
                         return;
                     }
                     let dir_game_res = if probe_direct_game {
-                        probe::ping_physical(physical_ip, game_probe_ip, 1, 900)
-                            .filter(|st| st.samples > 0)
-                            .map(|st| st.median_ms.min(9999) as u16)
+                        match game_probe_target {
+                            crate::smart_lag::fleet::ProbeTarget::Icmp(ip) => {
+                                probe::ping_physical(physical_ip, ip, 1, 900)
+                            }
+                            crate::smart_lag::fleet::ProbeTarget::Tcp(ip, port) => {
+                                probe::tcp_ping_physical(physical_ip, ip, port, 1, 800)
+                            }
+                        }
+                        .filter(|st| st.samples > 0)
+                        .map(|st| st.median_ms.min(9999) as u16)
                     } else {
                         None
                     };
                     if pr_stop.load(Ordering::Acquire) {
                         return;
                     }
-                    // Layer 3: Skip in-tunnel ICMP probe_in_tunnel() during active bidirectional
-                    // combat (< 1.5s TX+RX flow) once an initial tunnel RTT baseline exists!
-                    // Eliminates 100% of Normal-priority slot.tunn.lock() contention mid-fight.
+                    // Layer 3: Skip in-tunnel probes during active bidirectional combat (< 1.5s TX+RX flow)
+                    // once an initial tunnel RTT baseline exists!
                     let existing_tun_baseline = {
                         let p = pr_state.lock().unwrap_or_else(|e| e.into_inner());
                         p.latest_game_tun_ms
@@ -883,7 +895,14 @@ impl BlackboxRecorder {
                         } else {
                             let g_res = dp_g
                                 .as_ref()
-                                .and_then(|dp| dp.probe_in_tunnel(game_probe_ip, 32, 1, 900))
+                                .and_then(|dp| match game_probe_target {
+                                    crate::smart_lag::fleet::ProbeTarget::Icmp(ip) => {
+                                        dp.probe_in_tunnel(ip, 32, 1, 900)
+                                    }
+                                    crate::smart_lag::fleet::ProbeTarget::Tcp(ip, port) => {
+                                        dp.probe_tcp_syn_in_tunnel(ip, port, 1, 800)
+                                    }
+                                })
                                 .filter(|st| st.samples > 0)
                                 .map(|st| st.median_ms.min(9999) as u16);
                             let b_res = if game_probe_ip == backbone_health_ip {
@@ -1352,13 +1371,17 @@ impl BlackboxRecorder {
                         } else {
                             None
                         };
-                        let bw_hogs = {
+                        let (bw_hogs, recent_eps) = {
                             let eg = sm_etw.lock().unwrap_or_else(|e| e.into_inner());
                             let raw_pids = eg
                                 .as_ref()
                                 .map(|e| e.top_bandwidth_pids(5))
                                 .unwrap_or_default();
-                            sys_sampler.resolve_bandwidth_hogs(&raw_pids)
+                            let eps = eg
+                                .as_ref()
+                                .map(|e| e.recent_remote_udp_endpoints())
+                                .unwrap_or_default();
+                            (sys_sampler.resolve_bandwidth_hogs(&raw_pids), eps)
                         };
                         let mut ex = sm_extras.lock().unwrap_or_else(|e| e.into_inner());
                         ex.etw_active = etw_snap.active;
@@ -1370,6 +1393,7 @@ impl BlackboxRecorder {
                             .active_remote_ip
                             .filter(|_| etw_snap.active_remote_port > 0)
                             .map(|ip| (ip, etw_snap.active_remote_port));
+                        ex.etw_recent_endpoints = recent_eps;
                         ex.etw_game_tcp_kb =
                             (etw_snap.game_tcp_tx_bytes + etw_snap.game_tcp_rx_bytes) / 1024;
                         ex.etw_other_kb =
@@ -1828,11 +1852,18 @@ impl BlackboxRecorder {
         None
     }
 
-    /// Returns the most recently observed remote game UDP `(IPv4, port)` from Kernel ETW,
+    /// Returns the most recently observed dominant remote game UDP `(IPv4, port)` from Kernel ETW,
     /// enabling zero-config live game server discovery & Flow Pinning across ALL games.
     pub fn latest_etw_remote_udp(&self) -> Option<(Ipv4Addr, u16)> {
         let ex = self.extras.lock().unwrap_or_else(|e| e.into_inner());
         ex.etw_remote_ip_port
+    }
+
+    /// Returns all unique game UDP `(IPv4, port)` endpoints seen over the last 60s so SmartLag
+    /// can learn and pre-route every EU game cluster without being hijacked by 1-packet ping probes.
+    pub fn recent_etw_remote_udp(&self) -> Vec<(Ipv4Addr, u16)> {
+        let ex = self.extras.lock().unwrap_or_else(|e| e.into_inner());
+        ex.etw_recent_endpoints.clone()
     }
 
     pub fn status_view(&self) -> BlackboxStatusView {

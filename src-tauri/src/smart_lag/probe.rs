@@ -418,6 +418,52 @@ pub fn ping_physical(
     compute_ping_stats(&rtts, count)
 }
 
+/// Measures true physical-path TCP SYN-ACK (or RST) RTT strictly bound to `physical_ip`,
+/// allowing accurate latency measurement to ICMP-blocked cloud game datacenters (AWS, GCP,
+/// Azure, Riot, Epic) without route-table poisoning even while Wintun routes are active.
+pub fn tcp_ping_physical(
+    physical_ip: Ipv4Addr,
+    target: Ipv4Addr,
+    port: u16,
+    count: usize,
+    timeout_ms: u32,
+) -> Option<PingStats> {
+    if count == 0 || port == 0 {
+        return None;
+    }
+    let timeout = Duration::from_millis(timeout_ms.max(400) as u64);
+    let bind_addr = SocketAddr::from((physical_ip, 0));
+    let dst_addr = SocketAddr::from((target, port));
+    let mut rtts = Vec::with_capacity(count);
+
+    for i in 0..count {
+        let Ok(sock) = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) else {
+            continue;
+        };
+        let _ = sock.set_nodelay(true);
+        if sock.bind(&bind_addr.into()).is_err() {
+            continue;
+        }
+        let t0 = Instant::now();
+        match sock.connect_timeout(&dst_addr.into(), timeout) {
+            Ok(()) => {
+                rtts.push((t0.elapsed().as_secs_f32() * 1000.0).max(0.5));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                // Active TCP RST from destination host still proves exact round-trip RTT!
+                rtts.push((t0.elapsed().as_secs_f32() * 1000.0).max(0.5));
+            }
+            Err(_) => {}
+        }
+        drop(sock);
+        if i + 1 < count {
+            thread::sleep(Duration::from_millis(55));
+        }
+    }
+
+    compute_ping_stats(&rtts, count)
+}
+
 fn identity_is_valid(id: &BackboneIdentity) -> bool {
     let priv_ok = B64
         .decode(&id.private_key_b64)

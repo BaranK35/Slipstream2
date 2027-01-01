@@ -575,6 +575,225 @@ fn is_candidate_multigame_udp_ip(ip: Ipv4Addr) -> bool {
     true
 }
 
+const LEARNED_ROUTES_FILE: &str = "smart_lag_learned_routes.json";
+const LEARNED_ROUTES_TTL_SECS: u64 = 7 * 24 * 3600;
+const MAX_LEARNED_PER_GAME: usize = 24;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LearnedGamePrefix {
+    prefix: [u8; 3],
+    probe_ip: String,
+    last_verified_unix: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct LearnedGameRoutesFile {
+    games: HashMap<String, Vec<LearnedGamePrefix>>,
+}
+
+fn load_learned_game_prefixes(data_dir: &Path, game_name: &str) -> Vec<(Prefix24, Ipv4Addr)> {
+    let path = data_dir.join(LEARNED_ROUTES_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(file) = serde_json::from_str::<LearnedGameRoutesFile>(&raw) else {
+        return Vec::new();
+    };
+    let now = crate::diag::unix_secs();
+    let Some(list) = file.games.get(game_name) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter(|e| now.saturating_sub(e.last_verified_unix) <= LEARNED_ROUTES_TTL_SECS)
+        .filter_map(|e| e.probe_ip.parse::<Ipv4Addr>().ok().map(|ip| (Prefix24(e.prefix), ip)))
+        .collect()
+}
+
+fn persist_learned_game_prefix(data_dir: &Path, game_name: &str, prefix: Prefix24, probe_ip: Ipv4Addr) {
+    let path = data_dir.join(LEARNED_ROUTES_FILE);
+    let mut file = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<LearnedGameRoutesFile>(&raw).ok())
+        .unwrap_or_default();
+    let now = crate::diag::unix_secs();
+    let list = file.games.entry(game_name.to_string()).or_default();
+    list.retain(|e| now.saturating_sub(e.last_verified_unix) <= LEARNED_ROUTES_TTL_SECS);
+    if let Some(existing) = list.iter_mut().find(|e| e.prefix == prefix.0) {
+        existing.probe_ip = probe_ip.to_string();
+        existing.last_verified_unix = now;
+    } else {
+        if list.len() >= MAX_LEARNED_PER_GAME {
+            list.remove(0);
+        }
+        list.push(LearnedGamePrefix {
+            prefix: prefix.0,
+            probe_ip: probe_ip.to_string(),
+            last_verified_unix: now,
+        });
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&file) {
+        let _ = std::fs::create_dir_all(data_dir);
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// Dual-path ICMP + TCP-SYN probe helper covering BOTH ICMP-responsive servers (GCore, Valve,
+/// Roblox `.3`, i3D, OVH) AND ICMP-blocked cloud game VMs (AWS Frankfurt/Paris/Milan/Zurich/
+/// Ireland/Stockholm/London, GCP Europe, Riot Frankfurt, any GeoIP-verified EU city).
+fn probe_prefix_dual_path(
+    phys_ip: Ipv4Addr,
+    dp_ref: Option<&TunnelDataPlane>,
+    probe_ip: Ipv4Addr,
+    role: SubnetRole,
+    tunnel_healthy: bool,
+) -> (Option<PingStats>, Option<PingStats>, bool) {
+    let geo = fleet::lookup_or_queue_server_geo(probe_ip);
+    // For MultiGameEu: NEVER tunnel Non-EU (e.g. Sydney/US/Asia) or Turkish local servers (Riot Istanbul 14ms!)
+    if role == SubnetRole::MultiGameEu {
+        if let Some(ref g) = geo {
+            if !g.is_eu || g.country.eq_ignore_ascii_case("TR") {
+                return (None, None, false);
+            }
+        }
+    }
+
+    let anchor = fleet::regional_probe_anchor_for_ip(probe_ip, geo.as_ref());
+
+    // Fast path for known TCP-443 cloud anchors (AWS EU, Riot Frankfurt, Stockholm, GeoIP EU cities)
+    if let Some(fleet::ProbeTarget::Tcp(tcp_ip, tcp_port)) = anchor {
+        let direct = probe::tcp_ping_physical(phys_ip, tcp_ip, tcp_port, 3, 750);
+        let (tunnel, pmtu_ok) = if tunnel_healthy {
+            if let Some(dp) = dp_ref {
+                let tun = dp.probe_tcp_syn_in_tunnel(tcp_ip, tcp_port, 3, 750);
+                let pmtu_payload = (dp.active_inner_mtu() as usize).saturating_sub(28);
+                // Verify active tunnel PMTU via reliable EU ICMP reflector (TCP anchors drop raw ICMP)
+                let pmtu = dp
+                    .probe_in_tunnel(PRIMARY_EU_PROBE, pmtu_payload, 2, 650)
+                    .map(|st| st.samples > 0)
+                    .unwrap_or(false);
+                (tun, pmtu)
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+        return (direct, tunnel, pmtu_ok);
+    }
+
+    // ICMP path (direct server IP or known regional ICMP anchor like Roblox `.3`, GCP EU, i3D EU, OVH EU)
+    let effective_ip = match anchor {
+        Some(fleet::ProbeTarget::Icmp(a_ip)) => a_ip,
+        _ => probe_ip,
+    };
+    let direct = probe::ping_physical(phys_ip, effective_ip, 3, 500);
+    let (tunnel, pmtu_ok) = if tunnel_healthy {
+        if let Some(dp) = dp_ref {
+            let small = dp.probe_in_tunnel(effective_ip, 36, 3, 550);
+            let pmtu_payload = (dp.active_inner_mtu() as usize).saturating_sub(28);
+            let pmtu = dp
+                .probe_in_tunnel(effective_ip, pmtu_payload, 2, 650)
+                .map(|st| st.samples > 0)
+                .unwrap_or_else(|| {
+                    // Some EU edges (e.g. GCP/i3D) rate-limit 1400B ICMP while answering small ICMP;
+                    // verify tunnel PMTU cleanly via our EU reflector if small probe succeeded.
+                    small.is_some()
+                        && dp
+                            .probe_in_tunnel(PRIMARY_EU_PROBE, pmtu_payload, 2, 650)
+                            .map(|st| st.samples > 0)
+                            .unwrap_or(false)
+                });
+            (small, pmtu)
+        } else {
+            (None, false)
+        }
+    } else {
+        (None, false)
+    };
+    (direct, tunnel, pmtu_ok)
+}
+
+/// Evaluates & installs pre-connect server `/24` routes immediately BEFORE the game sends packet #1
+/// (e.g. Rocket League `HandleServerReserved` `GameURL` logged ~3.3s before `Browse:`),
+/// breaking the mid-match Flow Pinning catch-22 with ZERO disconnect!
+fn evaluate_preconnect_prefixes(
+    rt: &SmartLagRuntime,
+    gw_snap: &GameWatchSnapshot,
+    ips: &[Ipv4Addr],
+) {
+    if ips.is_empty() || DESIRED_ROBRUN_ONLY.load(Ordering::SeqCst) {
+        return;
+    }
+    let tunnel_healthy = rt.mode_is_backbone.load(Ordering::SeqCst);
+    if !tunnel_healthy {
+        return;
+    }
+    let eu_lock = rt.eu_lock.load(Ordering::SeqCst);
+    let dp_guard = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
+    let dp_ref = dp_guard.as_ref();
+    let game_label = gw_snap.detected_game.as_deref().unwrap_or("Oyun");
+
+    for &ip in ips {
+        if !is_candidate_multigame_udp_ip(ip) {
+            continue;
+        }
+        let prefix = Prefix24::from_ip(ip);
+        let already_tunneled = {
+            let rm = rt.routes.lock().unwrap_or_else(|e| e.into_inner());
+            rm.current_via(prefix) == RouteVia::Tunnel
+        };
+        if already_tunneled {
+            continue;
+        }
+
+        let (direct, tunnel, pmtu_ok) =
+            probe_prefix_dual_path(rt.physical_ip, dp_ref, ip, SubnetRole::MultiGameEu, tunnel_healthy);
+        let via = {
+            let mut rm = rt.routes.lock().unwrap_or_else(|e| e.into_inner());
+            rm.update_prefix(
+                prefix,
+                PrefixEvalInput {
+                    role: SubnetRole::MultiGameEu,
+                    direct,
+                    tunnel,
+                    pmtu_ok,
+                    pinned: false, // Pre-connect: game hasn't opened match socket yet!
+                    eu_lock,
+                    tunnel_healthy,
+                },
+            )
+        };
+        {
+            let mut tel = rt.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            tel.insert(
+                prefix,
+                PrefixTelemetry {
+                    role: SubnetRole::MultiGameEu,
+                    probe_ip: ip,
+                    direct,
+                    tunnel,
+                    via,
+                    pinned: false,
+                },
+            );
+        }
+        if via == RouteVia::Tunnel {
+            persist_learned_game_prefix(&rt.data_dir, game_label, prefix, ip);
+            if let (Some(d), Some(t)) = (direct, tunnel) {
+                crate::diag::info(
+                    "smartlag",
+                    &format!(
+                        "Ön-bağlantı rotası aktif ({game_label}): {prefix} (Doğrudan {}ms → Tünel {}ms, -{}ms)",
+                        d.median_ms,
+                        t.median_ms,
+                        d.median_ms.saturating_sub(t.median_ms)
+                    ),
+                );
+            }
+        }
+    }
+}
+
 fn sync_etw_multigame_flow(rt: &SmartLagRuntime, gw_snap: &GameWatchSnapshot) {
     if DESIRED_ROBRUN_ONLY.load(Ordering::SeqCst) || gw_snap.is_robrun || gw_snap.detected_game.is_none() {
         if gw_snap.detected_game.is_none() {
@@ -582,46 +801,72 @@ fn sync_etw_multigame_flow(rt: &SmartLagRuntime, gw_snap: &GameWatchSnapshot) {
         }
         return;
     }
-    let observed = {
+    let (observed_dom, recent_eps) = {
         let bb_g = rt.blackbox.lock().unwrap_or_else(|e| e.into_inner());
-        bb_g.as_ref().and_then(|bb| bb.latest_etw_remote_udp())
+        let dom = bb_g.as_ref().and_then(|bb| bb.latest_etw_remote_udp());
+        let eps = bb_g
+            .as_ref()
+            .map(|bb| bb.recent_etw_remote_udp())
+            .unwrap_or_default();
+        (dom, eps)
     };
-    let Some((ip, port)) = observed else {
-        return;
-    };
-    if matches!(port, 53 | 80 | 123 | 443 | 1900 | 5353) || !is_candidate_multigame_udp_ip(ip) {
-        return;
+    if let Some((ip, port)) = observed_dom {
+        if !matches!(port, 53 | 80 | 123 | 443 | 1900 | 5353)
+            && !(15_000..=15_099).contains(&port)
+            && is_candidate_multigame_udp_ip(ip)
+        {
+            *rt.live_etw_game_ip.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((ip, std::time::Instant::now()));
+        }
     }
 
-    *rt.live_etw_game_ip.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((ip, std::time::Instant::now()));
-
-    let p = Prefix24::from_ip(ip);
-    let known_robrun = {
-        let fl = rt.fleet.lock().unwrap_or_else(|e| e.into_inner());
-        fl.classify_prefix(p) != SubnetRole::Unknown
-    };
-    if known_robrun {
-        return;
+    let mut candidates: Vec<(Ipv4Addr, u16)> = recent_eps;
+    if let Some(dom) = observed_dom {
+        if !candidates.iter().any(|&(ip, _)| ip == dom.0) {
+            candidates.insert(0, dom);
+        }
     }
 
-    let mut tel = rt.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-    let dynamic_count = tel
-        .values()
-        .filter(|t| t.role == SubnetRole::MultiGameEu)
-        .count();
-    if !tel.contains_key(&p) && dynamic_count < 16 {
-        tel.insert(
-            p,
-            PrefixTelemetry {
-                role: SubnetRole::MultiGameEu,
-                probe_ip: ip,
-                direct: None,
-                tunnel: None,
-                via: RouteVia::Direct,
-                pinned: true,
-            },
-        );
+    for (ip, port) in candidates {
+        if matches!(port, 53 | 80 | 123 | 443 | 1900 | 5353)
+            || (15_000..=15_099).contains(&port)
+            || !is_candidate_multigame_udp_ip(ip)
+        {
+            continue;
+        }
+        // Skip known Non-EU (e.g. Sydney 3.26.x) or Turkish local servers before inserting
+        if let Some(g) = fleet::lookup_or_queue_server_geo(ip) {
+            if !g.is_eu || g.country.eq_ignore_ascii_case("TR") {
+                continue;
+            }
+        }
+        let p = Prefix24::from_ip(ip);
+        let known_robrun = {
+            let fl = rt.fleet.lock().unwrap_or_else(|e| e.into_inner());
+            fl.classify_prefix(p) != SubnetRole::Unknown
+        };
+        if known_robrun {
+            continue;
+        }
+
+        let mut tel = rt.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        let dynamic_count = tel
+            .values()
+            .filter(|t| t.role == SubnetRole::MultiGameEu)
+            .count();
+        if !tel.contains_key(&p) && dynamic_count < 24 {
+            tel.insert(
+                p,
+                PrefixTelemetry {
+                    role: SubnetRole::MultiGameEu,
+                    probe_ip: ip,
+                    direct: None,
+                    tunnel: None,
+                    via: RouteVia::Direct,
+                    pinned: false,
+                },
+            );
+        }
     }
 }
 
@@ -763,9 +1008,14 @@ fn evaluate_game_and_relay_prefixes(
                     targets.push((p, ip, SubnetRole::MultiGameEu));
                 }
             }
+            for (p, ip) in load_learned_game_prefixes(&rt.data_dir, game) {
+                if !targets.iter().any(|(tp, _, _)| *tp == p) {
+                    targets.push((p, ip, SubnetRole::MultiGameEu));
+                }
+            }
         }
     }
-    {
+    let unmeasured_prefixes: HashSet<Prefix24> = {
         let tel = rt.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         for (&p, info) in tel.iter() {
             if matches!(info.role, SubnetRole::Relay | SubnetRole::MultiGameEu)
@@ -774,9 +1024,13 @@ fn evaluate_game_and_relay_prefixes(
                 targets.push((p, info.probe_ip, info.role));
             }
         }
-    }
+        tel.iter()
+            .filter(|(_, info)| info.role == SubnetRole::MultiGameEu && info.direct.is_none())
+            .map(|(&p, _)| p)
+            .collect()
+    };
 
-    // Probe unpinned prefixes in parallel (4 EU-0 /24s complete in ~700ms instead of ~3s)
+    // Probe unpinned prefixes (and first-time unmeasured MultiGameEu prefixes) in parallel
     struct ProbeOutcome {
         prefix: Prefix24,
         probe_ip: Ipv4Addr,
@@ -795,9 +1049,10 @@ fn evaluate_game_and_relay_prefixes(
         let mut handles = Vec::with_capacity(targets.len());
         for (idx, (prefix, probe_ip, role)) in targets.into_iter().enumerate() {
             let pinned = is_prefix_pinned(prefix, gw_snap, dp_ref, etw_ip);
+            let needs_first_measure = unmeasured_prefixes.contains(&prefix);
             let phys_ip = rt.physical_ip;
             handles.push(s.spawn(move || {
-                if skip_pinned_probes && pinned {
+                if skip_pinned_probes && pinned && !needs_first_measure {
                     return ProbeOutcome {
                         prefix,
                         probe_ip,
@@ -813,24 +1068,8 @@ fn evaluate_game_and_relay_prefixes(
                 if idx > 0 {
                     thread::sleep(Duration::from_millis((idx as u64) * 35));
                 }
-                let effective_probe_ip = fleet::roblox_probe_edge_for_ip(probe_ip).unwrap_or(probe_ip);
-                let direct = probe::ping_physical(phys_ip, effective_probe_ip, 3, 500);
-                let (tunnel, pmtu_ok) = if tunnel_healthy {
-                    if let Some(dp) = dp_ref {
-                        let small = dp.probe_in_tunnel(effective_probe_ip, 36, 3, 550);
-                        // PMTU gate: exact unfragmented active inner MTU (`1400B` on TR-VPS, `1280B` on WARP)
-                        let pmtu_payload = (dp.active_inner_mtu() as usize).saturating_sub(28);
-                        let pmtu = dp
-                            .probe_in_tunnel(effective_probe_ip, pmtu_payload, 2, 650)
-                            .map(|st| st.samples > 0)
-                            .unwrap_or(false);
-                        (small, pmtu)
-                    } else {
-                        (None, false)
-                    }
-                } else {
-                    (None, false)
-                };
+                let (direct, tunnel, pmtu_ok) =
+                    probe_prefix_dual_path(phys_ip, dp_ref, probe_ip, role, tunnel_healthy);
                 ProbeOutcome {
                     prefix,
                     probe_ip,
@@ -850,7 +1089,7 @@ fn evaluate_game_and_relay_prefixes(
     });
     drop(dp_guard);
 
-    // Apply route policy updates + update telemetry
+    // Apply route policy updates + update telemetry + persist verified faster multi-game EU clusters
     let mut rm = rt.routes.lock().unwrap_or_else(|e| e.into_inner());
     let mut tel = rt.telemetry.lock().unwrap_or_else(|e| e.into_inner());
     for o in outcomes {
@@ -873,6 +1112,22 @@ fn evaluate_game_and_relay_prefixes(
                 tunnel_healthy,
             },
         );
+        if o.role == SubnetRole::MultiGameEu {
+            if let Some(ref game_name) = gw_snap.detected_game {
+                let tunnel_wins = o.pmtu_ok
+                    && match (o.direct, o.tunnel) {
+                        (Some(d), Some(t)) => {
+                            t.loss_pct == 0
+                                && d.median_ms <= 125
+                                && t.median_ms.saturating_add(2) <= d.median_ms
+                        }
+                        _ => false,
+                    };
+                if via == RouteVia::Tunnel || tunnel_wins {
+                    persist_learned_game_prefix(&rt.data_dir, game_name, o.prefix, o.probe_ip);
+                }
+            }
+        }
         if tunnel_healthy && o.tunnel.is_some() && !o.pmtu_ok {
             crate::diag::warn(
                 "smartlag",
@@ -1738,6 +1993,7 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
     let mut tick: u32 = 0;
     let mut robrun_absent_ticks: u32 = 0;
     let mut pending_im_repair = false;
+    let mut prev_detected_game: Option<String> = None;
 
     while !rt.stop_flag.load(Ordering::Relaxed) {
         for _ in 0..CONTROLLER_SLEEP_STEPS {
@@ -1794,8 +2050,25 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
             robrun_absent_ticks = 0;
         }
 
-        // 2. Register dynamically discovered hosts, sync ETW multi-game UDP flows, and apply NonEu sinkholes safely
+        // 2. Register dynamically discovered hosts, pre-connect game servers (e.g. Rocket League
+        //    HandleServerReserved ~3.3s before match start!), sync ETW multi-game UDP flows,
+        //    and immediately pre-route verified + learned EU prefixes when a new game launches!
+        if !gw_snap.preconnect_game_ips.is_empty() {
+            evaluate_preconnect_prefixes(&rt, &gw_snap, &gw_snap.preconnect_game_ips);
+        }
         sync_etw_multigame_flow(&rt, &gw_snap);
+        if gw_snap.detected_game != prev_detected_game {
+            prev_detected_game = gw_snap.detected_game.clone();
+            if let Some(ref game_name) = prev_detected_game {
+                if !DESIRED_ROBRUN_ONLY.load(Ordering::SeqCst) {
+                    crate::diag::info(
+                        "smartlag",
+                        &format!("Oyun algılandı ({game_name}): EU oyun sunucu rotaları anında optimize ediliyor"),
+                    );
+                    evaluate_game_and_relay_prefixes(&rt, &gw_snap, true);
+                }
+            }
+        }
         let new_non_eu = ingest_observed_hosts(&rt, &gw_snap);
         if !new_non_eu.is_empty() {
             apply_non_eu_sinkholes(&rt, &gw_snap);
@@ -2117,17 +2390,27 @@ fn controller_loop(rt: Arc<SmartLagRuntime>) {
             }
         }
 
-        // 5. Every 30s (ONLY when no live game match is pinned!): re-evaluate unpinned /24 routes.
-        //    Prevents parallel 1280B PMTU blasts and `slot.tunn.lock()` contention during active matches!
-        if tick.is_multiple_of(ROUTE_REEVAL_EVERY_TICKS) {
+        // 5. Every 30s (or earlier when newly discovered dynamic MultiGameEu prefixes need first-time
+        //    regional benchmarking): re-evaluate unpinned /24 routes + measure unmeasured dynamic prefixes!
+        let has_unmeasured_multigame = !DESIRED_ROBRUN_ONLY.load(Ordering::SeqCst)
+            && tick.is_multiple_of(4)
+            && rt
+                .telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|t| t.role == SubnetRole::MultiGameEu && t.direct.is_none());
+        if tick.is_multiple_of(ROUTE_REEVAL_EVERY_TICKS) || has_unmeasured_multigame {
             let match_pinned = {
                 let dp_guard = rt.dataplane.read().unwrap_or_else(|e| e.into_inner());
                 any_game_flow_currently_pinned(&rt, &gw_snap, dp_guard.as_ref())
             };
             apply_non_eu_sinkholes(&rt, &gw_snap);
-            if !match_pinned {
+            if !match_pinned || has_unmeasured_multigame {
                 evaluate_game_and_relay_prefixes(&rt, &gw_snap, true);
-                refresh_direct_baseline_for_target(&rt, target_ip);
+                if !match_pinned {
+                    refresh_direct_baseline_for_target(&rt, target_ip);
+                }
             }
         }
 

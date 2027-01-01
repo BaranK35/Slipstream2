@@ -45,6 +45,31 @@ const MONITORED_GAME_EXES: &[(&str, &str)] = &[
     ("fc24.exe", "EA SPORTS FC"),
     ("minecraft.windows.exe", "Minecraft"),
     ("lunarclient.exe", "Minecraft"),
+    ("bf2042.exe", "Battlefield 2042"),
+    ("bfv.exe", "Battlefield V"),
+    ("bf1.exe", "Battlefield 1"),
+    ("discovery.exe", "THE FINALS"),
+    ("marvel-win64-shipping.exe", "Marvel Rivals"),
+    ("destiny2.exe", "Destiny 2"),
+    ("brawlhalla.exe", "Brawlhalla"),
+    ("efootball.exe", "eFootball"),
+    ("warthunder.exe", "War Thunder"),
+    ("aces.exe", "War Thunder"),
+    ("worldoftanks.exe", "World of Tanks"),
+    ("helldivers2.exe", "Helldivers 2"),
+    ("huntgame.exe", "Hunt: Showdown"),
+    ("dayz_x64.exe", "DayZ"),
+    ("squadgame.exe", "Squad"),
+    ("fallguys_client_game.exe", "Fall Guys"),
+    ("phasmophobia.exe", "Phasmophobia"),
+    ("repo.exe", "R.E.P.O."),
+    ("lethal company.exe", "Lethal Company"),
+    ("palworld-win64-shipping.exe", "Palworld"),
+    ("deltaforceclient-win64-shipping.exe", "Delta Force"),
+    ("arenabreakoutinfinite.exe", "Arena Breakout"),
+    ("pubg-lite.exe", "PUBG"),
+    ("pathofexile.exe", "Path of Exile"),
+    ("pathofexilesteam.exe", "Path of Exile"),
 ];
 
 /// Fast passive read-only check for whether ROB RUN (or its EAC launcher) is currently running.
@@ -89,12 +114,21 @@ pub struct GameWatchSnapshot {
     /// True when ROB RUN transitioned between lobby/loading/match (`StartGameProcessor`,
     /// `LoadingScreenUpdater`, `DisconnectedNetworkPeerPacket`, or new `battle` server IP).
     pub match_transition_detected: bool,
+    /// Pre-connect game server IPs announced by read-only game logs (e.g. Rocket League
+    /// `HandleServerReserved` `GameURL` logged ~3.3s before `Browse:`) so SmartLag can
+    /// pre-install the optimal `/24` route BEFORE packet #1 leaves the PC!
+    pub preconnect_game_ips: Vec<Ipv4Addr>,
 }
 
 pub struct GameWatcher {
     log_path: Option<PathBuf>,
     log_offset: u64,
     log_initialized: bool,
+    rl_log_path: Option<PathBuf>,
+    rl_log_offset: u64,
+    rl_log_initialized: bool,
+    pending_preconnect_ips: Vec<Ipv4Addr>,
+    rl_active_peer: Option<ActivePeer>,
     current_region: Option<String>,
     proxy_preferred_detected: bool,
     robrun_udp_sockets: usize,
@@ -120,10 +154,18 @@ impl GameWatcher {
         let log_path = std::env::var_os("USERPROFILE").map(|p| {
             PathBuf::from(p).join(r"AppData\LocalLow\Kefir\ROB RUN\Player.log")
         });
+        let rl_log_path = std::env::var_os("USERPROFILE").map(|p| {
+            PathBuf::from(p).join(r"Documents\My Games\Rocket League\TAGame\Logs\Launch.log")
+        });
         Self {
             log_path,
             log_offset: 0,
             log_initialized: false,
+            rl_log_path,
+            rl_log_offset: 0,
+            rl_log_initialized: false,
+            pending_preconnect_ips: Vec::new(),
+            rl_active_peer: None,
             current_region: None,
             proxy_preferred_detected: false,
             robrun_udp_sockets: 0,
@@ -151,10 +193,11 @@ impl GameWatcher {
 
         let robrun_exe_active = !robrun_pids.is_empty();
         if !robrun_exe_active {
-            // ROB RUN.exe is not running: clear live peers & proxy penalty state,
+            // ROB RUN.exe is not running: clear live peers, stale region, & proxy penalty state,
             // and fast-forward offset to current EOF so a future launch doesn't replay
             // stale peers before Unity truncates Player.log.
             self.active_peers.clear();
+            self.current_region = None;
             self.proxy_preferred_detected = false;
             if let Some(meta) = self
                 .log_path
@@ -166,6 +209,25 @@ impl GameWatcher {
             }
         } else {
             self.tail_player_log();
+        }
+
+        // Rocket League read-only pre-connect Launch.log tailer (~3.3s before match connect!)
+        let rl_running = detected_game
+            .as_deref()
+            .map(|g| g.eq_ignore_ascii_case("Rocket League"))
+            .unwrap_or(false);
+        if rl_running {
+            self.tail_rocket_league_log();
+        } else {
+            self.rl_active_peer = None;
+            if let Some(meta) = self
+                .rl_log_path
+                .as_ref()
+                .and_then(|path| std::fs::metadata(path).ok())
+            {
+                self.rl_log_offset = meta.len();
+                self.rl_log_initialized = true;
+            }
         }
 
         self.build_snapshot(detected_game, is_robrun, all_game_pids)
@@ -202,13 +264,20 @@ impl GameWatcher {
     ) -> GameWatchSnapshot {
         let anomalies = std::mem::take(&mut self.pending_anomalies);
         let match_transition_detected = std::mem::take(&mut self.pending_match_transition);
+        let preconnect_game_ips = std::mem::take(&mut self.pending_preconnect_ips);
+        let mut active_peers: Vec<ActivePeer> = self.active_peers.values().cloned().collect();
+        if !is_robrun {
+            if let Some(ref rl_peer) = self.rl_active_peer {
+                active_peers.push(rl_peer.clone());
+            }
+        }
         GameWatchSnapshot {
             detected_game,
             is_robrun,
             active_game_pids,
             current_region: self.current_region.clone(),
             proxy_preferred_detected: self.proxy_preferred_detected,
-            active_peers: self.active_peers.values().cloned().collect(),
+            active_peers,
             observed_hosts: self
                 .observed_hosts
                 .iter()
@@ -217,6 +286,82 @@ impl GameWatcher {
             anomalies,
             recent_network_lines: self.recent_network_lines.iter().cloned().collect(),
             match_transition_detected,
+            preconnect_game_ips,
+        }
+    }
+
+    fn tail_rocket_league_log(&mut self) {
+        let Some(ref path) = self.rl_log_path else {
+            return;
+        };
+        let Ok(mut file) = File::open(path) else {
+            return;
+        };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        let len = meta.len();
+        if !self.rl_log_initialized {
+            self.rl_log_offset = len.saturating_sub(32_768);
+            self.rl_log_initialized = true;
+        } else if len < self.rl_log_offset {
+            self.rl_log_offset = 0;
+            self.rl_active_peer = None;
+        }
+        if len <= self.rl_log_offset {
+            return;
+        }
+        let to_read = (len - self.rl_log_offset).min(512 * 1024) as usize;
+        if file.seek(SeekFrom::Start(self.rl_log_offset)).is_err() {
+            return;
+        }
+        let mut buf = vec![0u8; to_read];
+        let Ok(n) = file.read(&mut buf) else {
+            return;
+        };
+        self.rl_log_offset = self.rl_log_offset.saturating_add(n as u64);
+        let chunk = String::from_utf8_lossy(&buf[..n]);
+        self.ingest_rocket_league_chunk(&chunk);
+    }
+
+    pub(crate) fn ingest_rocket_league_chunk(&mut self, chunk: &str) {
+        for raw_line in chunk.lines() {
+            let line = raw_line.trim();
+            if line.contains("GameURL=\"") {
+                if let Some(val) = extract_quoted_kv(line, "GameURL=\"") {
+                    if let Ok(sa) = val.parse::<SocketAddrV4>() {
+                        let ip = *sa.ip();
+                        if !ip.is_private() && !ip.is_loopback() && !ip.is_unspecified() {
+                            if !self.pending_preconnect_ips.contains(&ip) {
+                                self.pending_preconnect_ips.push(ip);
+                            }
+                        }
+                    }
+                }
+            }
+            if line.contains("DevNet: Browse:") {
+                if let Some(rest) = line.split("DevNet: Browse:").nth(1) {
+                    let host_port = rest.trim().split('/').next().unwrap_or("").trim();
+                    if let Ok(sa) = host_port.parse::<SocketAddrV4>() {
+                        let ip = *sa.ip();
+                        if !ip.is_private() && !ip.is_loopback() && !ip.is_unspecified() {
+                            self.rl_active_peer = Some(ActivePeer {
+                                slot_id: "battle".into(),
+                                ip,
+                                port: sa.port(),
+                                host: None,
+                                is_proxy: false,
+                            });
+                            self.pending_match_transition = true;
+                        }
+                    }
+                }
+            }
+            if line.contains("Control channel closed")
+                || line.contains("Sending unstable close")
+            {
+                self.rl_active_peer = None;
+            }
         }
     }
 
@@ -680,6 +825,13 @@ fn detect_running_games() -> (Option<String>, bool, HashSet<u32>, Vec<u32>) {
     (detected, is_robrun, robrun_pids, all_game_pids)
 }
 
+fn extract_quoted_kv<'a>(line: &'a str, key_with_quote: &str) -> Option<&'a str> {
+    let idx = line.find(key_with_quote)?;
+    let rest = &line[idx + key_with_quote.len()..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
 fn extract_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let mut search_from = 0usize;
     while let Some(rel) = line[search_from..].find(key) {
@@ -941,5 +1093,30 @@ mod tests {
             true,
         );
         assert!(s6.match_transition_detected);
+    }
+
+    #[test]
+    fn parses_rocket_league_preconnect_game_url_and_browse() {
+        let mut watcher = GameWatcher::new();
+        watcher.ingest_rocket_league_chunk(
+            "[4601.39] Party: HandleServerReserved (Reservation=(ServerName=\"EU5-Supernova\"),PingURL=\"18.156.213.242:15005\",GameURL=\"18.156.213.242:9005\")\n",
+        );
+        let snap1 = watcher.build_snapshot(Some("Rocket League".into()), false, vec![9624]);
+        assert_eq!(snap1.preconnect_game_ips, vec![Ipv4Addr::new(18, 156, 213, 242)]);
+        assert!(snap1.active_peers.is_empty());
+
+        watcher.ingest_rocket_league_chunk(
+            "[4604.75] DevNet: Browse: 18.156.213.242:9005/MENU_Main_p?Name=TEST\n",
+        );
+        let snap2 = watcher.build_snapshot(Some("Rocket League".into()), false, vec![9624]);
+        assert_eq!(snap2.active_peers.len(), 1);
+        assert_eq!(snap2.active_peers[0].ip, Ipv4Addr::new(18, 156, 213, 242));
+        assert_eq!(snap2.active_peers[0].port, 9005);
+
+        watcher.ingest_rocket_league_chunk(
+            "[5032.86] NetComeGo: TcpipConnection_9 Control channel closed, reason=Disconnect command\n",
+        );
+        let snap3 = watcher.build_snapshot(Some("Rocket League".into()), false, vec![9624]);
+        assert!(snap3.active_peers.is_empty());
     }
 }
